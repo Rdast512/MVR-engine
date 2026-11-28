@@ -136,13 +136,19 @@ public TextureGradients baseColorGradients(GpuMaterial material, Surface surface
     return textureGradients(material, kUvSlotBaseColor, surface, material.baseColorUv, lodBias);
 }
 
-// absent texture: the factor alone (kNoneIndex never becomes a handle)
+// absent texture: the factor alone (kNoneIndex never becomes a handle); useMip0 skips gradient transforms & uses SampleLevel
 float4 sampleSlotScaled(GpuMaterial material, uint slot, uint texture, uint samplerIndex, uint uvSet, Surface surface,
-                        float lodScale, float4 fallback)
+                        float lodScale, float4 fallback, bool useMip0 = false)
 {
     if (texture == kNoneIndex || samplerIndex == kNoneIndex)
     {
         return fallback;
+    }
+    if (useMip0)
+    {
+        const float2 uv = transformUv(material, slot, uvSet != 0 ? surface.uv1 : surface.uv0);
+        return tex2D(NonUniformResourceIndex(texture))
+            .SampleLevel(samplerOf(NonUniformResourceIndex(samplerIndex)), uv, 0.0);
     }
     const TextureGradients gradients = textureGradientsScaled(material, slot, surface, uvSet, lodScale);
     return tex2D(NonUniformResourceIndex(texture))
@@ -186,23 +192,24 @@ public float3 sampleEmissive(GpuMaterial material, Surface surface, float lodBia
     return sampleEmissiveScaled(material, surface, lodBias == 0.0 ? 1.0 : exp2(lodBias));
 }
 
-float4 sampleBaseColorScaled(GpuMaterial material, Surface surface, float lodScale)
+float4 sampleBaseColorScaled(GpuMaterial material, Surface surface, float lodScale, bool useMip0 = false)
 {
     const float4 one = float4(1.0, 1.0, 1.0, 1.0);
     return material.baseColorFactor * float4(surface.color, 1.0) *
         sampleSlotScaled(material, kUvSlotBaseColor, material.baseColorTex, material.baseColorSamp,
-                         material.baseColorUv, surface, lodScale, one);
+                         material.baseColorUv, surface, lodScale, one, useMip0);
 }
 
 // factor x COLOR_0 x texture, alpha included; sRGB views decode the texture in hardware
-public float4 sampleBaseColor(GpuMaterial material, Surface surface, float lodBias)
+public float4 sampleBaseColor(GpuMaterial material, Surface surface, float lodBias, bool useMip0 = false)
 {
-    return sampleBaseColorScaled(material, surface, lodBias == 0.0 ? 1.0 : exp2(lodBias));
+    return sampleBaseColorScaled(material, surface, lodBias == 0.0 ? 1.0 : exp2(lodBias), useMip0);
 }
 
 // a KHR_materials_* texture (GpuMaterialExtension) with its own KHR_texture_transform, M = T * R * S as
 // packUvMatrix in src/core/material_store.hpp; absent: the fallback
-public float4 sampleExtensionTexture(GpuTextureRef ref, Surface surface, float lodBias, float4 fallback)
+public float4 sampleExtensionTexture(GpuTextureRef ref, Surface surface, float lodBias, float4 fallback,
+                                     bool useMip0 = false)
 {
     if (ref.tex == kNoneIndex || ref.samp == kNoneIndex)
     {
@@ -210,6 +217,24 @@ public float4 sampleExtensionTexture(GpuTextureRef ref, Surface surface, float l
     }
     const bool useUv1 = ref.uv != 0;
     const float2 rawUv = useUv1 ? surface.uv1 : surface.uv0;
+    if (useMip0)
+    {
+        float2 uv;
+        if (ref.uvXform.rotation != 0.0)
+        {
+            const float c = cos(ref.uvXform.rotation);
+            const float s = sin(ref.uvXform.rotation);
+            const float2x2 linear = float2x2(c * ref.uvXform.scale.x, s * ref.uvXform.scale.y,
+                                             -s * ref.uvXform.scale.x, c * ref.uvXform.scale.y);
+            uv = mul(linear, rawUv) + ref.uvXform.offset;
+        }
+        else
+        {
+            uv = rawUv * ref.uvXform.scale + ref.uvXform.offset;
+        }
+        return tex2D(NonUniformResourceIndex(ref.tex))
+            .SampleLevel(samplerOf(NonUniformResourceIndex(ref.samp)), uv, 0.0);
+    }
     const float2 rawDdx = useUv1 ? surface.uv1Ddx : surface.uv0Ddx;
     const float2 rawDdy = useUv1 ? surface.uv1Ddy : surface.uv0Ddy;
     const float scale = lodBias == 0.0 ? 1.0 : exp2(lodBias);
@@ -236,7 +261,7 @@ public float4 sampleExtensionTexture(GpuTextureRef ref, Surface surface, float l
         .SampleGrad(samplerOf(NonUniformResourceIndex(ref.samp)), uv, ddx, ddy);
 }
 
-float3 sampleShadingNormalScaled(GpuMaterial material, Surface surface, float lodScale)
+float3 sampleShadingNormalScaled(GpuMaterial material, Surface surface, float lodScale, bool useMip0 = false)
 {
     float3 n = surface.normal;
     // tangent-less meshes keep the vertex normal (spec B1 guard)
@@ -250,7 +275,7 @@ float3 sampleShadingNormalScaled(GpuMaterial material, Surface surface, float lo
             const float4 one = float4(1.0, 1.0, 1.0, 1.0);
             const float2 encodedNormal = sampleSlotScaled(material, kUvSlotNormal, material.normalTex,
                                                           material.normalSamp, material.normalUv, surface, lodScale,
-                                                          one).xy;
+                                                          one, useMip0).xy;
             // z from xy: two-channel (BC5) maps have no blue channel
             float3 tangentNormal;
             tangentNormal.xy = encodedNormal * 2.0 - 1.0;
@@ -283,9 +308,9 @@ float3 sampleShadingNormalScaled(GpuMaterial material, Surface surface, float lo
 }
 
 // world-space shading normal with normal mapping and facing / geometric-hemisphere guard
-public float3 sampleShadingNormal(GpuMaterial material, Surface surface, float lodBias)
+public float3 sampleShadingNormal(GpuMaterial material, Surface surface, float lodBias, bool useMip0 = false)
 {
-    return sampleShadingNormalScaled(material, surface, lodBias == 0.0 ? 1.0 : exp2(lodBias));
+    return sampleShadingNormalScaled(material, surface, lodBias == 0.0 ? 1.0 : exp2(lodBias), useMip0);
 }
 
 // rays hit every material: the unlit body is picked per row

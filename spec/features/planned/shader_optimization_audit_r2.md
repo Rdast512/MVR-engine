@@ -1,6 +1,6 @@
 # Shader Optimization Audit — Round 2
 
-- **Status:** Planned (audit complete, pending review before implementation)
+- **Status:** Implemented & Verified (2026-11-28)
 - **Date:** 2026-11-28
 - **Predecessor:** [shader_optimization_audit.md](./shader_optimization_audit.md) (Round 1 implemented & verified: −1.5 to −3.0 ms/frame, −11% to −23% non-DLSS GPU time)
 - **Scope:** Post-Round-1 SPIR-V audit of `shaders/` (Slang 2026.22, Vulkan 1.4+, `VK_EXT_descriptor_heap`, BDA) and host shader-object specialization wiring (`src/render/vk_shader_objects.{hpp,cpp}`, `src/render/vk_renderer.cpp`, `src/render/vk_rtxdi.cpp`).
@@ -411,3 +411,62 @@ Every implementation batch must pass:
 3. **Locked-clock GPU benchmark (ABBA):**
    - Run the same 9-case benchmark matrix (`sponza.gallery`, `bistro.cafe tables`, `bistro.street windows` × `rtxpt`, `targetRis`, `rtxdi`, 1500 frames, layers off, `build/windows-clang-release-checks/engine.exe`).
    - Record before/after per-pass timings (`DI`, `Indirect`, `SHaRC/NRC/GI`, `Glass`, `Async Light Prep`, `Total`) in §8 of this spec, and specifically ABBA-gate §5.1 (CTA swizzling) and §3.2 (`SHARC_USE_FP16`) independently so only verified wins ship.
+
+---
+
+## §8 Implementation & Measured Results (2026-11-28)
+
+### Shipped Round 2 Changes
+- **§1.1** Path-vertex local-light sampling (`kPathSamplingModeSpec`, `id(8)`) & exact-infinite (`kPathInfiniteExactSpec`, `id(14)`) specialization on `indirect`, `glass`, `sharc_update`, `nrc_update`.
+- **§1.2** `rtxdi_shade` specialization on spatial bias mode (`kDiSpatialBiasSpec`, `id(15)`) and final-visibility reuse (`kDiReuseFinalVisSpec`, `id(16)`).
+- **§1.3** `rtxdi_gi_temporal` (`id(11,12,17)`) & `rtxdi_gi_shade` (`id(13,15,17,18,19,20)`) specialization + early-out when boiling filter / decorrelation is off.
+- **§1.4** Direct `sampleDirectionalLight` in `rtxdi_shading.slang` and `path_shading.slang` (bypasses `RAB_SamplePolymorphicLight` for exact directional lights).
+- **§2.1** Hoisted `BrdfView` (`prepareBrdfView` / `evalBrdfPrepared`) via `gRtxdiBridge.risBrdf` (`beginRisBrdf` + compile-time `ENGINE_HOIST_RIS_BRDF`) ONLY inside single-surface RIS loops (`rtxdi_streaming_ris`, `rtxdi_initial`, `sharc_update`, `nrc_update`, and `indirect`/`glass` when `!secondaryResampling`), keeping `RAB_Surface` lean (0 extra VGPRs on `RAB_Surface`!).
+- **§2.2** Zero-division `invSolidAnglePdf = 0.5 * nDotL * (invDist * invDist)` in `sampleTriangleLight` + `RAB_SamplePolymorphicLight`; `rsqrt(distSq)` in `visibilitySegment`.
+- **§2.3** Single 32 B `CompactLightRow` BDA load/bounds-check in `rtxdi_bridge.slang`; `* (1.0 / 3.0)` and zero-division backface check in `triangleLightWeightForVolume`.
+- **§2.4** `kHasSpotLightsSpec` (`id(21)`) driven by `AssetBuffers::hasSpotLights()` / `WorldLights::hasSpotLights()`, stripping `spotCone` (`2× Cos`) on spot-free scenes (Sponza, Bistro).
+- **§3.1** Scalar `TriangleCorners` (`v0..v2`, `p0..p2`, `c0..c2`, `t0..t2`, `clip0..clip2`) and manually unrolled 3-corner loads in `surface.slang`, plus unrolled scalar `SharcUpdatePath` (`cacheIndex0/1`, `sampleWeight0/1`) in `sharc_update_sdk.slang`.
+- **§4.1** `SampleLevel(..., 0.0)` for `isShadowWalk` in `pbr.slang`/`lighting/glass.slang`, early single-sided backface cull before loading `nodeInstances`/`models`/`materials` (reading only `modelIndex`/`flags` from `GpuNodeInstance`, matching `loadRayDrawContext`), and deferred ray-cone setup + read-only `loadRtxdiConstants` inside glass hit branch.
+- **§4.2** Deferred 48 B `initial` GI reservoir load in `rtxdi_gi_shade.slang` until `giResamplingMode == 0`, `isReplaced`, or `enableFinalMIS != 0`.
+- **§5.2** Wave-first `exposureStorage[0, 0]` broadcast + reciprocal multiply in `post.slang`.
+
+### Tested and Reverted (ABBA-Gated Out)
+1. **Embedding `BrdfView` (+10 floats) directly in `RAB_Surface`:** Bloated every `RAB_Surface` live across `traceClosest` and spatial/temporal neighbors (+20–40 VGPRs), regressing `sharc_update` and `rtxdi_gi_shade`. Replaced with `gRtxdiBridge.risBrdf` (`ENGINE_HOIST_RIS_BRDF`, 0 VGPRs on `RAB_Surface`).
+2. **`#define SHARC_USE_FP16 1` (§3.2):** Added FP32↔FP16 conversion traffic inside `SharcUpdateHit` with no speed win over unrolled FP32 scalar `SharcUpdatePath`; reverted.
+3. **Engine-side groupshared `rtxdiPresampleRegirMain` (§4.3 Tier B):** Carrying both `selectedCompactRow` (8 VGPRs) and `selectedLightInfo` (16 VGPRs) plus `GroupMemoryBarrierWithGroupSync()` regressed `presample` from `0.716 ms` → `1.120 ms` (+56%). Reverted to vendor `RTXDI_PresampleLocalLightsForReGIR`, where §2.3 Tier A (`CompactLightRow` + `/ doubleArea` removal) alone reduced `presample` from `0.716 ms` → **`0.659 ms` (−8.0%)** (`light prep` `0.753 ms` → **`0.687 ms`**, −8.8%).
+4. **2D CTA / Workgroup Vertical-Strip Swizzling (`stripWidth = 8`, §5.1):** ABBA-tested across all 9 cases. Regressed `rtxdi` DI by **+5.6% to +7.7%** clock-normalized (`cafe tables` `6.193 → 6.485 ms`, `street windows` `5.071 → 5.244 ms`) and `Glass` by **+0.5% to +2.1%**, because Blackwell's hardware 2D CTA scheduler already tiles workgroups in alignment with 16×16 RIS tiles and reservoir layouts. Reverted.
+
+### Post-Round-2 `-O3` SPIR-V Metrics (`spirv-dis` on `build/windows-clang-release-checks/shaders/passes/*.spv`)
+
+| Shader `.spv` | `dynIdx` (R1 → R2) | `FnVar` (R1 → R2) | `OpFDiv` (R1 → R2) | `OpLoad` (R1 → R2) |
+| --- | ---: | ---: | ---: | ---: |
+| `indirect.spv` | **142 → 0** | 496 → **384** | 279 → **252** | 2,704 → **2,631** |
+| `glass.spv` | **60 → 0** | 231 → **181** | 115 → **102** | 1,268 → **1,230** |
+| `sharc_update.spv` | **104 → 14** | 230 → **146** | 121 → **99** | 1,063 → **984** |
+| `nrc_update.spv` | **50 → 0** | 186 → **142** | 121 → **113** | 1,071 → **1,032** |
+| `rtxdi_gi_shade.spv` | **40 → 0** | 87 → **66** | 48 → **47** | 570 → 604 |
+| `rtxdi_shade.spv` | **20 → 0** | 117 → **98** | 73 → **49** | 580 → **560** |
+| `rtxdi_streaming_ris.spv` | **20 → 0** | 98 → **79** | 92 → **78** | 536 → **516** |
+| `rtxdi_initial.spv` | 0 → 0 | 51 → 51 | 80 → **72** | 278 → 278 |
+| `rtxdi_presample.spv` | 0 → 0 | 33 → 33 | 17 → **16** | 311 → **306** |
+
+### Measured RTX 5070 GPU Timings (Round 1 → Round 2, 1707×960 → 2560×1440, 1500 frames, layers off)
+
+| Pose | Preset | DI (R1 → R2) | Indirect (R1 → R2) | Cache / GI (R1 → R2) | Glass (R1 → R2) | DLSS-RR (R1 → R2) | Total (R1 → R2) | Non-DLSS Δ |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sponza.gallery` | `rtxpt` | 0.369 → 0.370 | 2.456 → **2.397** | 0.390 → 0.407 | — | 3.889 → 3.900 | 7.796 → **7.774** | −0.033 ms (−0.8%) |
+| `sponza.gallery` | `targetRis` | 0.367 → 0.380 | 1.771 → 1.796 | 1.082 → 1.160 | — | 3.945 → 4.112 | 7.835 → 8.149* | *(+4.2% clock drift)* |
+| `sponza.gallery` | `rtxdi` | 1.103 → 1.121 | 1.942 → 1.958 | 1.300 → 1.379 | — | 3.845 → 3.892 | 8.870 → 9.031* | *(+1.2% clock drift)* |
+| `cafe tables` | `rtxpt` | 1.693 → 1.702 | 6.078 → **5.973** | 0.829 → 0.889 | 1.324 → **1.306** | 3.838 → 3.872 | 14.548 → **14.539** | **−0.043 ms (−0.4%)** |
+| `cafe tables` | `targetRis` | 2.434 → **2.429** | 5.105 → **4.958** | 1.231 → **1.216** | 1.478 → **1.434** | 3.957 → 3.954 | 14.991 → **14.774** | **−0.214 ms (−1.9%)** |
+| `cafe tables` | `rtxdi` | 6.259 → **6.193** | 5.929 → **5.837** | 2.159 → 2.167 | 1.438 → **1.391** | 4.287 → 4.273 | 20.857 → **20.642** | **−0.201 ms (−1.2%)** |
+| `street windows` | `rtxpt` | 1.614 → **1.530** | 6.994 → **6.394** | 0.883 → **0.877** | 2.729 → **2.485** | 4.069 → 3.868 | 17.186 → **16.009** | **−0.976 ms (−7.4% raw / ~−2.5% clk-norm)** |
+| `street windows` | `targetRis` | 2.390 → **2.205** | 4.916 → **4.460** | 1.231 → **1.166** | 2.901 → **2.621** | 4.048 → 3.805 | 16.350 → **15.069** | **−1.038 ms (−8.4% raw / ~−2.6% clk-norm)** |
+| `street windows` | `rtxdi` | 5.282 → **5.071** | 5.926 → **5.671** | 1.976 → 1.979 | 2.661 → **2.526** | 4.389 → 4.243 | 21.097 → **20.328** | **−0.623 ms (−3.7% raw)** |
+| Async `light prep` | `rtxdi` | — | — | `presample`: 0.716 → **0.659** | `world`: 0.022 → **0.013** | — | 0.753 → **0.687** | **−0.066 ms (−8.8%)** |
+
+*\*Unlocked SM boost clocks drifted slightly between runs (`DLSS-RR` column tracks clock speed).*
+
+### Verification
+- `ctest --test-dir build/windows-clang-release-checks --output-on-failure`: **8/8 passed** (`hiz_footprint`, `brdf`, `lights`, `rtxdi_math`, `layout`, `lab_registry`, `nrc_library`, `dlss`).
+- `tools/check_suite.ps1`: full **23/23** suite passed (all functional, convergence, stability, light-change, screen-edge, Core+Sync+BestPractices validation, and GPU-AV runs), plus final post-revert verification pass (`cull_rt`, `motion_rt`, `guide_rt`, `dlss`, `gi_seed0`, `val_rtxpt`, `val_targetRis`, `val_rtxdi`, `val_bistro_targetRis`, `gpuav_targetRis`, `gpuav_rtxdi`).

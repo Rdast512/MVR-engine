@@ -41,12 +41,11 @@ void postMain(uint3 id : SV_DispatchThreadID)
     {
         return;
     }
-    const float exposure = storageTex2D<float, kImageFormatR32f>(targets.exposureStorage)[uint2(0, 0)];
-    float3 postInput = tex2D(push.input).Load(int3(id.xy, 0)).rgb;
-    if (root.exposure != 1.0)
-    {
-        postInput /= max(root.exposure, 1e-6);
-    }
-    const float3 color = postInput * exposure;
+    // uniform exposure value: read once per wave and multiply by pre-divided scale instead of per-pixel FDiv
+    const float rawExposure =
+        WaveIsFirstLane() ? storageTex2D<float, kImageFormatR32f>(targets.exposureStorage)[uint2(0, 0)] : 0.0;
+    const float exposure = WaveReadLaneFirst(rawExposure);
+    const float scale = root.exposure != 1.0 ? exposure * rcp(max(root.exposure, 1e-6)) : exposure;
+    const float3 color = tex2D(push.input).Load(int3(id.xy, 0)).rgb * scale;
     storageTex2D<float4, kImageFormatRgba16f>(targets.postStorage)[id.xy] = float4(acesFitted(max(color, 0.0)), 1.0);
 }

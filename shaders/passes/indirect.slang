@@ -8,6 +8,14 @@ import material.pbr;
 import lighting.glass;
 import raytracing.trace;
 
+// Specialization constants (src/render/vk_shader_objects.cpp); defaults select the dynamic general variant
+[vk::constant_id(2)] const uint kIndirectCacheSpec = 3u;           // 0 = Off, 1 = Nrc, 2 = Sharc, 3 = Dynamic
+[vk::constant_id(3)] const uint kIndirectModeSpec = 2u;            // 0 = RestirGi, 1 = RawPt, 2 = Dynamic
+[vk::constant_id(4)] const bool kIndirectSharcMultiBounceSpec = true;
+[vk::constant_id(5)] const bool kIndirectReferenceSpec = true;
+[vk::constant_id(6)] const bool kIndirectSecondaryResamplingSpec = true;
+#define ENGINE_HOIST_RIS_BRDF (!kIndirectSecondaryResamplingSpec)
+
 #include "lighting/rtxdi_bridge.slang"
 #include "lighting/path_shading.slang"
 #include "Rtxdi/GI/Reservoir.hlsli"
@@ -22,13 +30,6 @@ import raytracing.trace;
 // reference path tracer, and secondary DI resampling so active variants strip dead ray loops and unused cache state.
 
 static const uint kIndirectTile = 8; // matches src/render/vk_renderer.cpp kFullscreenTile
-
-// Specialization constants (src/render/vk_shader_objects.cpp); defaults select the dynamic general variant
-[vk::constant_id(2)] const uint kIndirectCacheSpec = 3u;           // 0 = Off, 1 = Nrc, 2 = Sharc, 3 = Dynamic
-[vk::constant_id(3)] const uint kIndirectModeSpec = 2u;            // 0 = RestirGi, 1 = RawPt, 2 = Dynamic
-[vk::constant_id(4)] const bool kIndirectSharcMultiBounceSpec = true;
-[vk::constant_id(5)] const bool kIndirectReferenceSpec = true;
-[vk::constant_id(6)] const bool kIndirectSecondaryResamplingSpec = true;
 
 [[vk::push_constant]] ConstantBuffer<FramePushData> push;
 

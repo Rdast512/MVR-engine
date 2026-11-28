@@ -850,6 +850,10 @@ void AssetBuffers::uploadLights()
     const auto infinite = std::ranges::stable_partition(
         rows, [](const GpuLight& light) { return light.type != GpuLightType::Directional; });
     uploadedLocalLights = static_cast<uint32_t>(std::distance(rows.begin(), infinite.begin()));
+    uploadedSpotLights = static_cast<uint32_t>(
+        std::ranges::count_if(rows.begin(), infinite.begin(), [](const GpuLight& light) {
+            return light.type == GpuLightType::Spot;
+        }));
     const std::span<const std::byte> bytes = std::as_bytes(std::span(lightStore.uploaded));
     if (!bytes.empty()) {
         const std::array uploads{AssetUpload{.id = AssetBuffer::Lights, .bytes = bytes, .dstOffset = 0}};

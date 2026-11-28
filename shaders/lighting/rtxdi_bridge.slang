@@ -96,6 +96,9 @@ struct RegirParametersView
 // but the library still assumes robust buffers, so the reservoir accessors (CheckedBuffer) and RAB_LoadLightInfo check
 // their bounds: zeros out of range, stores dropped
 
+// Specialized false on spot-free scenes (e.g. Sponza, Bistro) to strip 2x Cos + cone ALU from local RIS loops
+[vk::constant_id(21)] const bool kHasSpotLightsSpec = true;
+
 // uniform per dispatch; filled by rtxdiBridgeInit
 struct RtxdiBridgeState
 {
@@ -122,8 +125,8 @@ struct RtxdiBridgeState
     TriangleLightTable triangleLights;
     ReSTIRDI_LocalLightSamplingMode localLightSamplingMode;
     CheckedBuffer<uint2> risBuffer;
-    // two rows per RIS entry
-    CheckedBuffer<uint4> risLightData;
+    // one 32-byte compact light pair per RIS entry (single bounds check per load)
+    CheckedBuffer<CompactLightRow> risLightData;
     // resource heap; kNoneIndex while there is no local light
     uint lightPdf;
     uint lightPdfSide;
@@ -133,6 +136,8 @@ struct RtxdiBridgeState
     uint64_t rtxdiConstants;
     // offset origin stashed by RAB_SurfaceImportanceSampleBrdf for RAB_TraceRayForLocalLight (m8 I14 F24, C-I14-1)
     float3 brdfRayOrigin;
+    // hoisted per-surface BRDF invariants used only inside single-surface RIS loops (0 VGPR cost on RAB_Surface)
+    BrdfView risBrdf;
 };
 
 static RtxdiBridgeState gRtxdiBridge;
@@ -178,7 +183,7 @@ void rtxdiBridgeInit(GpuFrameRoot root)
     gRtxdiBridge.risBuffer.address = constants[0].risBuffer;
     gRtxdiBridge.risBuffer.count = constants[0].risEntryCount;
     gRtxdiBridge.risLightData.address = constants[0].risLightData;
-    gRtxdiBridge.risLightData.count = constants[0].risEntryCount * 2;
+    gRtxdiBridge.risLightData.count = constants[0].risEntryCount;
     gRtxdiBridge.lightPdf = constants[0].lightPdf;
     gRtxdiBridge.lightPdfSide = constants[0].lightPdfSize.x;
     gRtxdiBridge.specularHitDistanceStorage = targets.specularHitDistanceStorage;
@@ -219,6 +224,21 @@ struct RAB_Surface
     float3 specularF0;
     bool isLit; // unlit (KHR_materials_unlit) surfaces take no light
 };
+
+#ifndef ENGINE_HOIST_RIS_BRDF
+#define ENGINE_HOIST_RIS_BRDF false
+#endif
+
+// Call immediately before RTXDI_SampleLightsForSurface in single-surface RIS passes to hoist view/GGX/Fresnel
+// invariants across 8-32 candidates without adding VGPRs to RAB_Surface
+void beginRisBrdf(RAB_Surface surface)
+{
+    if (ENGINE_HOIST_RIS_BRDF)
+    {
+        gRtxdiBridge.risBrdf = prepareBrdfView(surface.normal, surface.diffuseAlbedo, surface.specularF0,
+                                               surface.roughness, surface.viewDir);
+    }
+}
 
 struct RAB_Material
 {
@@ -389,11 +409,11 @@ struct RAB_LightSample
 {
     float3 l;        // unit, toward the light
     float distance;  // visibility tMax; kInfiniteDistance for directional
-    // incident, before NdotL; an area sample's is radiance / solidAnglePdf, so the shading and the target function
+    // incident, before NdotL; an area sample's is radiance * invSolidAnglePdf, so the shading and the target function
     // weigh it as the RTXDI sample's bridge does
     float3 radiance;
     float3 position; // world position for local lights; unused when distance >= kInfiniteDistance
-    float solidAnglePdf; // area samples; 0 for deltas and for an area sample that carries no light
+    float invSolidAnglePdf; // area samples (cos * area / d^2); 0 for deltas and zero-radiance area samples
 };
 
 // bounded endpoint margin for area targets (triangle lights and GI X2, m8 I14 F24): avoids close-range overshoot
@@ -413,6 +433,16 @@ RAB_LightSample RAB_EmptyLightSample()
     return sample;
 }
 
+// direct evaluation for infiniteLightBufferRegion entries (strictly LightType.Directional); avoids polymorphic dispatch
+RAB_LightSample sampleDirectionalLight(RAB_LightInfo light)
+{
+    RAB_LightSample sample = RAB_EmptyLightSample();
+    sample.l = -light.direction;
+    sample.distance = kInfiniteDistance;
+    sample.radiance = light.color * light.intensity;
+    return sample;
+}
+
 // previousFrame: last frame's row, or this frame's after a history reset. Out of range: the empty light, which shades
 // to 0 (see CheckedBuffer)
 RAB_LightInfo RAB_LoadLightInfo(uint index, bool previousFrame)
@@ -426,24 +456,22 @@ RAB_LightInfo RAB_LoadLightInfo(uint index, bool previousFrame)
     return bdaPtr<GpuLight>(rows)[index];
 }
 
-// a presampled RIS entry's light (lighting.compact_lights); the entry was stored this frame
+// a presampled RIS entry's light (lighting.compact_lights); single 32-byte bounds-checked row load
 RAB_LightInfo RAB_LoadCompactLightInfo(uint linearIndex)
 {
-    return unpackCompactLight(gRtxdiBridge.risLightData[linearIndex * 2],
-                              gRtxdiBridge.risLightData[linearIndex * 2 + 1]);
+    const CompactLightRow row = gRtxdiBridge.risLightData[linearIndex];
+    return unpackCompactLight(row.first, row.second);
 }
 
 // false: the light keeps no compact form (spot), RTXDI loads its world row instead
 bool RAB_StoreCompactLightInfo(uint linearIndex, RAB_LightInfo light)
 {
-    uint4 first;
-    uint4 second;
-    if (!packCompactLight(light, first, second))
+    CompactLightRow row;
+    if (!packCompactLight(light, row.first, row.second))
     {
         return false;
     }
-    gRtxdiBridge.risLightData[linearIndex * 2] = first;
-    gRtxdiBridge.risLightData[linearIndex * 2 + 1] = second;
+    gRtxdiBridge.risLightData[linearIndex] = row;
     return true;
 }
 
@@ -476,17 +504,21 @@ RAB_LightSample RAB_SamplePolymorphicLight(RAB_LightInfo light, RAB_Surface surf
         const TriangleLightSample area = sampleTriangleLight(asTriangleLight(light), surface.position, uv);
         sample.l = area.l;
         sample.distance = area.distance;
-        sample.radiance = area.solidAnglePdf > 0.0 ? area.radiance / area.solidAnglePdf : float3(0.0, 0.0, 0.0);
+        sample.radiance = area.radiance * area.invSolidAnglePdf;
         sample.position = area.position;
-        sample.solidAnglePdf = area.solidAnglePdf;
+        sample.invSolidAnglePdf = area.invSolidAnglePdf;
         return sample;
     }
-    const LightSample evaluated = evalLight(light, surface.position);
+    if (light.type == LightType.Directional)
+    {
+        return sampleDirectionalLight(light);
+    }
+    const LightSample evaluated = evalLocalLight(light, surface.position, kHasSpotLightsSpec);
     sample.l = evaluated.l;
     sample.distance = evaluated.distance;
     sample.radiance = evaluated.radiance;
     sample.position = light.position;
-    sample.solidAnglePdf = 0.0;
+    sample.invSolidAnglePdf = 0.0;
     return sample;
 }
 
@@ -494,12 +526,12 @@ RAB_LightSample RAB_SamplePolymorphicLight(RAB_LightInfo light, RAB_Surface surf
 // solid-angle pdf to blend
 bool RAB_IsAnalyticLightSample(RAB_LightSample sample)
 {
-    return sample.solidAnglePdf <= 0.0;
+    return sample.invSolidAnglePdf <= 0.0;
 }
 
 float RAB_LightSampleSolidAnglePdf(RAB_LightSample sample)
 {
-    return sample.solidAnglePdf;
+    return sample.invSolidAnglePdf > 0.0 ? (1.0 / sample.invSolidAnglePdf) : 0.0;
 }
 
 void RAB_GetLightDirDistance(RAB_Surface surface, RAB_LightSample sample, out float3 direction, out float distance)
@@ -558,6 +590,20 @@ float3 shadeLightSample(RAB_Surface surface, RAB_LightSample sample)
 
 float RAB_GetLightSampleTargetPdfForSurface(RAB_LightSample sample, RAB_Surface surface)
 {
+    if (ENGINE_HOIST_RIS_BRDF)
+    {
+        if (!RAB_IsSurfaceValid(surface) || !surface.isLit)
+        {
+            return 0.0;
+        }
+        const float nDotL = dot(surface.normal, sample.l);
+        if (nDotL <= 0.0 || dot(surface.geoNormal, sample.l) <= 0.0)
+        {
+            return 0.0;
+        }
+        return luminance(evalBrdfPrepared(surface.normal, surface.specularF0, gRtxdiBridge.risBrdf, sample.l, nDotL) *
+                         sample.radiance * nDotL);
+    }
     return luminance(shadeLightSample(surface, sample));
 }
 
@@ -569,13 +615,15 @@ float RAB_GetLightSampleTargetPdfForSurface(RAB_LightSample sample, RAB_Surface 
 bool visibilitySegment(float3 origin, float3 target, bool isAreaTarget, out float3 direction, out float tMax)
 {
     const float3 toTarget = target - origin;
-    const float dist = length(toTarget);
-    if (dist <= 0.0)
+    const float distSq = dot(toTarget, toTarget);
+    if (!(distSq > 0.0))
     {
         direction = float3(0.0, 0.0, 1.0);
         tMax = 0.0;
         return false;
     }
+    const float invDist = rsqrt(distSq);
+    const float dist = distSq * invDist;
     tMax = isAreaTarget ? dist - clamp(dist * 1.0e-4, kMinEndOffset, kMaxEndOffset) : dist;
     if (tMax <= 0.0)
     {
@@ -583,7 +631,7 @@ bool visibilitySegment(float3 origin, float3 target, bool isAreaTarget, out floa
         tMax = 0.0;
         return false;
     }
-    direction = toTarget / dist;
+    direction = toTarget * invDist;
     return true;
 }
 
@@ -606,7 +654,7 @@ bool lightVisibilitySegment(float3 origin, RAB_LightSample sample, out float3 di
         tMax = kInfiniteDistance;
         return true;
     }
-    return visibilitySegment(origin, sample.position, sample.solidAnglePdf > 0.0, direction, tMax);
+    return visibilitySegment(origin, sample.position, sample.invSolidAnglePdf > 0.0, direction, tMax);
 }
 
 bool traceLightVisibility(float3 origin, RAB_LightSample sample)

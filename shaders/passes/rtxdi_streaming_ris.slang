@@ -5,6 +5,7 @@ import lighting.glass;
 
 static const uint kRtxdiTile = 8; // matches src/render/vk_renderer.cpp
 
+#define ENGINE_HOIST_RIS_BRDF true
 #include "lighting/rtxdi_bridge.slang"
 #include "lighting/rtxdi_shading.slang"
 #include "Rtxdi/DI/InitialSampling.hlsli"
@@ -87,6 +88,7 @@ void rtxdiStreamingRisMain(uint3 id : SV_DispatchThreadID)
                 sampling.numInfiniteLightSamples = 0;
             }
             RAB_LightSample lightSample = RAB_EmptyLightSample();
+            beginRisBrdf(surface);
             const RTXDI_DIReservoir reservoir = RTXDI_SampleLightsForSurface(
                 rng, coherentRng, surface, sampling, constants.lightBuffer, constants.localLightRisBuffer,
                 constants.environmentLightRisBuffer, regirParameters(), lightSample);

@@ -30,6 +30,7 @@ void rtxdiTemporalMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupT
 {
     const GpuFrameRoot root = bdaPtr<GpuFrameRoot>(push.frameRoot)[0];
     rtxdiBridgeInit(root);
+    const uint2 pixel = id.xy;
     const GpuRtxdiConstants constants = loadRtxdiConstants(root);
     // uniform: after a reset the previous guides and reservoirs do not apply (undefined after a resize)
     if ((constants.resamplingMode & 1u) == 0 || !hasHistory(root))
@@ -37,8 +38,8 @@ void rtxdiTemporalMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupT
         return;
     }
     // no early return before the boiling filter: it synchronizes the whole group. Out of bounds the surface is empty
-    const RAB_Surface surface = RAB_GetGBufferSurface(int2(id.xy), false);
-    const uint2 reservoirPosition = RTXDI_PixelPosToReservoirPos(id.xy, constants.runtime.activeCheckerboardField);
+    const RAB_Surface surface = RAB_GetGBufferSurface(int2(pixel), false);
+    const uint2 reservoirPosition = RTXDI_PixelPosToReservoirPos(pixel, constants.runtime.activeCheckerboardField);
     RTXDI_DIReservoir reservoir = RTXDI_EmptyDIReservoir();
     // M8.1 BUG-C3: skip temporal reuse on unlit surfaces
     if (RAB_IsSurfaceValid(surface) && surface.isLit)
@@ -46,8 +47,8 @@ void rtxdiTemporalMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupT
         const RTXDI_DIReservoir initial = RTXDI_LoadDIReservoir(
             constants.reservoirBuffer, reservoirPosition, constants.bufferIndices.initialSamplingOutputBufferIndex);
         RTXDI_RandomSamplerState rng =
-            RTXDI_InitRandomSampler(id.xy, constants.runtime.frameIndex, RTXDI_DI_TEMPORAL_RESAMPLING_RANDOM_SEED);
-        const float3 motion = tex2D(gRtxdiBridge.current.sampled[kGuideMotion]).Load(int3(id.xy, 0)).xyz;
+            RTXDI_InitRandomSampler(pixel, constants.runtime.frameIndex, RTXDI_DI_TEMPORAL_RESAMPLING_RANDOM_SEED);
+        const float3 motion = tex2D(gRtxdiBridge.current.sampled[kGuideMotion]).Load(int3(pixel, 0)).xyz;
         int2 temporalPixel;
         RTXDI_DITemporalResamplingParameters temporal = constants.temporalResampling;
         if (kDiTemporalBiasSpec == 0u)
@@ -64,7 +65,7 @@ void rtxdiTemporalMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupT
         }
         // the shade pass evaluates the final reservoir's light again
         RAB_LightSample selectedSample = RAB_EmptyLightSample();
-        reservoir = RTXDI_DITemporalResampling(id.xy, surface, initial, rng, constants.runtime, constants.reservoirBuffer,
+        reservoir = RTXDI_DITemporalResampling(pixel, surface, initial, rng, constants.runtime, constants.reservoirBuffer,
                                                motion, constants.bufferIndices.temporalResamplingInputBufferIndex,
                                                temporal, temporalPixel, selectedSample);
     }
@@ -74,7 +75,7 @@ void rtxdiTemporalMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupT
     {
         RTXDI_BoilingFilter(localId.xy, constants.boilingFilter.boilingFilterStrength, reservoir);
     }
-    if (any(id.xy >= gRtxdiBridge.renderSize))
+    if (any(pixel >= gRtxdiBridge.renderSize))
     {
         return;
     }

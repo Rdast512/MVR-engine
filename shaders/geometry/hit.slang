@@ -114,7 +114,8 @@ public DecodedHit decodeHit(GpuFrameRoot root, RayHit hit, float3 rayDirection, 
 {
     DecodedHit decoded;
     decoded.draw = loadRayDrawContext(root, hit.rayInstance, hit.meshletRow, hit.objectToWorld);
-    const TriangleCorners corners = loadRayCornerVertices(decoded.draw, hit.triangle, hit.objectPos);
+    const TriangleCorners corners =
+        loadRayCornerVertices(decoded.draw, hit.triangle, hit.objectPos[0], hit.objectPos[1], hit.objectPos[2]);
     decoded.surface = buildRaySurface(decoded.draw, corners, hit.barycentrics, cone.width + cone.spread * hit.t,
                                       rayDirection, hit.objectToWorld, hit.worldToObject, needsTangents, needsUv1,
                                       needsNormals);
@@ -126,7 +127,8 @@ public DecodedHit decodeHitForDraw(DrawContext draw, RayHit hit, float3 rayDirec
 {
     DecodedHit decoded;
     decoded.draw = draw;
-    const TriangleCorners corners = loadRayCornerVertices(draw, hit.triangle, hit.objectPos);
+    const TriangleCorners corners =
+        loadRayCornerVertices(draw, hit.triangle, hit.objectPos[0], hit.objectPos[1], hit.objectPos[2]);
     decoded.surface = buildRaySurface(draw, corners, hit.barycentrics, cone.width + cone.spread * hit.t,
                                       rayDirection, hit.objectToWorld, hit.worldToObject, needsTangents, needsUv1,
                                       needsNormals);

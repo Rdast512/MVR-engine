@@ -450,7 +450,7 @@ void debugViewMain(uint3 id : SV_DispatchThreadID)
         {
             // about one pixel wide at any distance, from the analytic barycentric derivatives
             const TriangleCorners corners = loadTriangleCorners(draw, camera, triangle);
-            const Barycentrics bary = computeBarycentrics(corners.clip[0], corners.clip[1], corners.clip[2],
+            const Barycentrics bary = computeBarycentrics(corners.clip0, corners.clip1, corners.clip2,
                                                           pixelToNdc(float2(id.xy) + 0.5, float2(targets.renderSize)),
                                                           2.0 / float2(targets.renderSize));
             const float3 edgeDistance = bary.lambda / max(abs(bary.ddx) + abs(bary.ddy), 1e-6);

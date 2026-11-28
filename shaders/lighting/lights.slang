@@ -44,18 +44,10 @@ public float spotCone(float cosToAxis, float innerCone, float outerCone)
     return t * t;
 }
 
-// light in world space (loadWorldLight): unit direction, no node scale on intensity, range or cone
-public LightSample evalLight(GpuLight light, float3 p)
+// local punctual light (Point or Spot); allows specializing out spotCone (2x Cos) on spot-free scenes
+public LightSample evalLocalLight(GpuLight light, float3 p, bool allowSpot = true)
 {
     LightSample s;
-    if (light.type == LightType.Directional)
-    {
-        s.l = -light.direction;
-        s.radiance = light.color * light.intensity; // lux
-        s.distance = kInfiniteDistance;
-        return s;
-    }
-
     const float3 toLight = light.position - p;
     const float d2 = max(dot(toLight, toLight), 1e-12);
     const float invDist = rsqrt(d2);
@@ -63,12 +55,26 @@ public LightSample evalLight(GpuLight light, float3 p)
     s.l = toLight * invDist;
 
     float attenuation = rangeWindowSq(d2, light.range) / max(d2, kMinDistanceSquared);
-    if (light.type == LightType.Spot)
+    if (allowSpot && light.type == LightType.Spot)
     {
         attenuation *= spotCone(dot(light.direction, -s.l), light.innerCone, light.outerCone);
     }
     s.radiance = light.color * (light.intensity * attenuation); // candela
     return s;
+}
+
+// light in world space (loadWorldLight): unit direction, no node scale on intensity, range or cone
+public LightSample evalLight(GpuLight light, float3 p)
+{
+    if (light.type == LightType.Directional)
+    {
+        LightSample s;
+        s.l = -light.direction;
+        s.radiance = light.color * light.intensity; // lux
+        s.distance = kInfiniteDistance;
+        return s;
+    }
+    return evalLocalLight(light, p, true);
 }
 
 // RTXDI sample (PolymorphicLight.hlsli GetAverageDistanceToVolume; NVIDIA RTX SDKs license): the mean distance from a

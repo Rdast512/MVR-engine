@@ -21,6 +21,10 @@ static const uint kRtxdiTile = 8; // matches src/render/vk_renderer.cpp
 
 [[vk::push_constant]] ConstantBuffer<FramePushData> push;
 
+[vk::constant_id(11)] const uint kGiTemporalBiasSpec = 4u;  // 0 = Off, 1 = Basic, 3 = Raytraced, 4 = Dynamic
+[vk::constant_id(12)] const uint kGiBoilingFilterSpec = 2u; // 0 = Off, 1 = On, 2 = Dynamic
+[vk::constant_id(17)] const uint kGiDuplicationSpec = 2u;   // 0 = Off, 1 = On, 2 = Dynamic
+
 // RTXDI_PTTemporalResampling's duplication-based history reduction (Rtxdi/PT/TemporalResampling.hlsli, RTXDI 3.1;
 // m8 O11): the more of the 17x17 neighbors shared last frame's final sample, the shorter the history. Read at the
 // reprojected pixel prevPos, matching RTXDI_PTTemporalResampling (FindTemporalNeighbor takes prevPos by value)
@@ -48,15 +52,19 @@ void rtxdiGiTemporalMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_Grou
 {
     const GpuFrameRoot root = bdaPtr<GpuFrameRoot>(push.frameRoot)[0];
     rtxdiBridgeInit(root);
+    const uint2 pixel = id.xy;
+    const bool isInBounds = all(pixel < gRtxdiBridge.renderSize);
+    // When boiling filter is specialized off, no group barrier runs so out-of-bounds lanes can exit immediately
+    if (kGiBoilingFilterSpec == 0u && !isInBounds)
+    {
+        return;
+    }
     const GpuRtxdiConstants constants = loadRtxdiConstants(root);
     // uniform: after a reset the previous guides and reservoirs do not apply (undefined after a resize), after an
     // indirect mode change the reservoirs hold other samples
     const bool isHistoryValid = hasIndirectHistory(root);
-    // no early return before the boiling filter: it synchronizes the whole group. Out of bounds the reservoir stays
-    // empty so padding lanes never read unwritten VRAM into the group threshold
-    const bool isInBounds = all(id.xy < gRtxdiBridge.renderSize);
-    const RAB_Surface surface = RAB_GetGBufferSurface(int2(id.xy), false);
-    const uint2 reservoirPosition = RTXDI_PixelPosToReservoirPos(id.xy, constants.runtime.activeCheckerboardField);
+    const RAB_Surface surface = RAB_GetGBufferSurface(int2(pixel), false);
+    const uint2 reservoirPosition = RTXDI_PixelPosToReservoirPos(pixel, constants.runtime.activeCheckerboardField);
     RTXDI_GIReservoir reservoir = RTXDI_EmptyGIReservoir();
     if (isInBounds)
     {
@@ -65,21 +73,39 @@ void rtxdiGiTemporalMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_Grou
     if (isHistoryValid && RAB_IsSurfaceValid(surface))
     {
         RTXDI_RandomSamplerState rng =
-            RTXDI_InitRandomSampler(id.xy, constants.runtime.frameIndex, RTXDI_GI_TEMPORAL_RESAMPLING_RANDOM_SEED);
-        const float3 motion = tex2D(gRtxdiBridge.current.sampled[kGuideMotion]).Load(int3(id.xy, 0)).xyz;
+            RTXDI_InitRandomSampler(pixel, constants.runtime.frameIndex, RTXDI_GI_TEMPORAL_RESAMPLING_RANDOM_SEED);
+        const float3 motion = tex2D(gRtxdiBridge.current.sampled[kGuideMotion]).Load(int3(pixel, 0)).xyz;
         RTXDI_GITemporalResamplingParameters temporal = constants.giTemporalResampling;
+        if (kGiTemporalBiasSpec == 0u)
+        {
+            temporal.biasCorrectionMode = RTXDI_BIAS_CORRECTION_OFF;
+        }
+        else if (kGiTemporalBiasSpec == 1u)
+        {
+            temporal.biasCorrectionMode = RTXDI_BIAS_CORRECTION_BASIC;
+        }
+        else if (kGiTemporalBiasSpec == 3u)
+        {
+            temporal.biasCorrectionMode = RTXDI_BIAS_CORRECTION_RAY_TRACED;
+        }
         // varied per pixel, as the sample: a disocclusion's reservoirs do not all expire on one frame
         temporal.maxReservoirAge = uint(float(temporal.maxReservoirAge) * (0.5 + RTXDI_GetNextRandom(rng) * 0.5));
-        if ((constants.giFlags & kGiFlagDuplicationHistoryReduction) != 0)
+        const bool isDuplicationEnabled = kGiDuplicationSpec == 2u
+            ? ((constants.giFlags & kGiFlagDuplicationHistoryReduction) != 0)
+            : (kGiDuplicationSpec == 1u);
+        if (isDuplicationEnabled)
         {
             temporal.maxHistoryLength =
-                reducedMaxHistoryLength(root, constants, id.xy, motion.xy, temporal.maxHistoryLength);
+                reducedMaxHistoryLength(root, constants, pixel, motion.xy, temporal.maxHistoryLength);
         }
-        reservoir = RTXDI_GITemporalResampling(id.xy, surface, motion,
+        reservoir = RTXDI_GITemporalResampling(pixel, surface, motion,
                                                constants.giBufferIndices.temporalResamplingInputBufferIndex, reservoir,
                                                rng, constants.runtime, constants.giReservoirBuffer, temporal);
     }
-    if (isHistoryValid && constants.giBoilingFilter.enableBoilingFilter != 0)
+    const bool isBoilingEnabled = kGiBoilingFilterSpec == 2u
+        ? (constants.giBoilingFilter.enableBoilingFilter != 0)
+        : (kGiBoilingFilterSpec == 1u);
+    if (isHistoryValid && isBoilingEnabled)
     {
         RTXDI_GIBoilingFilter(localId.xy, constants.giBoilingFilter.boilingFilterStrength, reservoir);
     }

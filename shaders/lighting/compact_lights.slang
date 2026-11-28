@@ -14,9 +14,17 @@ import core.math;
 //
 // header (high 16 bits of second.w): LightType in bits 0-7, GpuTriangleLight.flags in bits 8-15
 
+// 32-byte compact light pair stored in risLightData (single BDA bounds check and load per RIS candidate)
+public struct CompactLightRow
+{
+    public uint4 first;
+    public uint4 second;
+};
+
 static const float kHalfMax = 65504.0;
 // M8.1 BUG-A4: reject tiny non-zero f16 subnormals so packCompactLight falls back to fp32 worldLights
 static const float kHalfMinNormal = 1.0e-4;
+static const float kOneThird = 1.0 / 3.0;
 
 // octahedral direction in two unorm16 (ndirToOctUnorm32)
 uint packOctUnorm32(float3 direction)
@@ -60,7 +68,7 @@ public bool packCompactLight(GpuLight light, out uint4 first, out uint4 second)
         {
             return false;
         }
-        const float3 centroid = triangle.v0 + (triangle.edge1 + triangle.edge2) / 3.0;
+        const float3 centroid = triangle.v0 + (triangle.edge1 + triangle.edge2) * kOneThird;
         first = uint4(asuint(centroid), packEdgeDirection(triangle.edge1, length1));
         second.x = packEdgeDirection(triangle.edge2, length2);
         second.y = packHalf2(length1, length2);
@@ -97,7 +105,7 @@ public GpuLight unpackCompactLight(uint4 first, uint4 second)
         triangle.flags = header >> 8;
         triangle.edge1 = unpackOctUnorm32(first.w) * f16tof32(second.y);
         triangle.edge2 = unpackOctUnorm32(second.x) * f16tof32(second.y >> 16);
-        triangle.v0 = asfloat(first.xyz) - (triangle.edge1 + triangle.edge2) / 3.0;
+        triangle.v0 = asfloat(first.xyz) - (triangle.edge1 + triangle.edge2) * kOneThird;
         triangle.radiance = color;
         return reinterpret<GpuLight>(triangle);
     }
@@ -108,4 +116,51 @@ public GpuLight unpackCompactLight(uint4 first, uint4 second)
     light.range = asfloat(second.x);
     light.color = color;
     return light;
+}
+
+// ReGIR cell weight directly from a 32-byte compact light row: uses stored centroid directly without v0 round-trip
+public float compactLightWeightForVolume(CompactLightRow row, float3 center, float radius)
+{
+    const uint header = row.second.w >> 16;
+    const float3 color = float3(f16tof32(row.second.z), f16tof32(row.second.z >> 16), f16tof32(row.second.w));
+    const float3 pos = asfloat(row.first.xyz);
+    if ((header & 0xffu) == uint(LightType.Triangle))
+    {
+        const uint flags = header >> 8;
+        const float3 dir1 = unpackOctUnorm32(row.first.w);
+        const float3 dir2 = unpackOctUnorm32(row.second.x);
+        const float len1 = f16tof32(row.second.y);
+        const float len2 = f16tof32(row.second.y >> 16);
+        const float3 scaledNormal = cross(dir1, dir2) * (len1 * len2);
+        const float doubleArea = length(scaledNormal);
+        if (doubleArea <= 0.0)
+        {
+            return 0.0;
+        }
+        if ((flags & kTriangleLightFlagDoubleSided) == 0)
+        {
+            // dot(centroid - v0, cross(e1, e2)) == 0, so dot(center - centroid, scaledNormal) == dot(center - v0, scaledNormal)
+            const float facing = (flags & kTriangleLightFlagMirrored) != 0 ? -1.0 : 1.0;
+            if (facing * dot(center - pos, scaledNormal) < -radius * doubleArea)
+            {
+                return 0.0;
+            }
+        }
+        const float dist = length(pos - center);
+        const float spread = dist + radius * 1.1547;
+        const float meanDistance = dist + radius * radius * radius / (spread * spread);
+        const float solidAngle = min(0.5 * doubleArea / (meanDistance * meanDistance), 2.0 * kPi);
+        return solidAngle * luminance(color);
+    }
+    // compact non-triangle lights are always Point (spots are never compacted)
+    const float intensity = asfloat(row.first.w);
+    const float range = asfloat(row.second.x);
+    const float dist = length(center - pos);
+    if (range > 0.0 && dist - radius >= range)
+    {
+        return 0.0;
+    }
+    const float spread = dist + radius * 1.1547;
+    const float meanDistance = dist + radius * radius * radius / (spread * spread);
+    return luminance(color * intensity) / (meanDistance * meanDistance);
 }

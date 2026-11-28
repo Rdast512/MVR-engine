@@ -73,7 +73,7 @@ void resolveSurface(GpuFrameRoot root, GpuTargets targets, uint2 pixel, bool isU
     const bool needsUv1 = materialUsesUv1(mat, !isUnlit, !isUnlit);
     const TriangleCorners corners = loadTriangleCorners(draw, camera, visPayloadTriangle(payload));
     const Barycentrics bary =
-        computeBarycentrics(corners.clip[0], corners.clip[1], corners.clip[2], ndc, 2.0 / targetSize);
+        computeBarycentrics(corners.clip0, corners.clip1, corners.clip2, ndc, 2.0 / targetSize);
     const Surface surface = buildSurface(draw, corners, bary, needsTangents, needsUv1);
 
     // log2(render / display): DLSS-RR reconstructs display-resolution texture detail

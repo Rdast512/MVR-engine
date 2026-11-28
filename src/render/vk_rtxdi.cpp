@@ -35,10 +35,17 @@ static_assert(std::to_underlying(ReSTIRDI_LocalLightSamplingMode::Uniform) == 0)
 static_assert(std::to_underlying(ReSTIRDI_LocalLightSamplingMode::Power_RIS) == 1);
 static_assert(std::to_underlying(ReSTIRDI_LocalLightSamplingMode::ReGIR_RIS) == 2);
 static_assert(RtxdiContext::kLocalLightSamplingModeCount == 3);
-// rtxdi_temporal.slang kDiTemporalBiasSpec matches RTXDI_BIAS_CORRECTION_*
+// rtxdi_temporal.slang / rtxdi_shade.slang / rtxdi_gi_* bias-correction specialization IDs match RTXDI_* enum values
 static_assert(std::to_underlying(ReSTIRDI_TemporalBiasCorrectionMode::Off) == 0);
 static_assert(std::to_underlying(ReSTIRDI_TemporalBiasCorrectionMode::Basic) == 1);
 static_assert(std::to_underlying(ReSTIRDI_TemporalBiasCorrectionMode::Raytraced) == 3);
+static_assert(std::to_underlying(ReSTIRDI_SpatialBiasCorrectionMode::Off) == 0);
+static_assert(std::to_underlying(ReSTIRDI_SpatialBiasCorrectionMode::Basic) == 1);
+static_assert(std::to_underlying(ReSTIRDI_SpatialBiasCorrectionMode::Pairwise) == 2);
+static_assert(std::to_underlying(ReSTIRDI_SpatialBiasCorrectionMode::Raytraced) == 3);
+static_assert(std::to_underlying(RTXDI_GIBiasCorrectionMode::Off) == 0);
+static_assert(std::to_underlying(RTXDI_GIBiasCorrectionMode::Basic) == 1);
+static_assert(std::to_underlying(RTXDI_GIBiasCorrectionMode::Raytraced) == 3);
 
 namespace
 {

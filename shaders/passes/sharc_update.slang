@@ -9,6 +9,7 @@ import material.pbr;
 import lighting.glass;
 import raytracing.trace;
 
+#define ENGINE_HOIST_RIS_BRDF true
 #include "lighting/rtxdi_bridge.slang"
 #include "lighting/path_shading.slang"
 // SHARC_UPDATE=1 (CMakeLists.txt)

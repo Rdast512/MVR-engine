@@ -11,15 +11,26 @@ import geometry.visbuffer;
 // one triangle's surface at a pixel, rebuilt from (node instance, meshlet, triangle): the vis-buffer resolve here,
 // ray hits (M2 decodeHit) with ray barycentrics and ray-cone gradients
 
-// the triangle's corners as the rasterizer saw them
+// the triangle's corners as the rasterizer saw them; scalar fields keep every corner in SSA registers (avoids Slang
+// dynamic-indexed OpVariable Function arrays when inlined into ray loops)
 public struct TriangleCorners
 {
-    public uint3 vertexIndex; // model-relative, in meshlet order (not winding-adjusted)
-    public float3 objectPos[3];
+    public uint v0; // model-relative vertex indices, in meshlet order (not winding-adjusted)
+    public uint v1;
+    public uint v2;
+    public float3 p0;
+    public float3 p1;
+    public float3 p2;
     // kept from the position load, so buildSurface does not fetch the vertices again
-    public float3 color[3];
-    public float2 texCoord[3];
-    public float4 clip[3];      // jittered; zero for ray hits
+    public float3 c0;
+    public float3 c1;
+    public float3 c2;
+    public float2 t0;
+    public float2 t1;
+    public float2 t2;
+    public float4 clip0; // jittered; zero for ray hits
+    public float4 clip1;
+    public float4 clip2;
     // front face of the winding the rasterizer received (FlipWinding applied), or the face a ray hit
     public bool isFrontFacing;
 };
@@ -35,44 +46,56 @@ public float2 loadVertexUv0(DrawContext draw, uint vertexIndex, uint packedHalf)
     return unpackHalf2x16(packedHalf);
 }
 
+void loadCornerAttribute(DrawContext draw, GpuMeshletDesc meshlet, uint localCorner, out uint vertexIndex,
+                         out float3 pos, out float3 color, out float2 texCoord)
+{
+    vertexIndex = loadMeshletVertexIndex(draw, meshlet, localCorner);
+    const GpuVertex vertex = loadVertex(draw, vertexIndex);
+    pos = vertex.pos;
+    color = unpackColorUnorm8(vertex.color);
+    texCoord = loadVertexUv0(draw, vertexIndex, vertex.texCoord);
+}
+
+void loadRayCornerAttribute(DrawContext draw, GpuMeshletDesc meshlet, GpuVertex* vertices, uint localCorner,
+                            out uint vertexIndex, out float3 color, out float2 texCoord)
+{
+    vertexIndex = loadMeshletVertexIndex(draw, meshlet, localCorner);
+    color = unpackColorUnorm8(vertices[vertexIndex].color);
+    texCoord = loadVertexUv0(draw, vertexIndex, vertices[vertexIndex].texCoord);
+}
+
 // ids, positions and the attributes loaded with them; projection and facing are the caller's
 public TriangleCorners loadCornerVertices(DrawContext draw, uint triangle)
 {
     const GpuMeshletDesc meshlet = loadMeshlet(draw);
     const uint3 local = loadMeshletTriangle(draw, meshlet, triangle);
     TriangleCorners corners;
-    [unroll]
-    for (uint i = 0; i < 3; ++i)
-    {
-        const uint vertexIndex = loadMeshletVertexIndex(draw, meshlet, local[i]);
-        corners.vertexIndex[i] = vertexIndex;
-        const GpuVertex vertex = loadVertex(draw, vertexIndex);
-        corners.objectPos[i] = vertex.pos;
-        corners.color[i] = unpackColorUnorm8(vertex.color);
-        corners.texCoord[i] = loadVertexUv0(draw, vertexIndex, vertex.texCoord);
-        corners.clip[i] = float4(0.0, 0.0, 0.0, 0.0);
-    }
+    loadCornerAttribute(draw, meshlet, local.x, corners.v0, corners.p0, corners.c0, corners.t0);
+    loadCornerAttribute(draw, meshlet, local.y, corners.v1, corners.p1, corners.c1, corners.t1);
+    loadCornerAttribute(draw, meshlet, local.z, corners.v2, corners.p2, corners.c2, corners.t2);
+    corners.clip0 = float4(0.0, 0.0, 0.0, 0.0);
+    corners.clip1 = float4(0.0, 0.0, 0.0, 0.0);
+    corners.clip2 = float4(0.0, 0.0, 0.0, 0.0);
     corners.isFrontFacing = true;
     return corners;
 }
 
 // ray-hit corners (m8 MG-P4): uses the hardware-fetched CLAS positions and skips reading GpuVertex::pos (36 B/hit)
-public TriangleCorners loadRayCornerVertices(DrawContext draw, uint triangle, float3 objectPos[3])
+public TriangleCorners loadRayCornerVertices(DrawContext draw, uint triangle, float3 p0, float3 p1, float3 p2)
 {
     const GpuMeshletDesc meshlet = loadMeshlet(draw);
     const uint3 local = loadMeshletTriangle(draw, meshlet, triangle);
     GpuVertex* vertices = bdaPtr<GpuVertex>(draw.model.vertices);
     TriangleCorners corners;
-    [unroll]
-    for (uint i = 0; i < 3; ++i)
-    {
-        const uint vertexIndex = loadMeshletVertexIndex(draw, meshlet, local[i]);
-        corners.vertexIndex[i] = vertexIndex;
-        corners.objectPos[i] = objectPos[i];
-        corners.color[i] = unpackColorUnorm8(vertices[vertexIndex].color);
-        corners.texCoord[i] = loadVertexUv0(draw, vertexIndex, vertices[vertexIndex].texCoord);
-        corners.clip[i] = float4(0.0, 0.0, 0.0, 0.0);
-    }
+    loadRayCornerAttribute(draw, meshlet, vertices, local.x, corners.v0, corners.c0, corners.t0);
+    loadRayCornerAttribute(draw, meshlet, vertices, local.y, corners.v1, corners.c1, corners.t1);
+    loadRayCornerAttribute(draw, meshlet, vertices, local.z, corners.v2, corners.c2, corners.t2);
+    corners.p0 = p0;
+    corners.p1 = p1;
+    corners.p2 = p2;
+    corners.clip0 = float4(0.0, 0.0, 0.0, 0.0);
+    corners.clip1 = float4(0.0, 0.0, 0.0, 0.0);
+    corners.clip2 = float4(0.0, 0.0, 0.0, 0.0);
     corners.isFrontFacing = true;
     return corners;
 }
@@ -81,14 +104,12 @@ public TriangleCorners loadTriangleCorners(DrawContext draw, GpuCameraData camer
 {
     TriangleCorners corners = loadCornerVertices(draw, triangle);
     const float4x4 worldViewProj = objectToClip(camera, draw.nodeInstance.worldMatrix);
-    [unroll]
-    for (uint i = 0; i < 3; ++i)
-    {
-        corners.clip[i] = jitterClip(camera, mul(worldViewProj, float4(corners.objectPos[i], 1.0)));
-    }
+    corners.clip0 = jitterClip(camera, mul(worldViewProj, float4(corners.p0, 1.0)));
+    corners.clip1 = jitterClip(camera, mul(worldViewProj, float4(corners.p1, 1.0)));
+    corners.clip2 = jitterClip(camera, mul(worldViewProj, float4(corners.p2, 1.0)));
     const bool isFlipped = (draw.nodeInstance.flags & kNodeFlagFlipWinding) != 0;
-    corners.isFrontFacing = isFlipped ? isFrontFacingHW(corners.clip[0], corners.clip[2], corners.clip[1])
-                                      : isFrontFacingHW(corners.clip[0], corners.clip[1], corners.clip[2]);
+    corners.isFrontFacing = isFlipped ? isFrontFacingHW(corners.clip0, corners.clip2, corners.clip1)
+                                      : isFrontFacingHW(corners.clip0, corners.clip1, corners.clip2);
     return corners;
 }
 
@@ -144,34 +165,33 @@ static const float3 kFallbackNormal = float3(0.0, 0.0, 1.0);
 static const float kMinConeCosine = 1e-4;
 
 // everything but the uv gradients, which raster and rays derive differently; bary.ddx/ddy are not read.
-// uv1 holds the corners' second uv set for those gradients
-Surface buildSurfaceAt(DrawContext draw, TriangleCorners corners, Barycentrics bary, out float2 uv1[3],
-                       bool needsTangents, bool needsUv1)
+// uv1_* hold the corners' second uv set for those gradients
+Surface buildSurfaceAt(DrawContext draw, TriangleCorners corners, Barycentrics bary, out float2 uv1_0,
+                       out float2 uv1_1, out float2 uv1_2, bool needsTangents, bool needsUv1)
 {
     const float4x4 world = draw.nodeInstance.worldMatrix;
-    const float3 objectPos = interpolate(bary, corners.objectPos[0], corners.objectPos[1], corners.objectPos[2]);
+    const float3 objectPos = interpolate(bary, corners.p0, corners.p1, corners.p2);
 
     Surface surface;
     surface.isFrontFacing = corners.isFrontFacing;
     surface.position = mul(world, float4(objectPos, 1.0)).xyz;
     surface.prevPosition = mul(draw.nodeInstance.prevWorldMatrix, float4(objectPos, 1.0)).xyz;
 
-    float3 normals[3];
-    float4 tangents[3];
-    [unroll]
-    for (uint i = 0; i < 3; ++i)
-    {
-        normals[i] = loadVertexNormal(draw, corners.vertexIndex[i]);
-        tangents[i] = needsTangents ? loadVertexTangent(draw, corners.vertexIndex[i]) : float4(0.0, 0.0, 0.0, 0.0);
-        uv1[i] = needsUv1 ? loadVertexUv1(draw, corners.vertexIndex[i]) : float2(0.0, 0.0);
-    }
+    const float3 n0 = loadVertexNormal(draw, corners.v0);
+    const float3 n1 = loadVertexNormal(draw, corners.v1);
+    const float3 n2 = loadVertexNormal(draw, corners.v2);
+    const float4 tan0 = needsTangents ? loadVertexTangent(draw, corners.v0) : float4(0.0, 0.0, 0.0, 0.0);
+    const float4 tan1 = needsTangents ? loadVertexTangent(draw, corners.v1) : float4(0.0, 0.0, 0.0, 0.0);
+    const float4 tan2 = needsTangents ? loadVertexTangent(draw, corners.v2) : float4(0.0, 0.0, 0.0, 0.0);
+    uv1_0 = needsUv1 ? loadVertexUv1(draw, corners.v0) : float2(0.0, 0.0);
+    uv1_1 = needsUv1 ? loadVertexUv1(draw, corners.v1) : float2(0.0, 0.0);
+    uv1_2 = needsUv1 ? loadVertexUv1(draw, corners.v2) : float2(0.0, 0.0);
 
     // front faces wind counter-clockwise in object space; the normal matrix keeps it outward under mirroring
     const float3x3 toWorldNormal = normalMatrix(world);
     const float facing = corners.isFrontFacing ? 1.0 : -1.0;
-    const float3 worldGeoNormal = mul(
-        toWorldNormal, cross(corners.objectPos[1] - corners.objectPos[0], corners.objectPos[2] - corners.objectPos[0]));
-    const float3 objectNormal = interpolate(bary, normals[0], normals[1], normals[2]);
+    const float3 worldGeoNormal = mul(toWorldNormal, cross(corners.p1 - corners.p0, corners.p2 - corners.p0));
+    const float3 objectNormal = interpolate(bary, n0, n1, n2);
     const float geoLenSq = dot(worldGeoNormal, worldGeoNormal);
     const bool hasGeoNormal = geoLenSq > kMinGeoNormalLengthSq;
     const bool hasVertexNormal = dot(objectNormal, objectNormal) > 0.0;
@@ -184,7 +204,7 @@ Surface buildSurfaceAt(DrawContext draw, TriangleCorners corners, Barycentrics b
     surface.tangent = float4(0.0, 0.0, 0.0, 0.0);
     if (needsTangents)
     {
-        const float4 objectTangent = interpolate(bary, tangents[0], tangents[1], tangents[2]);
+        const float4 objectTangent = interpolate(bary, tan0, tan1, tan2);
         if (dot(objectTangent.xyz, objectTangent.xyz) > 0.0)
         {
             // mirroring reverses the bitangent's handedness
@@ -194,9 +214,9 @@ Surface buildSurfaceAt(DrawContext draw, TriangleCorners corners, Barycentrics b
         }
     }
 
-    surface.color = interpolate(bary, corners.color[0], corners.color[1], corners.color[2]);
-    surface.uv0 = interpolate(bary, corners.texCoord[0], corners.texCoord[1], corners.texCoord[2]);
-    surface.uv1 = needsUv1 ? interpolate(bary, uv1[0], uv1[1], uv1[2]) : float2(0.0, 0.0);
+    surface.color = interpolate(bary, corners.c0, corners.c1, corners.c2);
+    surface.uv0 = interpolate(bary, corners.t0, corners.t1, corners.t2);
+    surface.uv1 = needsUv1 ? interpolate(bary, uv1_0, uv1_1, uv1_2) : float2(0.0, 0.0);
     return surface;
 }
 
@@ -204,14 +224,16 @@ Surface buildSurfaceAt(DrawContext draw, TriangleCorners corners, Barycentrics b
 public Surface buildSurface(DrawContext draw, TriangleCorners corners, Barycentrics bary,
                             bool needsTangents = true, bool needsUv1 = true)
 {
-    float2 uv1[3];
-    Surface surface = buildSurfaceAt(draw, corners, bary, uv1, needsTangents, needsUv1);
-    surface.uv0Ddx = interpolateDdx(bary, corners.texCoord[0], corners.texCoord[1], corners.texCoord[2]);
-    surface.uv0Ddy = interpolateDdy(bary, corners.texCoord[0], corners.texCoord[1], corners.texCoord[2]);
+    float2 uv1_0;
+    float2 uv1_1;
+    float2 uv1_2;
+    Surface surface = buildSurfaceAt(draw, corners, bary, uv1_0, uv1_1, uv1_2, needsTangents, needsUv1);
+    surface.uv0Ddx = interpolateDdx(bary, corners.t0, corners.t1, corners.t2);
+    surface.uv0Ddy = interpolateDdy(bary, corners.t0, corners.t1, corners.t2);
     if (needsUv1)
     {
-        surface.uv1Ddx = interpolateDdx(bary, uv1[0], uv1[1], uv1[2]);
-        surface.uv1Ddy = interpolateDdy(bary, uv1[0], uv1[1], uv1[2]);
+        surface.uv1Ddx = interpolateDdx(bary, uv1_0, uv1_1, uv1_2);
+        surface.uv1Ddy = interpolateDdy(bary, uv1_0, uv1_1, uv1_2);
     }
     else
     {
@@ -221,10 +243,10 @@ public Surface buildSurface(DrawContext draw, TriangleCorners corners, Barycentr
     return surface;
 }
 
-float uvAreaDouble(float2 uv[3])
+float uvAreaDouble(float2 a, float2 b, float2 c)
 {
-    const float2 e1 = uv[1] - uv[0];
-    const float2 e2 = uv[2] - uv[0];
+    const float2 e1 = b - a;
+    const float2 e2 = c - a;
     return abs(e1.x * e2.y - e1.y * e2.x);
 }
 
@@ -239,26 +261,15 @@ public Surface buildRaySurface(DrawContext draw, TriangleCorners corners, float2
     bary.ddx = float3(0.0, 0.0, 0.0);
     bary.ddy = float3(0.0, 0.0, 0.0);
 
-    const float3 objectPos = interpolate(bary, corners.objectPos[0], corners.objectPos[1], corners.objectPos[2]);
+    const float3 objectPos = interpolate(bary, corners.p0, corners.p1, corners.p2);
     const float3x3 toWorld = (float3x3)objectToWorld;
     // inverse-transpose of objectToWorld: normalMatrix()'s direction, mirrored or not
     const float3x3 toWorldNormal = transpose((float3x3)worldToObject);
-    const float3 edge1 = corners.objectPos[1] - corners.objectPos[0];
-    const float3 edge2 = corners.objectPos[2] - corners.objectPos[0];
+    const float3 edge1 = corners.p1 - corners.p0;
+    const float3 edge2 = corners.p2 - corners.p0;
     const float3 worldGeoNormal = mul(toWorldNormal, cross(edge1, edge2));
     const bool isFrontFacing = dot(worldGeoNormal, rayDirection) < 0.0;
     const float facing = isFrontFacing ? 1.0 : -1.0;
-
-    float3 normals[3];
-    float4 tangents[3];
-    float2 uv1[3];
-    [unroll]
-    for (uint i = 0; i < 3; ++i)
-    {
-        normals[i] = needsNormals ? loadVertexNormal(draw, corners.vertexIndex[i]) : float3(0.0, 0.0, 0.0);
-        tangents[i] = needsTangents ? loadVertexTangent(draw, corners.vertexIndex[i]) : float4(0.0, 0.0, 0.0, 0.0);
-        uv1[i] = needsUv1 ? loadVertexUv1(draw, corners.vertexIndex[i]) : float2(0.0, 0.0);
-    }
 
     Surface surface;
     surface.isFrontFacing = isFrontFacing;
@@ -271,7 +282,10 @@ public Surface buildRaySurface(DrawContext draw, TriangleCorners corners, float2
     bool hasVertexNormal = false;
     if (needsNormals)
     {
-        const float3 objectNormal = interpolate(bary, normals[0], normals[1], normals[2]);
+        const float3 n0 = loadVertexNormal(draw, corners.v0);
+        const float3 n1 = loadVertexNormal(draw, corners.v1);
+        const float3 n2 = loadVertexNormal(draw, corners.v2);
+        const float3 objectNormal = interpolate(bary, n0, n1, n2);
         hasVertexNormal = dot(objectNormal, objectNormal) > 0.0;
         if (hasVertexNormal)
         {
@@ -284,7 +298,10 @@ public Surface buildRaySurface(DrawContext draw, TriangleCorners corners, float2
     surface.tangent = float4(0.0, 0.0, 0.0, 0.0);
     if (needsTangents)
     {
-        const float4 objectTangent = interpolate(bary, tangents[0], tangents[1], tangents[2]);
+        const float4 tan0 = loadVertexTangent(draw, corners.v0);
+        const float4 tan1 = loadVertexTangent(draw, corners.v1);
+        const float4 tan2 = loadVertexTangent(draw, corners.v2);
+        const float4 objectTangent = interpolate(bary, tan0, tan1, tan2);
         if (dot(objectTangent.xyz, objectTangent.xyz) > 0.0)
         {
             const bool isFlipped = (draw.nodeInstance.flags & kNodeFlagFlipWinding) != 0;
@@ -293,9 +310,23 @@ public Surface buildRaySurface(DrawContext draw, TriangleCorners corners, float2
         }
     }
 
-    surface.color = interpolate(bary, corners.color[0], corners.color[1], corners.color[2]);
-    surface.uv0 = interpolate(bary, corners.texCoord[0], corners.texCoord[1], corners.texCoord[2]);
-    surface.uv1 = needsUv1 ? interpolate(bary, uv1[0], uv1[1], uv1[2]) : float2(0.0, 0.0);
+    surface.color = interpolate(bary, corners.c0, corners.c1, corners.c2);
+    surface.uv0 = interpolate(bary, corners.t0, corners.t1, corners.t2);
+
+    float2 uv1_0 = float2(0.0, 0.0);
+    float2 uv1_1 = float2(0.0, 0.0);
+    float2 uv1_2 = float2(0.0, 0.0);
+    if (needsUv1)
+    {
+        uv1_0 = loadVertexUv1(draw, corners.v0);
+        uv1_1 = loadVertexUv1(draw, corners.v1);
+        uv1_2 = loadVertexUv1(draw, corners.v2);
+        surface.uv1 = interpolate(bary, uv1_0, uv1_1, uv1_2);
+    }
+    else
+    {
+        surface.uv1 = float2(0.0, 0.0);
+    }
 
     float foot0 = 0.0;
     float foot1 = 0.0;
@@ -307,10 +338,10 @@ public Surface buildRaySurface(DrawContext draw, TriangleCorners corners, float2
             // a tilted surface stretches the footprint along one axis by 1/cos: sqrt keeps the area
             const float cosine = max(abs(dot(rayDirection, surface.geoNormal)), kMinConeCosine);
             const float invFootScale = coneWidth * rsqrt(cosine * worldArea);
-            foot0 = invFootScale * sqrt(uvAreaDouble(corners.texCoord));
+            foot0 = invFootScale * sqrt(uvAreaDouble(corners.t0, corners.t1, corners.t2));
             if (needsUv1)
             {
-                foot1 = invFootScale * sqrt(uvAreaDouble(uv1));
+                foot1 = invFootScale * sqrt(uvAreaDouble(uv1_0, uv1_1, uv1_2));
             }
         }
     }

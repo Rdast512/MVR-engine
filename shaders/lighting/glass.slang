@@ -47,8 +47,11 @@ public bool evaluateGlassLayer(GpuFrameRoot root, RayHit hit, float3 direction, 
                                bool isShadowWalk = false)
 {
     layer = {};
-    const DrawContext draw = loadRayDrawContext(root, hit.rayInstance, hit.meshletRow, hit.objectToWorld);
-    if (!draw.isDoubleSided)
+    // Early single-sided backface cull using hardware RayHit positions before loading nodeInstances / models / materials
+    const GpuRayInstance rayInstance = bdaPtr<GpuRayInstance>(root.rayInstances)[hit.rayInstance];
+    const GpuPrimitive primitive = bdaPtr<GpuPrimitive>(root.primitives)[rayInstance.primitiveRow];
+    const bool isDoubleSided = (primitive.flags & kPrimitiveFlagDoubleSided) != 0;
+    if (!isDoubleSided)
     {
         const float3 edge1 = hit.objectPos[1] - hit.objectPos[0];
         const float3 edge2 = hit.objectPos[2] - hit.objectPos[0];
@@ -58,7 +61,30 @@ public bool evaluateGlassLayer(GpuFrameRoot root, RayHit hit, float3 direction, 
             return false;
         }
     }
-    const uint row = materialRow(draw.primitive);
+    // Read only modelIndex and flags from GpuNodeInstance (skipping 128 B of world/prev matrices, matching loadRayDrawContext)
+    GpuNodeInstance* nodePtr = bdaPtr<GpuNodeInstance>(root.nodeInstances) + rayInstance.nodeInstanceIndex;
+    const uint modelIndex = nodePtr.modelIndex;
+    const uint nodeFlags = nodePtr.flags;
+    DrawContext draw;
+    draw.root = root;
+    draw.visibleRow = kNoneIndex;
+    draw.visible.nodeInstanceIndex = rayInstance.nodeInstanceIndex;
+    draw.visible.meshletRow = hit.meshletRow;
+    draw.nodeInstance.worldMatrix =
+        float4x4(hit.objectToWorld[0], hit.objectToWorld[1], hit.objectToWorld[2], float4(0.0, 0.0, 0.0, 1.0));
+    draw.nodeInstance.prevWorldMatrix =
+        float4x4(float4(1.0, 0.0, 0.0, 0.0), float4(0.0, 1.0, 0.0, 0.0), float4(0.0, 0.0, 1.0, 0.0),
+                 float4(0.0, 0.0, 0.0, 1.0));
+    draw.nodeInstance.entityIndex = 0;
+    draw.nodeInstance.modelIndex = modelIndex;
+    draw.nodeInstance.nodeIndex = 0;
+    draw.nodeInstance.flags = nodeFlags;
+    draw.model = bdaPtr<GpuModel>(root.models)[modelIndex];
+    draw.primitiveRow = kNoneIndex;
+    draw.primitive = primitive;
+    draw.isDoubleSided = isDoubleSided;
+
+    const uint row = materialRow(primitive);
     const GpuMaterial material = loadMaterial(root, row);
     const GpuMaterialExtension extension = loadMaterialExtension(root, row);
     const bool needsTangents = materialNeedsTangents(material);
@@ -67,17 +93,18 @@ public bool evaluateGlassLayer(GpuFrameRoot root, RayHit hit, float3 direction, 
                           (!isShadowWalk && material.emissiveTex != kNoneIndex && material.emissiveUv != 0) ||
                           (extension.transmission.tex != kNoneIndex && extension.transmission.uv != 0);
     const DecodedHit decoded = decodeHitForDraw(draw, hit, direction, cone, needsTangents, needsUv1, true);
-    // no DLSS LOD bias: glass layers are not reconstructed at display resolution beyond their color. Sample only the
-    // slots glass uses (baseColor once, shading normal, transmission, and emissive on camera walks only)
-    const float4 baseColor = sampleBaseColor(material, decoded.surface, 0.0);
+    // no DLSS LOD bias: glass layers are not reconstructed at display resolution beyond their color. Shadow walks use
+    // SampleLevel(..., 0.0) directly instead of SampleGrad(..., 0, 0)
+    const float4 baseColor = sampleBaseColor(material, decoded.surface, 0.0, isShadowWalk);
     const float4 one = float4(1.0, 1.0, 1.0, 1.0);
     const float transmission =
-        saturate(extension.transmissionFactor * sampleExtensionTexture(extension.transmission, decoded.surface, 0.0, one).r);
+        saturate(extension.transmissionFactor *
+                 sampleExtensionTexture(extension.transmission, decoded.surface, 0.0, one, isShadowWalk).r);
     // classifyTransmission keeps every glass row free of a metal-rough texture and with metallicFactor < 1
     const float metallic = saturate(material.metallicFactor);
 
     // sampleShadingNormal keeps n in the geometric hemisphere, and buildRaySurface turns that toward the ray
-    layer.normal = sampleShadingNormal(material, decoded.surface, 0.0);
+    layer.normal = sampleShadingNormal(material, decoded.surface, 0.0, isShadowWalk);
     layer.geoNormal = decoded.surface.geoNormal;
     layer.position = decoded.surface.position;
     const float u = 1.0 - saturate(dot(layer.normal, -direction));

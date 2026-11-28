@@ -40,7 +40,7 @@ float3 shadeInfiniteLightsExactly(GpuFrameRoot root, RAB_Surface surface, float3
     for (uint i = 0; i < region.numLights; ++i)
     {
         const RAB_LightInfo light = RAB_LoadLightInfo(region.firstLightIndex + i, false);
-        const RAB_LightSample sample = RAB_SamplePolymorphicLight(light, surface, float2(0.0, 0.0));
+        const RAB_LightSample sample = sampleDirectionalLight(light);
         const float3 shade = shadeLightSample(surface, sample);
         if (any(shade > 0.0))
         {

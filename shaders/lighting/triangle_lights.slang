@@ -123,8 +123,8 @@ public struct TriangleLightSample
     public float3 position;
     public float3 l; // unit, toward the light
     public float distance;
-    // solid-angle pdf of the point seen from the surface; 0: the surface sees no emitting face
-    public float solidAnglePdf;
+    // reciprocal solid-angle pdf (cos * area / d^2) of the point seen from the surface; 0: no emitting face
+    public float invSolidAnglePdf;
     public float3 radiance; // emitted toward the surface
 };
 
@@ -152,8 +152,13 @@ public TriangleLightSample sampleTriangleLight(GpuTriangleLight light, float3 su
     {
         return sample;
     }
-    // area pdf 1 / area to solid angle: d^2 / (cos * area) = 2 * d^2 / (|dot(l, cross(e1, e2))|)
-    sample.solidAnglePdf = (2.0 * distSq) / nDotL;
+    // 1 / solidAnglePdf = (cos * area) / d^2 = 0.5 * |dot(l, cross(e1, e2))| * invDist^2 (zero divisions)
+    const float invPdf = 0.5 * nDotL * (invDist * invDist);
+    if (!(invPdf > 0.0))
+    {
+        return sample;
+    }
+    sample.invSolidAnglePdf = invPdf;
     sample.radiance = light.radiance;
     return sample;
 }
@@ -172,12 +177,12 @@ public float triangleLightWeightForVolume(GpuTriangleLight light, float3 center,
     if ((light.flags & kTriangleLightFlagDoubleSided) == 0)
     {
         const float facing = (light.flags & kTriangleLightFlagMirrored) != 0 ? -1.0 : 1.0;
-        if (facing * dot(center - light.v0, scaledNormal) / doubleArea < -radius)
+        if (facing * dot(center - light.v0, scaledNormal) < -radius * doubleArea)
         {
             return 0.0;
         }
     }
-    const float3 centroid = light.v0 + (light.edge1 + light.edge2) / 3.0;
+    const float3 centroid = light.v0 + (light.edge1 + light.edge2) * (1.0 / 3.0);
     const float meanDistance = averageDistanceToVolume(length(centroid - center), radius);
     const float solidAngle = min(0.5 * doubleArea / (meanDistance * meanDistance), 2.0 * kPi);
     return solidAngle * luminance(light.radiance);

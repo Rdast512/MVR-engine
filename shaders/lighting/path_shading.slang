@@ -7,9 +7,14 @@
 #include "Rtxdi/DI/InitialSampling.hlsli"
 #include "Rtxdi/DI/SpatialResampling.hlsli"
 
+// Path-vertex sampling specialization (src/render/vk_shader_objects.cpp); defaults preserve dynamic behavior
+[vk::constant_id(8)] const uint kPathSamplingModeSpec = 3u;  // 0 = Uniform, 1 = PowerRis, 2 = RegirRis, 3 = Dynamic
+[vk::constant_id(14)] const uint kPathInfiniteExactSpec = 2u; // 0 = false, 1 = true, 2 = Dynamic
+
 bool areInfiniteLightsExactAtPathVertices(GpuRtxdiConstants constants)
 {
-    return (constants.giFlags & kGiFlagExactInfiniteLights) != 0;
+    return kPathInfiniteExactSpec == 2u ? ((constants.giFlags & kGiFlagExactInfiniteLights) != 0)
+                                        : (kPathInfiniteExactSpec == 1u);
 }
 
 // directional lights are deltas: a fixed sample, weight 1, shades one exactly without RIS noise
@@ -28,7 +33,7 @@ RAB_LightSample exactInfiniteLightSample(GpuRtxdiConstants constants, uint index
 {
     const RAB_LightInfo light =
         RAB_LoadLightInfo(constants.lightBuffer.infiniteLightBufferRegion.firstLightIndex + index, false);
-    return RAB_SamplePolymorphicLight(light, surface, float2(0.0, 0.0));
+    return sampleDirectionalLight(light);
 }
 
 // one RIS-sampled light at a lit vertex, without reuse. Light candidates alone reach every light, triangles included;
@@ -45,6 +50,18 @@ RTXDI_DIReservoir sampleLightsAt(RAB_Surface surface, GpuRtxdiConstants constant
         return RTXDI_EmptyDIReservoir();
     }
     RTXDI_DIInitialSamplingParameters sampling = constants.initialSampling;
+    if (kPathSamplingModeSpec == 0u)
+    {
+        sampling.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode_UNIFORM;
+    }
+    else if (kPathSamplingModeSpec == 1u)
+    {
+        sampling.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode_POWER_RIS;
+    }
+    else if (kPathSamplingModeSpec == 2u)
+    {
+        sampling.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode_REGIR_RIS;
+    }
     sampling.numBrdfSamples = 0;
     sampling.numLocalLightSamples = maxLocalLightSamples > 0u
                                         ? min(constants.pathLocalLightSamples, maxLocalLightSamples)
@@ -55,6 +72,7 @@ RTXDI_DIReservoir sampleLightsAt(RAB_Surface surface, GpuRtxdiConstants constant
     {
         sampling.numInfiniteLightSamples = 0;
     }
+    beginRisBrdf(surface);
     return RTXDI_SampleLightsForSurface(rng, coherentRng, surface, sampling, constants.lightBuffer,
                                         constants.localLightRisBuffer, constants.environmentLightRisBuffer,
                                         regirParameters(), lightSample);

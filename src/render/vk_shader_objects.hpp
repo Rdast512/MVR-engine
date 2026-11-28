@@ -147,18 +147,17 @@ public:
         SpecializedCache indirect;
         SpecializedCache nrcUpdate;
         SpecializedCache sharcUpdate;
+        SpecializedCache giTemporal;
         SpecializedCache giShade;
         // passes/nrc_resolve.slang: NRC's cache term into the GI reservoirs
         vk::raii::ShaderEXT nrcResolve = nullptr;
         // passes/sharc_resolve.slang: SHaRC radiance cache (M8.4)
         vk::raii::ShaderEXT sharcResolve = nullptr;
-        // passes/rtxdi_gi_temporal.slang: ReSTIR GI temporal reuse
-        vk::raii::ShaderEXT giTemporal = nullptr;
         // passes/rtxdi_gi_duplication.slang: the duplication map for history reduction
         vk::raii::ShaderEXT giDuplication = nullptr;
         // passes/combine.slang: noisyColor, the DLSS-RR color input
         vk::raii::ShaderEXT combine = nullptr;
-        // passes/glass.slang: thin-walled glass layers over noisyColor (m8 I13), specialized on glass shadow & sec DI
+        // passes/glass.slang: thin-walled glass layers over noisyColor (m8 I13), specialized on active mode
         SpecializedCache glass;
         // passes/accumulate.slang: running mean of noisyColor while the denoiser is off (Accumulation AA)
         vk::raii::ShaderEXT accumulate = nullptr;
@@ -171,20 +170,31 @@ public:
     FrameShaders frameShaders;
 
     [[nodiscard]] const vk::raii::ShaderEXT& getIndirectShader(FrameShaders::IndirectVariant variant,
-                                                               bool hasGlassShadow) const;
-    [[nodiscard]] const vk::raii::ShaderEXT& getNrcUpdateShader(bool hasGlassShadow) const;
-    [[nodiscard]] const vk::raii::ShaderEXT& getSharcUpdateShader(bool hasGlassShadow) const;
-    [[nodiscard]] const vk::raii::ShaderEXT& getGiShadeShader(bool hasGlassShadow) const;
-    [[nodiscard]] const vk::raii::ShaderEXT& getGlassShader(bool hasGlassShadow, bool isSecondaryResampling) const;
+                                                               bool hasGlassShadow, uint32_t samplingMode,
+                                                               bool isPathInfiniteExact, bool hasSpotLights) const;
+    [[nodiscard]] const vk::raii::ShaderEXT& getNrcUpdateShader(bool hasGlassShadow, uint32_t samplingMode,
+                                                                bool isPathInfiniteExact, bool hasSpotLights) const;
+    [[nodiscard]] const vk::raii::ShaderEXT& getSharcUpdateShader(bool hasGlassShadow, uint32_t samplingMode,
+                                                                  bool isPathInfiniteExact, bool hasSpotLights) const;
+    [[nodiscard]] const vk::raii::ShaderEXT& getGiTemporalShader(uint32_t biasCorrectionMode, bool hasBoilingFilter,
+                                                                 bool hasDuplicationMap) const;
+    [[nodiscard]] const vk::raii::ShaderEXT& getGiShadeShader(bool hasGlassShadow, bool isReuseEnabled,
+                                                              uint32_t spatialBiasMode, uint32_t decorrelationSpec,
+                                                              bool hasDuplicationMap, bool isFinalVisEnabled,
+                                                              bool isFinalMisEnabled) const;
+    [[nodiscard]] const vk::raii::ShaderEXT& getGlassShader(bool hasGlassShadow, bool isSecondaryResampling,
+                                                            uint32_t samplingMode, bool isPathInfiniteExact,
+                                                            bool hasSpotLights) const;
     [[nodiscard]] const vk::raii::ShaderEXT& getRtxdiStreamingRisShader(uint32_t samplingMode, bool hasBrdfSamples,
-                                                                        bool isInfiniteExact,
-                                                                        bool hasGlassShadow) const;
+                                                                        bool isInfiniteExact, bool hasGlassShadow,
+                                                                        bool hasSpotLights) const;
     [[nodiscard]] const vk::raii::ShaderEXT& getRtxdiInitialShader(uint32_t samplingMode, bool hasBrdfSamples,
-                                                                   bool isInfiniteExact) const;
+                                                                   bool isInfiniteExact, bool hasSpotLights) const;
     [[nodiscard]] const vk::raii::ShaderEXT& getRtxdiTemporalShader(uint32_t biasCorrectionMode,
-                                                                    bool hasBoilingFilter) const;
-    [[nodiscard]] const vk::raii::ShaderEXT& getRtxdiShadeShader(bool isSpatialEnabled, bool isInfiniteExact,
-                                                                 bool hasGlassShadow) const;
+                                                                    bool hasBoilingFilter, bool hasSpotLights) const;
+    [[nodiscard]] const vk::raii::ShaderEXT& getRtxdiShadeShader(bool isSpatialEnabled, uint32_t spatialBiasMode,
+                                                                 bool reuseFinalVisibility, bool isInfiniteExact,
+                                                                 bool hasGlassShadow, bool hasSpotLights) const;
 
     // passes/resolve.slang, one per MaterialBin: the resolve's DGC execution set (ResolvePushData)
     std::array<vk::raii::ShaderEXT, kMaterialBinCount> resolveShaders = {nullptr, nullptr, nullptr};

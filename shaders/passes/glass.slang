@@ -9,6 +9,9 @@ import material.pbr;
 import lighting.glass;
 import raytracing.trace;
 
+[vk::constant_id(6)] const bool kGlassSecondaryResamplingSpec = true;
+#define ENGINE_HOIST_RIS_BRDF (!kGlassSecondaryResamplingSpec)
+
 #include "lighting/rtxdi_bridge.slang"
 #include "lighting/path_shading.slang"
 #include "Rtxdi/Utils/RandomSamplerPerPassSeeds.hlsli"
@@ -23,8 +26,6 @@ static const uint kGlassTile = 8; // matches src/render/vk_renderer.cpp kFullscr
 static const uint kGlassLightSeed = 45;
 
 [[vk::push_constant]] ConstantBuffer<FramePushData> push;
-
-[vk::constant_id(6)] const bool kGlassSecondaryResamplingSpec = true;
 
 // a layer's mirror ray, shaded as X2 of the indirect pass: emission (including light triangles, since the glass
 // surface never samples direct specular reflections) and one sampled light, no indirect light and no sky until M7's
@@ -63,7 +64,7 @@ float3 diffuseShare(GpuFrameRoot root, GpuRtxdiConstants constants, float3 glass
                     float3 direction, float hitDistance, inout RTXDI_RandomSamplerState rng,
                     inout RTXDI_RandomSamplerState coherentRng)
 {
-    RAB_Surface surface;
+    RAB_Surface surface = RAB_EmptySurface();
     surface.position = layer.position;
     surface.viewDepth = hitDistance;
     surface.normal = layer.normal;
@@ -89,7 +90,6 @@ void glassMain(uint3 id : SV_DispatchThreadID)
     }
     const GpuTargets targets = loadTargets(root);
     const GpuCameraData camera = loadCamera(root);
-    const GpuRtxdiConstants constants = loadRtxdiConstants(root);
     const uint flags = root.glassFlags;
 
     // jittered vis-buffer ray from the precomputed camera basis; only viewDepth is needed from the surface behind
@@ -105,10 +105,13 @@ void glassMain(uint3 id : SV_DispatchThreadID)
     ray.Direction = rayDirScaled * invRayDirLen;
     ray.TMin = 0.0;
     ray.TMax = max(maxDepth - camera.nearZ, 0.0) * rayDirLen;
-    const float originDistance = camera.nearZ * rayDirLen;
-    const float cosine = min(invRayDirLen, 1.0);
-    const float coneSpread = pixelSpreadAngle(camera, float2(gRtxdiBridge.renderSize)) * cosine * sqrt(cosine);
-    const float coneWidth = originDistance * coneSpread;
+
+    // Defer ray-cone setup until a glass hit actually occurs (skipped on 75-95% of pixels); keep GpuRtxdiConstants
+    // read-only inside the hit branch so Slang never materializes the 1.9 KB struct in local memory (C-F1-3)
+    float originDistance = 0.0;
+    float coneSpread = 0.0;
+    float coneWidth = 0.0;
+    bool hasGlassSetup = false;
 
     RTXDI_RandomSamplerState rng = {};
     RTXDI_RandomSamplerState coherentRng = {};
@@ -132,12 +135,21 @@ void glassMain(uint3 id : SV_DispatchThreadID)
         {
             break;
         }
+        if (!hasGlassSetup)
+        {
+            originDistance = camera.nearZ * rayDirLen;
+            const float cosine = min(invRayDirLen, 1.0);
+            coneSpread = pixelSpreadAngle(camera, float2(gRtxdiBridge.renderSize)) * cosine * sqrt(cosine);
+            coneWidth = originDistance * coneSpread;
+            hasGlassSetup = true;
+        }
         RayCone cone;
         cone.spread = coneSpread;
         cone.width = coneWidth + coneSpread * travelled;
         GlassLayer layer;
         if (evaluateGlassLayer(root, hit, ray.Direction, cone, layer))
         {
+            const GpuRtxdiConstants constants = loadRtxdiConstants(root);
             if (layers == 0)
             {
                 rng = RTXDI_InitRandomSampler(pixel, constants.runtime.frameIndex, kGlassLightSeed);
@@ -155,25 +167,29 @@ void glassMain(uint3 id : SV_DispatchThreadID)
             const bool doDiffuse = (flags & kGlassFlagDiffuseShare) != 0 && any(layer.diffuseWeight > 0.0);
             if (doReflection || doDiffuse)
             {
-                const float3 glassSpawn = safeSpawnPoint(hit, layer.geoNormal);
-                if (doReflection)
+                const bool mirrorValid = doReflection && dot(reflect(ray.Direction, layer.normal), layer.geoNormal) > 0.0;
+                if (mirrorValid || doDiffuse)
                 {
-                    float reflectedDistance = 0.0;
-                    const float3 reflected = layer.reflectance * reflectedRadiance(root, constants, glassSpawn, layer,
-                                                                                   ray.Direction, hitDistance, rng,
-                                                                                   coherentRng, reflectedDistance);
-                    if (!hasGlassReflection && reflectedDistance > 0.0)
+                    const float3 glassSpawn = safeSpawnPoint(hit, layer.geoNormal);
+                    if (mirrorValid)
                     {
-                        glassReflectionDistance = reflectedDistance;
-                        hasGlassReflection = true;
+                        float reflectedDistance = 0.0;
+                        const float3 reflected = layer.reflectance * reflectedRadiance(root, constants, glassSpawn, layer,
+                                                                                       ray.Direction, hitDistance, rng,
+                                                                                       coherentRng, reflectedDistance);
+                        if (!hasGlassReflection && reflectedDistance > 0.0)
+                        {
+                            glassReflectionDistance = reflectedDistance;
+                            hasGlassReflection = true;
+                        }
+                        reflection += throughput * reflected;
+                        terms += reflected;
                     }
-                    reflection += throughput * reflected;
-                    terms += reflected;
-                }
-                if (doDiffuse)
-                {
-                    terms += diffuseShare(root, constants, glassSpawn, layer, ray.Direction, hitDistance, rng,
-                                          coherentRng);
+                    if (doDiffuse)
+                    {
+                        terms += diffuseShare(root, constants, glassSpawn, layer, ray.Direction, hitDistance, rng,
+                                              coherentRng);
+                    }
                 }
             }
             overlay += throughput * terms;

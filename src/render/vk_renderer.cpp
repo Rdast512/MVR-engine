@@ -1132,11 +1132,12 @@ void Renderer::recordDirectLight(const vk::raii::CommandBuffer& cmd)
     const uint32_t samplingMode = std::to_underlying(rtxdi.getAppliedLocalLightSamplingMode());
     const bool hasBrdfSamples = rtxdi.hasAppliedBrdfSamples() && worldLights.triangleLightCount() > 0;
     const bool isInfiniteExact = rtxdi.areDiInfiniteLightsExact();
+    const bool hasSpotLights = worldLights.hasSpotLights();
     if (mode == DirectMode::StreamingRis) {
         gpuTimer.end(cmd, GpuTimerScope::RtxdiInitial);
         gpuTimer.end(cmd, GpuTimerScope::RtxdiTemporal);
-        dispatchFullscreen(
-            cmd, shaderObjects.getRtxdiStreamingRisShader(samplingMode, hasBrdfSamples, isInfiniteExact, hasGlassShadow));
+        dispatchFullscreen(cmd, shaderObjects.getRtxdiStreamingRisShader(samplingMode, hasBrdfSamples, isInfiniteExact,
+                                                                         hasGlassShadow, hasSpotLights));
         gpuTimer.end(cmd, GpuTimerScope::RtxdiShade);
         return;
     }
@@ -1154,7 +1155,8 @@ void Renderer::recordDirectLight(const vk::raii::CommandBuffer& cmd)
     const bool hasRisCandidates =
         worldLights.localLightCount() > 0 || (worldLights.hasLights() && !isInfiniteExact);
     if (hasRisCandidates) {
-        dispatchFullscreen(cmd, shaderObjects.getRtxdiInitialShader(samplingMode, hasBrdfSamples, isInfiniteExact));
+        dispatchFullscreen(
+            cmd, shaderObjects.getRtxdiInitialShader(samplingMode, hasBrdfSamples, isInfiniteExact, hasSpotLights));
         // initial reservoirs -> the temporal pass's loads and in-place stores
         cmd.pipelineBarrier2(dependency);
     }
@@ -1162,13 +1164,16 @@ void Renderer::recordDirectLight(const vk::raii::CommandBuffer& cmd)
     if (hasRisCandidates && rtxdi.isTemporalReuseEnabled()) {
         dispatchFullscreen(
             cmd, shaderObjects.getRtxdiTemporalShader(std::to_underlying(rtxdi.getAppliedTemporalBiasCorrection()),
-                                                      rtxdi.isBoilingFilterEnabled()));
+                                                      rtxdi.isBoilingFilterEnabled(), hasSpotLights));
         // temporal reservoirs -> the spatial pass's neighbor loads
         cmd.pipelineBarrier2(dependency);
     }
     gpuTimer.end(cmd, GpuTimerScope::RtxdiTemporal);
     dispatchFullscreen(
-        cmd, shaderObjects.getRtxdiShadeShader(rtxdi.isSpatialReuseEnabled(), isInfiniteExact, hasGlassShadow));
+        cmd, shaderObjects.getRtxdiShadeShader(rtxdi.isSpatialReuseEnabled(),
+                                               std::to_underlying(rtxdi.getAppliedSpatialBiasCorrection()),
+                                               rtxdi.isFinalVisibilityReused(), isInfiniteExact, hasGlassShadow,
+                                               hasSpotLights));
     gpuTimer.end(cmd, GpuTimerScope::RtxdiShade);
 }
 
@@ -1194,6 +1199,9 @@ const vk::raii::CommandBuffer& Renderer::recordIndirect(const vk::raii::CommandB
 #endif
     const vk::DeviceAddress frameRoot = frameData.frameRootAddress(currentFrame);
     const bool hasGlassShadow = (frameGlassFlags & GlassFlag::ShadowTransmittance) != 0;
+    const uint32_t pathSamplingMode = std::to_underlying(rtxdi.getAppliedLocalLightSamplingMode());
+    const bool isPathInfiniteExact = rtxdi.arePathInfiniteLightsExact();
+    const bool hasSpotLights = worldLights.hasSpotLights();
     // a paused cache keeps its weights; prepareFrame zeroed the slot's constants, so the query pass makes no queries
     isNrcRecorded = nrc.isActive() && !isNrcPaused();
     isSharcRecorded = sharc.isActiveThisFrame();
@@ -1211,7 +1219,9 @@ const vk::raii::CommandBuffer& Renderer::recordIndirect(const vk::raii::CommandB
 #ifdef TRACY_ENABLE
         TracyVkNamedZone(gpuCtx, gpuZoneNrcUpdate, **cmd, "GPU_NrcUpdate", gpuTrace);
 #endif
-        nrc.recordUpdate(*cmd, frameRoot, shaderObjects.getNrcUpdateShader(hasGlassShadow));
+        nrc.recordUpdate(*cmd, frameRoot,
+                         shaderObjects.getNrcUpdateShader(hasGlassShadow, pathSamplingMode, isPathInfiniteExact,
+                                                          hasSpotLights));
     }
     gpuTimer.end(*cmd, GpuTimerScope::NrcUpdate);
     if (isSharcRecorded) {
@@ -1219,7 +1229,9 @@ const vk::raii::CommandBuffer& Renderer::recordIndirect(const vk::raii::CommandB
 #ifdef TRACY_ENABLE
         TracyVkNamedZone(gpuCtx, gpuZoneSharcUpdate, **cmd, "GPU_SharcUpdate", gpuTrace);
 #endif
-        sharc.recordUpdate(*cmd, currentFrame, frameRoot, shaderObjects.getSharcUpdateShader(hasGlassShadow));
+        sharc.recordUpdate(*cmd, currentFrame, frameRoot,
+                           shaderObjects.getSharcUpdateShader(hasGlassShadow, pathSamplingMode, isPathInfiniteExact,
+                                                              hasSpotLights));
     }
     gpuTimer.end(*cmd, GpuTimerScope::SharcUpdate);
     if (isSharcRecorded) {
@@ -1254,8 +1266,11 @@ const vk::raii::CommandBuffer& Renderer::recordIndirect(const vk::raii::CommandB
                 variant = isRaw ? IndirectVariant::RawPtOff : IndirectVariant::RestirGiOff;
             }
         }
-        recordIndirectPass(*cmd, shaderObjects.getIndirectShader(variant, hasGlassShadow), frameRoot,
-                           targets.getExtent(), rtxdi.isSecondaryResamplingEffective());
+        recordIndirectPass(
+            *cmd,
+            shaderObjects.getIndirectShader(variant, hasGlassShadow, pathSamplingMode, isPathInfiniteExact,
+                                            hasSpotLights),
+            frameRoot, targets.getExtent(), rtxdi.isSecondaryResamplingEffective());
     }
     gpuTimer.end(*cmd, GpuTimerScope::Indirect);
     if (isNrcRecorded) {
@@ -1317,12 +1332,18 @@ void Renderer::recordIndirectResampling(const vk::raii::CommandBuffer& cmd)
     cmd.pipelineBarrier2(dependency);
     // the reference shades the initial samples without reuse
     if (rtxdi.isGiReuseEnabled()) {
-        dispatchFullscreen(cmd, shaderObjects.frameShaders.giTemporal);
+        dispatchFullscreen(
+            cmd, shaderObjects.getGiTemporalShader(std::to_underlying(rtxdi.getAppliedGiTemporalBiasCorrection()),
+                                                   rtxdi.isGiBoilingFilterEnabled(), rtxdi.isGiDuplicationMapEnabled()));
         cmd.pipelineBarrier2(dependency);
     }
     gpuTimer.end(cmd, GpuTimerScope::GiTemporal);
     const bool hasGlassShadow = (frameGlassFlags & GlassFlag::ShadowTransmittance) != 0;
-    dispatchFullscreen(cmd, shaderObjects.getGiShadeShader(hasGlassShadow));
+    dispatchFullscreen(
+        cmd, shaderObjects.getGiShadeShader(hasGlassShadow, rtxdi.isGiReuseEnabled(),
+                                            std::to_underlying(rtxdi.getAppliedGiSpatialBiasCorrection()),
+                                            rtxdi.getAppliedGiDecorrelationSpec(), rtxdi.isGiDuplicationMapEnabled(),
+                                            rtxdi.isGiFinalVisibilityEnabled(), rtxdi.isGiFinalMisEnabled()));
     // timed with the shade pass; its counts are next frame's temporal input
     if (rtxdi.isGiDuplicationMapEnabled()) {
         // the shade pass's sample ids -> the count; this frame's temporal reads of the counts -> their overwrite
@@ -1531,7 +1552,10 @@ void Renderer::recordGlass(const vk::raii::CommandBuffer& cmd)
     cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &colorBarrier});
     recordCounterReset(cmd, glassCounters[currentFrame]);
     const bool hasGlassShadow = (frameGlassFlags & GlassFlag::ShadowTransmittance) != 0;
-    dispatchFullscreen(cmd, shaderObjects.getGlassShader(hasGlassShadow, rtxdi.isSecondaryResamplingEffective()));
+    dispatchFullscreen(
+        cmd, shaderObjects.getGlassShader(hasGlassShadow, rtxdi.isSecondaryResamplingEffective(),
+                                          std::to_underlying(rtxdi.getAppliedLocalLightSamplingMode()),
+                                          rtxdi.arePathInfiniteLightsExact(), worldLights.hasSpotLights()));
     // the counters are read on the host after the slot's fence; noisyColor's consumers order themselves
     recordCounterReadback(cmd, glassCounters[currentFrame]);
 }

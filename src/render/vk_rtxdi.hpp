@@ -421,7 +421,38 @@ public:
     {
         return appliedSettings.temporalBiasCorrection;
     }
+    [[nodiscard]] ReSTIRDI_SpatialBiasCorrectionMode getAppliedSpatialBiasCorrection() const noexcept
+    {
+        return appliedSettings.spatialBiasCorrection;
+    }
+    [[nodiscard]] bool isFinalVisibilityReused() const noexcept { return appliedSettings.isFinalVisibilityReused; }
     [[nodiscard]] bool isBoilingFilterEnabled() const noexcept { return appliedSettings.isBoilingFilterEnabled; }
+    [[nodiscard]] RTXDI_GIBiasCorrectionMode getAppliedGiTemporalBiasCorrection() const noexcept
+    {
+        return appliedGiSettings.temporalBiasCorrection;
+    }
+    [[nodiscard]] bool isGiBoilingFilterEnabled() const noexcept { return appliedGiSettings.isBoilingFilterEnabled; }
+    [[nodiscard]] RTXDI_GIBiasCorrectionMode getAppliedGiSpatialBiasCorrection() const noexcept
+    {
+        return appliedGiSettings.spatialBiasCorrection;
+    }
+    [[nodiscard]] bool isGiFinalVisibilityEnabled() const noexcept
+    {
+        return appliedGiSettings.isFinalVisibilityEnabled;
+    }
+    [[nodiscard]] bool isGiFinalMisEnabled() const noexcept { return appliedGiSettings.isFinalMisEnabled; }
+    // 0 = Off, 1 = FireflyFullTile, 2 = FireflyStandard, 3 = Dynamic (rtxdi_gi_shade.slang kGiDecorrelationSpec)
+    [[nodiscard]] uint32_t getAppliedGiDecorrelationSpec() const noexcept
+    {
+        if (!isGiReuseApplied || appliedGiSettings.decorrelationMode == RTXDI_PTDecorrelationMode::None ||
+            appliedGiSettings.decorrelationFactor <= 0.0f) {
+            return 0u;
+        }
+        if (!appliedGiSettings.isFireflyReplacementEnabled) {
+            return 3u;
+        }
+        return appliedGiSettings.isFullTileBoilingFilterEnabled ? 1u : 2u;
+    }
     // primary DI shades directional lights outside RIS; off in reference mode so kReferenceInfiniteLightSamples runs
     [[nodiscard]] bool areDiInfiniteLightsExact() const noexcept
     {

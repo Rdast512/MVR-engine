@@ -61,6 +61,58 @@ float3 viewAboveSurface(float3 n, float3 v)
     return nDotV >= kMinNDotV ? v : normalize(v + n * (kMinNDotV - nDotV));
 }
 
+// per-surface BRDF invariants hoisted across RIS candidate loops (8-32 evals per surface)
+public struct BrdfView
+{
+    public float3 v;           // viewAboveSurface(n, viewDir)
+    public float3 cDiffOverPi; // cDiff * (1 / pi)
+    public float nDotV;        // max(dot(n, v), kMinNDotV)
+    public float a2;           // ggxAlpha(roughness)^2
+    public float sqrtV;        // sqrt(nDotV^2 * (1 - a2) + a2)
+    public float f90;          // saturate(max(f0) * 50)
+};
+
+public BrdfView prepareBrdfView(float3 n, float3 cDiff, float3 f0, float roughness, float3 viewDir)
+{
+    BrdfView view;
+    view.v = viewAboveSurface(n, viewDir);
+    view.cDiffOverPi = cDiff * (1.0 / kPi);
+    view.nDotV = max(dot(n, view.v), kMinNDotV);
+    const float alpha = ggxAlpha(roughness);
+    view.a2 = alpha * alpha;
+    view.sqrtV = sqrt(view.nDotV * view.nDotV * (1.0 - view.a2) + view.a2);
+    view.f90 = saturate(max(f0.r, max(f0.g, f0.b)) * 50.0);
+    return view;
+}
+
+// caller guarantees nDotL = dot(n, l) > 0; reuses hoisted per-surface view/GGX/Fresnel invariants
+public void evalBrdfPreparedSplit(float3 n, float3 f0, BrdfView view, float3 l, float nDotL, out float3 diffuseTerm,
+                                  out float3 specularTerm)
+{
+    const float3 h = normalize(l + view.v);
+    const float nDotH = saturate(dot(n, h));
+    const float vDotH = saturate(dot(view.v, h));
+
+    const float u = saturate(1.0 - vDotH);
+    const float u2 = u * u;
+    const float3 f = f0 + (view.f90 - f0) * (u2 * u2 * u);
+
+    const float ggxV = nDotL * view.sqrtV;
+    const float ggxL = view.nDotV * sqrt(nDotL * nDotL * (1.0 - view.a2) + view.a2);
+    const float V = 0.5 / max(ggxV + ggxL, 1e-7);
+
+    diffuseTerm = (1.0 - f) * view.cDiffOverPi;
+    specularTerm = f * (ggxD(n, h, nDotH, view.a2) * V);
+}
+
+public float3 evalBrdfPrepared(float3 n, float3 f0, BrdfView view, float3 l, float nDotL)
+{
+    float3 diffuseTerm;
+    float3 specularTerm;
+    evalBrdfPreparedSplit(n, f0, view, l, nDotL, diffuseTerm, specularTerm);
+    return diffuseTerm + specularTerm;
+}
+
 // caller multiplies by radiance * NdotL once; splits diffuse and specular for GI specular-distance/MIS reuse
 public void evalBrdfSplit(float3 n, float3 cDiff, float3 f0, float roughness, float3 viewDir, float3 l,
                           out float3 diffuseTerm, out float3 specularTerm)
@@ -73,17 +125,8 @@ public void evalBrdfSplit(float3 n, float3 cDiff, float3 f0, float roughness, fl
         return;
     }
 
-    const float3 v = viewAboveSurface(n, viewDir);
-    const float3 h = normalize(l + v);
-    const float nDotV = max(dot(n, v), kMinNDotV);
-    const float nDotH = saturate(dot(n, h));
-    const float vDotH = saturate(dot(v, h));
-    const float alpha = ggxAlpha(roughness);
-    const float a2 = alpha * alpha;
-
-    const float3 f = fresnelSchlick(f0, vDotH);
-    diffuseTerm = (1.0 - f) * (cDiff * (1.0 / kPi));
-    specularTerm = f * (ggxD(n, h, nDotH, a2) * smithVisibility(nDotL, nDotV, a2));
+    const BrdfView view = prepareBrdfView(n, cDiff, f0, roughness, viewDir);
+    evalBrdfPreparedSplit(n, f0, view, l, nDotL, diffuseTerm, specularTerm);
 }
 
 // caller multiplies by radiance * NdotL once

@@ -46,8 +46,10 @@ public struct SharcUpdateHitData
 
 public struct SharcUpdatePath
 {
-    public uint cacheIndices[SHARC_PROPAGATION_DEPTH];
-    public float3 sampleWeights[SHARC_PROPAGATION_DEPTH];
+    public uint cacheIndex0;
+    public uint cacheIndex1;
+    public float3 sampleWeight0;
+    public float3 sampleWeight1;
     public uint pathLength;
 };
 
@@ -69,12 +71,10 @@ SharcParameters toVendorParams(SharcUpdateParams p)
 SharcState toVendorState(SharcUpdatePath path)
 {
     SharcState state;
-    [unroll]
-    for (uint i = 0; i < SHARC_PROPAGATION_DEPTH; ++i)
-    {
-        state.cacheIndices[i] = path.cacheIndices[i];
-        state.sampleWeights[i] = path.sampleWeights[i];
-    }
+    state.cacheIndices[0] = path.cacheIndex0;
+    state.cacheIndices[1] = path.cacheIndex1;
+    state.sampleWeights[0] = path.sampleWeight0;
+    state.sampleWeights[1] = path.sampleWeight1;
     state.pathLength = path.pathLength;
     return state;
 }
@@ -82,12 +82,10 @@ SharcState toVendorState(SharcUpdatePath path)
 SharcUpdatePath fromVendorState(SharcState state)
 {
     SharcUpdatePath path;
-    [unroll]
-    for (uint i = 0; i < SHARC_PROPAGATION_DEPTH; ++i)
-    {
-        path.cacheIndices[i] = state.cacheIndices[i];
-        path.sampleWeights[i] = state.sampleWeights[i];
-    }
+    path.cacheIndex0 = state.cacheIndices[0];
+    path.cacheIndex1 = state.cacheIndices[1];
+    path.sampleWeight0 = state.sampleWeights[0];
+    path.sampleWeight1 = state.sampleWeights[1];
     path.pathLength = state.pathLength;
     return path;
 }

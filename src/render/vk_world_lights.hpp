@@ -80,6 +80,7 @@ public:
     [[nodiscard]] uint32_t firstInfiniteLight() const;
     [[nodiscard]] uint32_t infiniteLightCount() const;
     [[nodiscard]] bool hasLights() const { return lightCount() > 0; }
+    [[nodiscard]] bool hasSpotLights() const noexcept { return assets.hasSpotLights(); }
 
     // ENGINE_LIGHT_PDF_STATS=1 diagnostic (m8 I14 F27): one-shot readback and per-material PDF breakdown
     [[nodiscard]] static bool isPdfStatsRequested();

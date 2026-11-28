@@ -2,6 +2,7 @@ import types;
 import core.binding;
 import core.frame;
 
+#define ENGINE_HOIST_RIS_BRDF true
 #include "lighting/rtxdi_bridge.slang"
 #include "Rtxdi/DI/InitialSampling.hlsli"
 #include "Rtxdi/DI/ReservoirStorage.hlsli"
@@ -25,19 +26,20 @@ void rtxdiInitialMain(uint3 id : SV_DispatchThreadID)
 {
     const GpuFrameRoot root = bdaPtr<GpuFrameRoot>(push.frameRoot)[0];
     rtxdiBridgeInit(root);
-    if (any(id.xy >= gRtxdiBridge.renderSize))
+    const uint2 pixel = id.xy;
+    if (any(pixel >= gRtxdiBridge.renderSize))
     {
         return;
     }
     const GpuRtxdiConstants constants = loadRtxdiConstants(root);
     const uint frameIndex = constants.runtime.frameIndex;
     RTXDI_RandomSamplerState rng =
-        RTXDI_InitRandomSampler(id.xy, frameIndex, RTXDI_DI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED);
+        RTXDI_InitRandomSampler(pixel, frameIndex, RTXDI_DI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED);
     // its RIS tile (Power_RIS) and its ReGIR cell jitter, shared by a 16x16 tile unless kDiFlagPerPixelLightTiles
     RTXDI_RandomSamplerState coherentRng =
-        initCoherentRandomSampler(constants, id.xy, frameIndex, RTXDI_DI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED);
+        initCoherentRandomSampler(constants, pixel, frameIndex, RTXDI_DI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED);
 
-    const RAB_Surface surface = RAB_GetGBufferSurface(int2(id.xy), false);
+    const RAB_Surface surface = RAB_GetGBufferSurface(int2(pixel), false);
     RTXDI_DIReservoir reservoir = RTXDI_EmptyDIReservoir();
     // skip DI candidate sampling on unlit surfaces
     if (RAB_IsSurfaceValid(surface) && surface.isLit)
@@ -69,6 +71,7 @@ void rtxdiInitialMain(uint3 id : SV_DispatchThreadID)
             sampling.numInfiniteLightSamples = 0;
         }
         RAB_LightSample lightSample;
+        beginRisBrdf(surface);
         // RTXDI_SampleLightsForSurface already traces initial visibility when enableInitialVisibility is set
         reservoir = RTXDI_SampleLightsForSurface(rng, coherentRng, surface, sampling, constants.lightBuffer,
                                                  constants.localLightRisBuffer, constants.environmentLightRisBuffer,
@@ -76,6 +79,6 @@ void rtxdiInitialMain(uint3 id : SV_DispatchThreadID)
     }
     // empty pixels too: rtxdi_shade loads every pixel's reservoir
     RTXDI_StoreDIReservoir(reservoir, constants.reservoirBuffer,
-                           RTXDI_PixelPosToReservoirPos(id.xy, constants.runtime.activeCheckerboardField),
+                           RTXDI_PixelPosToReservoirPos(pixel, constants.runtime.activeCheckerboardField),
                            constants.bufferIndices.initialSamplingOutputBufferIndex);
 }

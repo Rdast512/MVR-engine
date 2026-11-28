@@ -140,6 +140,7 @@ public:
     [[nodiscard]] uint32_t uploadedCount(AssetBuffer id) const noexcept;
     // leading point and spot rows of the light buffer; the directional rows follow
     [[nodiscard]] uint32_t localLightCount() const noexcept { return uploadedLocalLights; }
+    [[nodiscard]] bool hasSpotLights() const noexcept { return uploadedSpotLights > 0; }
     // bytes the model's slices occupy, shared by all its entities
     [[nodiscard]] vk::DeviceSize modelGpuBytes(ModelId modelId) const noexcept;
     // {used, capacity} summed over all asset buffers
@@ -213,6 +214,7 @@ private:
     MaterialStore& materialStore;
     LightStore& lightStore;
     uint32_t uploadedLocalLights = 0;
+    uint32_t uploadedSpotLights = 0;
 
     std::array<DeviceBuffer, kAssetBufferCount> assetBuffers;
     // indexed by ModelId (ObjectStorage::modelIds)

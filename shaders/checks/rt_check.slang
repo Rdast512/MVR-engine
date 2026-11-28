@@ -61,24 +61,22 @@ bool isInteriorPixel(GpuTargets targets, int2 pixel, bool isCovered, uint payloa
 // where the projection does not bound the triangle
 float edgeDistancePixels(TriangleCorners corners, float2 center, float2 targetSize)
 {
-    float2 screen[3];
-    [unroll]
-    for (uint i = 0; i < 3; ++i)
+    if (corners.clip0.w <= 0.0 || corners.clip1.w <= 0.0 || corners.clip2.w <= 0.0)
     {
-        if (corners.clip[i].w <= 0.0)
-        {
-            return kNoEdge;
-        }
-        screen[i] = (corners.clip[i].xy / corners.clip[i].w * 0.5 + 0.5) * targetSize;
+        return kNoEdge;
     }
-    float distance = kNoEdge;
-    [unroll]
-    for (uint i = 0; i < 3; ++i)
-    {
-        const float2 edge = screen[(i + 1) % 3] - screen[i];
-        const float2 toCenter = center - screen[i];
-        distance = min(distance, abs(edge.x * toCenter.y - edge.y * toCenter.x) / max(length(edge), 1e-12));
-    }
+    const float2 s0 = (corners.clip0.xy / corners.clip0.w * 0.5 + 0.5) * targetSize;
+    const float2 s1 = (corners.clip1.xy / corners.clip1.w * 0.5 + 0.5) * targetSize;
+    const float2 s2 = (corners.clip2.xy / corners.clip2.w * 0.5 + 0.5) * targetSize;
+    const float2 e0 = s1 - s0;
+    const float2 e1 = s2 - s1;
+    const float2 e2 = s0 - s2;
+    const float2 c0 = center - s0;
+    const float2 c1 = center - s1;
+    const float2 c2 = center - s2;
+    float distance = abs(e0.x * c0.y - e0.y * c0.x) / max(length(e0), 1e-12);
+    distance = min(distance, abs(e1.x * c1.y - e1.y * c1.x) / max(length(e1), 1e-12));
+    distance = min(distance, abs(e2.x * c2.y - e2.y * c2.x) / max(length(e2), 1e-12));
     return distance;
 }
 
@@ -151,12 +149,9 @@ bool isNearAlphaCut(GpuFrameRoot root, DrawContext draw, TriangleCorners corners
     {
         return false;
     }
-    float2 uv[3];
-    [unroll]
-    for (uint i = 0; i < 3; ++i)
-    {
-        uv[i] = baseColorUv(material, corners.texCoord[i], loadVertexUv1(draw, corners.vertexIndex[i]));
-    }
+    const float2 uv0 = baseColorUv(material, corners.t0, loadVertexUv1(draw, corners.v0));
+    const float2 uv1 = baseColorUv(material, corners.t1, loadVertexUv1(draw, corners.v1));
+    const float2 uv2 = baseColorUv(material, corners.t2, loadVertexUv1(draw, corners.v2));
     const Texture2D texture = tex2D(NonUniformResourceIndex(material.baseColorTex));
     const SamplerState sampler = samplerOf(NonUniformResourceIndex(material.baseColorSamp));
     uint width;
@@ -165,9 +160,9 @@ bool isNearAlphaCut(GpuFrameRoot root, DrawContext draw, TriangleCorners corners
     texture.GetDimensions(0, width, height, levels);
     const float2 size = float2(width, height);
     // in texels; micro-triangles are similar to their triangle
-    const float2 e0 = (uv[1] - uv[0]) * size;
-    const float2 e1 = (uv[2] - uv[1]) * size;
-    const float2 e2 = (uv[0] - uv[2]) * size;
+    const float2 e0 = (uv1 - uv0) * size;
+    const float2 e1 = (uv2 - uv1) * size;
+    const float2 e2 = (uv0 - uv2) * size;
     const float areaTexels = 0.5 * abs(e0.x * e2.y - e0.y * e2.x);
     const float longestEdge = max(length(e0), max(length(e1), length(e2)));
     const float microEdge = longestEdge / float(1u << ommSubdivisionLevel(areaTexels));
@@ -261,7 +256,7 @@ void rayCheckMain(uint3 id : SV_DispatchThreadID)
                 const TriangleCorners corners = loadTriangleCorners(draw, camera, triangle);
                 isSnapEdge = isOnSnappedEdge(root, corners, center, targetSize);
                 // the raster triangle's point on this ray
-                const Barycentrics bary = computeBarycentrics(corners.clip[0], corners.clip[1], corners.clip[2],
+                const Barycentrics bary = computeBarycentrics(corners.clip0, corners.clip1, corners.clip2,
                                                               pixelToNdc(center, targetSize), 2.0 / targetSize);
                 const Surface rasterSurface = buildSurface(draw, corners, bary);
                 const float rasterT = length(rasterSurface.position - primary.ray.Origin);
@@ -276,7 +271,7 @@ void rayCheckMain(uint3 id : SV_DispatchThreadID)
             {
                 // the resolve's surface at this pixel
                 const TriangleCorners corners = loadTriangleCorners(draw, camera, triangle);
-                const Barycentrics bary = computeBarycentrics(corners.clip[0], corners.clip[1], corners.clip[2],
+                const Barycentrics bary = computeBarycentrics(corners.clip0, corners.clip1, corners.clip2,
                                                               pixelToNdc(center, targetSize),
                                                               2.0 / targetSize);
                 const Surface raster = buildSurface(draw, corners, bary);
@@ -287,7 +282,9 @@ void rayCheckMain(uint3 id : SV_DispatchThreadID)
                 // remains is the decode chain, not the intersection. Even a 1 - u - v ulp would cross the texture
                 // unit's sub-texel steps on steep normal maps
                 TriangleCorners hitCorners = loadCornerVertices(decoded.draw, hit.triangle);
-                hitCorners.objectPos = hit.objectPos;
+                hitCorners.p0 = hit.objectPos[0];
+                hitCorners.p1 = hit.objectPos[1];
+                hitCorners.p2 = hit.objectPos[2];
                 hitCorners.isFrontFacing = traced.isFrontFacing;
                 const Surface decodedAtRaster = buildSurface(decoded.draw, hitCorners, bary);
                 normalError = angleDegrees(raster.normal, decodedAtRaster.normal);
@@ -336,7 +333,7 @@ void rayCheckMain(uint3 id : SV_DispatchThreadID)
         isSnapEdge = isOnSnappedEdge(root, corners, center, targetSize);
         if (!isSnapEdge)
         {
-            const Barycentrics bary = computeBarycentrics(corners.clip[0], corners.clip[1], corners.clip[2],
+            const Barycentrics bary = computeBarycentrics(corners.clip0, corners.clip1, corners.clip2,
                                                           pixelToNdc(center, targetSize), 2.0 / targetSize);
             isAlphaEdge = isNearAlphaCut(root, draw, corners, buildSurface(draw, corners, bary), camera.lodBias);
         }

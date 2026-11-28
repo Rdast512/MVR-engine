@@ -25,6 +25,13 @@ static const uint kRtxdiTile = 8; // matches src/render/vk_renderer.cpp
 
 [[vk::push_constant]] ConstantBuffer<FramePushData> push;
 
+[vk::constant_id(13)] const uint kGiSpatialReuseSpec = 2u;  // 0 = None, 1 = TemporalAndSpatial, 2 = Dynamic
+[vk::constant_id(15)] const uint kGiSpatialBiasSpec = 4u;   // 0 = Off, 1 = Basic, 3 = Raytraced, 4 = Dynamic
+[vk::constant_id(17)] const uint kGiDuplicationSpec = 2u;   // 0 = Off, 1 = On, 2 = Dynamic
+[vk::constant_id(18)] const uint kGiDecorrelationSpec = 3u; // 0 = Off, 1 = FireflyFullTile, 2 = FireflyStandard, 3 = Dynamic
+[vk::constant_id(19)] const uint kGiFinalVisSpec = 2u;      // 0 = Off, 1 = On, 2 = Dynamic
+[vk::constant_id(20)] const uint kGiFinalMisSpec = 2u;      // 0 = Off, 1 = On, 2 = Dynamic
+
 // full-tile firefly test (m8 I2 F15): averages weight across all in-bounds lanes of the 8x8 group instead of nonzero
 // lanes only
 groupshared float gFullTileWeights[2];
@@ -240,9 +247,10 @@ bool traceReconnection(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigi
     return true;
 }
 
-float3 shadeFinalReservoir(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin, RTXDI_GIReservoir reservoir,
-                           GiBrdfEval resEval, RTXDI_GIReservoir initial, RTXDI_GIFinalShadingParameters params,
-                           bool computeSpecularDistance, out float reconnectionSpecularDistance)
+float3 shadeFinalReservoir(GpuFrameRoot root, GpuRtxdiConstants constants, RAB_Surface surface, float3 spawnOrigin,
+                           uint2 reservoirPosition, bool isInBounds, RTXDI_GIReservoir reservoir, GiBrdfEval resEval,
+                           bool isFinalVisEnabled, bool isFinalMisEnabled, bool computeSpecularDistance,
+                           out float reconnectionSpecularDistance)
 {
     reconnectionSpecularDistance = 0.0;
     if (!RTXDI_IsValidGIReservoir(reservoir) || !resEval.isValid)
@@ -253,8 +261,7 @@ float3 shadeFinalReservoir(GpuFrameRoot root, RAB_Surface surface, float3 spawnO
     if (any(radiance > 0.0))
     {
         float3 transmittance;
-        if (!traceReconnection(root, surface, spawnOrigin, reservoir.position, params.enableFinalVisibility != 0,
-                               transmittance))
+        if (!traceReconnection(root, surface, spawnOrigin, reservoir.position, isFinalVisEnabled, transmittance))
         {
             radiance = float3(0.0, 0.0, 0.0);
         }
@@ -263,7 +270,7 @@ float3 shadeFinalReservoir(GpuFrameRoot root, RAB_Surface surface, float3 spawnO
             radiance *= transmittance;
         }
     }
-    if (params.enableFinalMIS != 0)
+    if (isFinalMisEnabled)
     {
         radiance *= 1.0 - glossyMisWeightFromEval(surface, resEval);
     }
@@ -275,10 +282,14 @@ float3 shadeFinalReservoir(GpuFrameRoot root, RAB_Surface surface, float3 spawnO
             reconnectionSpecularDistance = min(resEval.distance, kMaxSpecularHitDistance);
         }
     }
-    if (params.enableFinalMIS == 0)
+    if (!isFinalMisEnabled)
     {
         return radiance;
     }
+    // Defer initial GI reservoir load (48 B) until final MIS actually consumes it
+    const RTXDI_GIReservoir initial = isInBounds
+        ? RTXDI_LoadGIReservoir(constants.giReservoirBuffer, reservoirPosition, kGiInitialReservoirArray)
+        : RTXDI_EmptyGIReservoir();
     // traced from this surface this frame: visible by construction
     if (RTXDI_IsValidGIReservoir(initial))
     {
@@ -350,26 +361,37 @@ void rtxdiGiShadeMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupTh
 {
     const GpuFrameRoot root = bdaPtr<GpuFrameRoot>(push.frameRoot)[0];
     rtxdiBridgeInit(root);
-    // no early return before the firefly test: it synchronizes the group. Out of bounds the surface is invalid and
-    // the reservoirs stay empty, so padding lanes never add to the group threshold
-    const bool isInBounds = all(id.xy < gRtxdiBridge.renderSize);
+    const uint2 pixel = id.xy;
+    const bool isInBounds = all(pixel < gRtxdiBridge.renderSize);
+    // When decorrelation / firefly replacement is specialized off, no group barrier runs so out-of-bounds lanes exit immediately
+    if (kGiDecorrelationSpec == 0u && !isInBounds)
+    {
+        return;
+    }
     const GpuTargets targets = loadTargets(root);
     const GpuRtxdiConstants constants = loadRtxdiConstants(root);
     const RTXDI_PTDecorrelationParameters decorrelation = constants.giDecorrelation;
-    const RAB_Surface surface = RAB_GetGBufferSurface(int2(id.xy), false);
+    const RAB_Surface surface = RAB_GetGBufferSurface(int2(pixel), false);
     const float3 spawnOrigin = RAB_IsSurfaceValid(surface) ? rasterRayOrigin(surface) : float3(0.0, 0.0, 0.0);
-    const uint2 reservoirPosition = RTXDI_PixelPosToReservoirPos(id.xy, constants.runtime.activeCheckerboardField);
-    RTXDI_GIReservoir initial = RTXDI_EmptyGIReservoir();
-    if (isInBounds)
-    {
-        initial = RTXDI_LoadGIReservoir(constants.giReservoirBuffer, reservoirPosition, kGiInitialReservoirArray);
-    }
+    const uint2 reservoirPosition = RTXDI_PixelPosToReservoirPos(pixel, constants.runtime.activeCheckerboardField);
+    const bool isReuseEnabled =
+        kGiSpatialReuseSpec == 2u ? (constants.giResamplingMode != 0) : (kGiSpatialReuseSpec == 1u);
+    const bool isFinalVisEnabled =
+        kGiFinalVisSpec == 2u ? (constants.giFinalShading.enableFinalVisibility != 0) : (kGiFinalVisSpec == 1u);
+    const bool isFinalMisEnabled =
+        kGiFinalMisSpec == 2u ? (constants.giFinalShading.enableFinalMIS != 0) : (kGiFinalMisSpec == 1u);
+    const bool isDuplicationEnabled = kGiDuplicationSpec == 2u
+        ? ((constants.giFlags & kGiFlagDuplicationHistoryReduction) != 0)
+        : (kGiDuplicationSpec == 1u);
 
     float3 radiance = float3(0.0, 0.0, 0.0);
     // uniform
-    if (constants.giResamplingMode == 0)
+    if (!isReuseEnabled)
     {
         // the unbiased 1-sample estimate the reuse converges to
+        const RTXDI_GIReservoir initial = isInBounds
+            ? RTXDI_LoadGIReservoir(constants.giReservoirBuffer, reservoirPosition, kGiInitialReservoirArray)
+            : RTXDI_EmptyGIReservoir();
         radiance = shadeInitialSample(root, surface, spawnOrigin, initial);
     }
     else
@@ -380,13 +402,27 @@ void rtxdiGiShadeMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupTh
         {
             reservoir = RTXDI_LoadGIReservoir(constants.giReservoirBuffer, reservoirPosition, inputArray);
         }
-        if ((constants.giResamplingMode & 2u) != 0 && RAB_IsSurfaceValid(surface))
+        const bool isSpatialEnabled = kGiSpatialReuseSpec == 1u || (constants.giResamplingMode & 2u) != 0;
+        if (isSpatialEnabled && RAB_IsSurfaceValid(surface))
         {
             const float3 temporalPosition = reservoir.position;
-            RTXDI_RandomSamplerState rng = RTXDI_InitRandomSampler(id.xy, constants.runtime.frameIndex,
+            RTXDI_RandomSamplerState rng = RTXDI_InitRandomSampler(pixel, constants.runtime.frameIndex,
                                                                    RTXDI_GI_SPATIAL_RESAMPLING_RANDOM_SEED);
-            reservoir = RTXDI_GISpatialResampling(id.xy, surface, inputArray, reservoir, rng, constants.runtime,
-                                                  constants.giReservoirBuffer, constants.giSpatialResampling);
+            RTXDI_GISpatialResamplingParameters spatial = constants.giSpatialResampling;
+            if (kGiSpatialBiasSpec == 0u)
+            {
+                spatial.biasCorrectionMode = RTXDI_BIAS_CORRECTION_OFF;
+            }
+            else if (kGiSpatialBiasSpec == 1u)
+            {
+                spatial.biasCorrectionMode = RTXDI_BIAS_CORRECTION_BASIC;
+            }
+            else if (kGiSpatialBiasSpec == 3u)
+            {
+                spatial.biasCorrectionMode = RTXDI_BIAS_CORRECTION_RAY_TRACED;
+            }
+            reservoir = RTXDI_GISpatialResampling(pixel, surface, inputArray, reservoir, rng, constants.runtime,
+                                                  constants.giReservoirBuffer, spatial);
             // RTXDI_GISpatialResampling does not report which sample won; a neighbor's has another X2
             if ((constants.giFlags & kGiFlagSpatialAgeReset) != 0 && any(reservoir.position != temporalPosition))
             {
@@ -398,9 +434,9 @@ void rtxdiGiShadeMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupTh
             RTXDI_StoreGIReservoir(reservoir, constants.giReservoirBuffer, reservoirPosition,
                                    constants.giBufferIndices.spatialResamplingOutputBufferIndex);
             // the final reservoirs are next frame's temporal input: passes/rtxdi_gi_duplication.slang counts them
-            if ((constants.giFlags & kGiFlagDuplicationHistoryReduction) != 0)
+            if (isDuplicationEnabled)
             {
-                storageTex2D<uint, kImageFormatR32ui>(targets.giSampleIdsStorage)[id.xy] =
+                storageTex2D<uint, kImageFormatR32ui>(targets.giSampleIdsStorage)[pixel] =
                     duplicationSampleId(reservoir);
             }
         }
@@ -408,14 +444,19 @@ void rtxdiGiShadeMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupTh
         const GiBrdfEval resEval =
             RTXDI_IsValidGIReservoir(reservoir) ? evaluateGiBrdf(surface, reservoir.position) : (GiBrdfEval)0;
         // uniform: RTXDI_PTApplyDecorrelation's gate. Temporal reuse runs whenever reuse does
-        const bool isDecorrelated = decorrelation.decorrelationMode != RTXDI_PT_DECORRELATION_MODE_NONE &&
+        const bool isDecorrelated = kGiDecorrelationSpec != 0u &&
+            decorrelation.decorrelationMode != RTXDI_PT_DECORRELATION_MODE_NONE &&
             decorrelation.decorrelationFactor > 0.0 && (constants.giResamplingMode & 1u) != 0;
         bool isFirefly = false;
-        if (isDecorrelated && decorrelation.fireflyReplacementFilterEnable != 0)
+        if (isDecorrelated && (kGiDecorrelationSpec == 1u || kGiDecorrelationSpec == 2u ||
+                               decorrelation.fireflyReplacementFilterEnable != 0))
         {
             const float fireflyWeight =
                 resEval.isValid ? luminance(resEval.totalNdotL * reservoir.radiance) * reservoir.weightSum : 0.0;
-            isFirefly = (constants.giFlags & kGiFlagFullTileBoilingFilter) != 0
+            const bool useFullTile = kGiDecorrelationSpec == 1u
+                ? true
+                : (kGiDecorrelationSpec == 2u ? false : ((constants.giFlags & kGiFlagFullTileBoilingFilter) != 0));
+            isFirefly = useFullTile
                 ? fullTileBoilingFilter(localId.xy, decorrelation.fireflyReplacementFilterStrength, fireflyWeight,
                                         isInBounds)
                 : RTXDI_BoilingFilterInternal(localId.xy, decorrelation.fireflyReplacementFilterStrength,
@@ -427,9 +468,9 @@ void rtxdiGiShadeMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupTh
         if (isDecorrelated && decorrelation.decorrelationMode == RTXDI_PT_DECORRELATION_MODE_STAGNANCY && isInBounds)
         {
             smoothedStagnancy = RAB_IsSurfaceValid(surface)
-                ? smoothStagnancy(root, targets, id.xy, stagnancy, decorrelation.decorrelationEmaFactor)
+                ? smoothStagnancy(root, targets, pixel, stagnancy, decorrelation.decorrelationEmaFactor)
                 : 0.0;
-            storageTex2D<float, kImageFormatR32f>(targets.giStagnancyStorage)[id.xy] = smoothedStagnancy;
+            storageTex2D<float, kImageFormatR32f>(targets.giStagnancyStorage)[pixel] = smoothedStagnancy;
         }
         const float probability =
             isDecorrelated ? decorrelationProbability(decorrelation, smoothedStagnancy, isFirefly) : 0.0;
@@ -437,11 +478,14 @@ void rtxdiGiShadeMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupTh
         if (probability > 0.0)
         {
             RTXDI_RandomSamplerState rng =
-                RTXDI_InitRandomSampler(id.xy, constants.runtime.frameIndex, kGiDecorrelationSeed);
+                RTXDI_InitRandomSampler(pixel, constants.runtime.frameIndex, kGiDecorrelationSeed);
             isReplaced = RTXDI_GetNextRandom(rng) < probability;
         }
-        if (isReplaced)
+        if (isDecorrelated && isReplaced)
         {
+            RTXDI_GIReservoir initial = isInBounds
+                ? RTXDI_LoadGIReservoir(constants.giReservoirBuffer, reservoirPosition, kGiInitialReservoirArray)
+                : RTXDI_EmptyGIReservoir();
             if (decorrelation.fireflyReplacementBiasReduction != 0 && stagnancy == 0.0 && reservoir.weightSum > 0.0)
             {
                 initial.weightSum =
@@ -453,12 +497,12 @@ void rtxdiGiShadeMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupTh
         {
             const bool computeSpecularDistance = targets.specularHitDistanceStorage != kNoneIndex;
             float reconnectionSpecularDistance = 0.0;
-            radiance = shadeFinalReservoir(root, surface, spawnOrigin, reservoir, resEval, initial,
-                                           constants.giFinalShading, computeSpecularDistance,
-                                           reconnectionSpecularDistance);
+            radiance = shadeFinalReservoir(root, constants, surface, spawnOrigin, reservoirPosition, isInBounds,
+                                           reservoir, resEval, isFinalVisEnabled, isFinalMisEnabled,
+                                           computeSpecularDistance, reconnectionSpecularDistance);
             if (isInBounds && reconnectionSpecularDistance > 0.0)
             {
-                storageTex2D<float, kImageFormatR16f>(targets.specularHitDistanceStorage)[id.xy] =
+                storageTex2D<float, kImageFormatR16f>(targets.specularHitDistanceStorage)[pixel] =
                     reconnectionSpecularDistance;
             }
         }
@@ -468,5 +512,5 @@ void rtxdiGiShadeMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupTh
         return;
     }
     // RenderTargets::kIndirectRadianceFormat
-    storageTex2D<float4, kImageFormatRgba16f>(targets.indirectRadianceStorage)[id.xy] = float4(radiance, 1.0);
+    storageTex2D<float4, kImageFormatRgba16f>(targets.indirectRadianceStorage)[pixel] = float4(radiance, 1.0);
 }
