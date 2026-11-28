@@ -64,8 +64,8 @@ float4 getBoxCorner(float3 bboxMin, float3 bboxMax, uint n)
 // clip-space bounds of a box: xyz / |w| per corner, xy clamped to the screen after clipBoundsEnd
 public struct ClipBounds
 {
-    public float4 clipMin;
-    public float4 clipMax;
+    public float3 clipMin;
+    public float3 clipMax;
     // false: a corner sits on the eye plane, behind the eye or before the near plane. The rect and depth are then
     // meaningless and the box counts as visible for the Hi-Z, size and sub-pixel tests
     public bool isValid;
@@ -76,8 +76,8 @@ public struct ClipBounds
 public ClipBounds clipBoundsBegin()
 {
     ClipBounds bounds;
-    bounds.clipMin = float4(3.402823466e+38);
-    bounds.clipMax = float4(-3.402823466e+38);
+    bounds.clipMin = float3(3.402823466e+38);
+    bounds.clipMax = float3(-3.402823466e+38);
     bounds.isValid = true;
     bounds.andBits = ~0u;
     bounds.orBits = 0u;
@@ -87,7 +87,7 @@ public ClipBounds clipBoundsBegin()
 void clipBoundsAdd(inout ClipBounds bounds, float4 hPos)
 {
     const bool isValid = !(-kCullingEpsilon < hPos.w && hPos.w < kCullingEpsilon);
-    const float4 clip = float4(hPos.xyz / abs(hPos.w), hPos.w);
+    const float3 clip = hPos.xyz * rcp(abs(hPos.w));
     const uint bits = getCullBits(hPos);
     bounds.andBits &= bits;
     bounds.orBits |= bits;
@@ -105,17 +105,33 @@ bool clipBoundsEnd(inout ClipBounds bounds)
     return bounds.andBits == 0u;
 }
 
+// object-space box under pre-multiplied worldViewProj via incremental column steps (1 mat-vec + 7 adds)
+public bool intersectFrustumWvp(float4x4 worldViewProj, float3 bboxMin, float3 bboxMax, out ClipBounds bounds)
+{
+    const float3 extent = bboxMax - bboxMin;
+    const float4 c0 = mul(worldViewProj, float4(bboxMin, 1.0));
+    const float4 dx = extent.x * float4(worldViewProj[0][0], worldViewProj[1][0], worldViewProj[2][0], worldViewProj[3][0]);
+    const float4 dy = extent.y * float4(worldViewProj[0][1], worldViewProj[1][1], worldViewProj[2][1], worldViewProj[3][1]);
+    const float4 dz = extent.z * float4(worldViewProj[0][2], worldViewProj[1][2], worldViewProj[2][2], worldViewProj[3][2]);
+    const float4 c1 = c0 + dx;
+    const float4 c2 = c0 + dy;
+    const float4 c3 = c1 + dy;
+    bounds = clipBoundsBegin();
+    clipBoundsAdd(bounds, c0);
+    clipBoundsAdd(bounds, c1);
+    clipBoundsAdd(bounds, c2);
+    clipBoundsAdd(bounds, c3);
+    clipBoundsAdd(bounds, c0 + dz);
+    clipBoundsAdd(bounds, c1 + dz);
+    clipBoundsAdd(bounds, c2 + dz);
+    clipBoundsAdd(bounds, c3 + dz);
+    return clipBoundsEnd(bounds);
+}
+
 // object-space box under world
 public bool intersectFrustum(float4x4 viewProj, float3 bboxMin, float3 bboxMax, float4x4 world, out ClipBounds bounds)
 {
-    const float4x4 worldViewProj = mul(viewProj, world);
-    bounds = clipBoundsBegin();
-    [unroll]
-    for (uint n = 0; n < 8; ++n)
-    {
-        clipBoundsAdd(bounds, mul(worldViewProj, getBoxCorner(bboxMin, bboxMax, n)));
-    }
-    return clipBoundsEnd(bounds);
+    return intersectFrustumWvp(mul(viewProj, world), bboxMin, bboxMax, bounds);
 }
 
 // world-space AABB of a world-space sphere; clip(center + r * e_i) = clip(center) + r * column i of viewProj

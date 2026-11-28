@@ -76,6 +76,10 @@ void hizBuild(uint3 groupId : SV_GroupID, uint3 local : SV_GroupThreadID)
     const uint2 clamped = min(texel, push.dstSize - 1);
     const float value = push.isFromDepth != 0 ? reduceDepthFootprint(clamped) : reduceMip(clamped);
     storeLevel(0, texel, value);
+    if (push.levelCount <= 1)
+    {
+        return;
+    }
     level0[local.y][local.x] = value;
     GroupMemoryBarrierWithGroupSync();
 
@@ -86,6 +90,10 @@ void hizBuild(uint3 groupId : SV_GroupID, uint3 local : SV_GroupThreadID)
                                        level0[half.y + 1][half.x], level0[half.y + 1][half.x + 1]);
         storeLevel(1, groupId.xy * (kHiZTile / 2) + local.xy, value1);
         level1[local.y][local.x] = value1;
+    }
+    if (push.levelCount <= 2)
+    {
+        return;
     }
     GroupMemoryBarrierWithGroupSync();
 

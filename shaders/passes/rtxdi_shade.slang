@@ -19,6 +19,9 @@ static const uint kRtxdiTile = 8; // matches src/render/vk_renderer.cpp
 
 [[vk::push_constant]] ConstantBuffer<FramePushData> push;
 
+[vk::constant_id(10)] const uint kDiInfiniteExactSpec = 2u; // 0 = false, 1 = true, 2 = Dynamic
+[vk::constant_id(13)] const uint kDiSpatialSpec = 2u;       // 0 = false, 1 = true, 2 = Dynamic
+
 [shader("compute")]
 [numthreads(kRtxdiTile, kRtxdiTile, 1)]
 void rtxdiShadeMain(uint3 id : SV_DispatchThreadID)
@@ -43,21 +46,22 @@ void rtxdiShadeMain(uint3 id : SV_DispatchThreadID)
     const GpuRtxdiConstants constants = loadRtxdiConstants(root);
     const RAB_Surface surface = RAB_GetGBufferSurface(int2(id.xy), false);
     const uint2 reservoirPosition = RTXDI_PixelPosToReservoirPos(id.xy, constants.runtime.activeCheckerboardField);
-    const bool isInfiniteExact = (constants.diFlags & kDiFlagExactInfiniteLights) != 0;
+    const bool isInfiniteExact =
+        kDiInfiniteExactSpec == 2u ? ((constants.diFlags & kDiFlagExactInfiniteLights) != 0) : (kDiInfiniteExactSpec == 1u);
+    const bool isSpatialEnabled =
+        kDiSpatialSpec == 2u ? ((constants.resamplingMode & 2u) != 0) : (kDiSpatialSpec == 1u);
     RTXDI_DIReservoir reservoir = RTXDI_EmptyDIReservoir();
-    // uniform: without candidates the host skips rtxdi_initial and rtxdi_temporal, so the input is stale and the
-    // disocclusion boost would resample empty neighbors (M8.1 BUG-C3: also skip unlit surfaces)
+    RAB_LightSample selectedSample = RAB_EmptyLightSample();
+    // uniform: without candidates the host skips rtxdi_initial and rtxdi_temporal, so the input is stale
     if (RAB_IsSurfaceValid(surface) && surface.isLit && hasRisLightCandidates(constants, isInfiniteExact))
     {
         reservoir = RTXDI_LoadDIReservoir(constants.reservoirBuffer, reservoirPosition,
                                           constants.bufferIndices.spatialResamplingInputBufferIndex);
         // after a reset too: the neighbors are this frame's
-        if ((constants.resamplingMode & 2u) != 0)
+        if (isSpatialEnabled)
         {
             RTXDI_RandomSamplerState rng = RTXDI_InitRandomSampler(id.xy, constants.runtime.frameIndex,
                                                                    RTXDI_DI_SPATIAL_RESAMPLING_RANDOM_SEED);
-            // re-evaluated below from the final reservoir
-            RAB_LightSample selectedSample = RAB_EmptyLightSample();
             reservoir = RTXDI_DISpatialResampling(id.xy, surface, reservoir, rng, constants.runtime,
                                                   constants.reservoirBuffer,
                                                   constants.bufferIndices.spatialResamplingInputBufferIndex,
@@ -66,12 +70,18 @@ void rtxdiShadeMain(uint3 id : SV_DispatchThreadID)
     }
 
     float3 radiance = float3(0.0, 0.0, 0.0);
+    const bool isLitSurface = RAB_IsSurfaceValid(surface) && surface.isLit;
+    const float3 spawnOrigin = isLitSurface ? rasterRayOrigin(surface) : float3(0.0, 0.0, 0.0);
     if (RTXDI_IsValidDIReservoir(reservoir))
     {
-        // the resampling may have taken a neighbor's light: evaluate it at this surface
-        const RAB_LightInfo lightInfo = RAB_LoadLightInfo(RTXDI_GetDIReservoirLightIndex(reservoir), false);
-        const float2 lightUv = RTXDI_GetDIReservoirSampleUV(reservoir);
-        RAB_LightSample sample = RAB_SamplePolymorphicLight(lightInfo, surface, lightUv);
+        // reuse selectedSample when spatial resampling populated it (neighbor win or pairwise MIS)
+        RAB_LightSample sample = selectedSample;
+        if (!(sample.distance > 0.0))
+        {
+            const RAB_LightInfo lightInfo = RAB_LoadLightInfo(RTXDI_GetDIReservoirLightIndex(reservoir), false);
+            const float2 lightUv = RTXDI_GetDIReservoirSampleUV(reservoir);
+            sample = RAB_SamplePolymorphicLight(lightInfo, surface, lightUv);
+        }
         const float3 shade = shadeLightSample(surface, sample);
         if (any(shade > 0.0))
         {
@@ -84,24 +94,28 @@ void rtxdiShadeMain(uint3 id : SV_DispatchThreadID)
                 reuse.maxDistance = constants.shading.finalVisibilityMaxDistance;
                 isReused = RTXDI_GetDIReservoirVisibility(reservoir, reuse, visibility);
             }
+            float3 dir;
+            float tMax;
+            const bool hasSegment = lightVisibilitySegment(spawnOrigin, sample, dir, tMax);
             if (!isReused)
             {
-                visibility = RAB_GetConservativeVisibility(surface, sample) ? float3(1.0, 1.0, 1.0)
-                                                                           : float3(0.0, 0.0, 0.0);
+                const bool isVisible = !hasSegment || traceVisibility(gRtxdiBridge.rays, spawnOrigin, dir, 0.0, tMax);
+                visibility = isVisible ? float3(1.0, 1.0, 1.0) : float3(0.0, 0.0, 0.0);
                 // the visibility shortcut also drops an occluded sample here, keeping M
                 RTXDI_StoreVisibilityInDIReservoir(reservoir, visibility,
                                                    constants.temporalResampling.enableVisibilityShortcut != 0);
             }
-            radiance = shade * visibility * RTXDI_GetDIReservoirInvPdf(reservoir);
-            if (any(radiance > 0.0))
+            if (any(visibility > 0.0))
             {
-                radiance *= glassTransmittance(root, surface, sample);
+                const float3 transmittance =
+                    hasSegment ? shadowTransmittance(root, spawnOrigin, dir, tMax) : float3(1.0, 1.0, 1.0);
+                radiance = shade * visibility * (RTXDI_GetDIReservoirInvPdf(reservoir) * transmittance);
             }
         }
     }
-    if (isInfiniteExact && RAB_IsSurfaceValid(surface) && surface.isLit)
+    if (isInfiniteExact && isLitSurface)
     {
-        radiance += shadeInfiniteLightsExactly(root, surface, constants.lightBuffer.infiniteLightBufferRegion);
+        radiance += shadeInfiniteLightsExactly(root, surface, spawnOrigin, constants.lightBuffer.infiniteLightBufferRegion);
     }
     // empty without candidates: the next frame with candidates never reads stale reservoirs
     RTXDI_StoreDIReservoir(reservoir, constants.reservoirBuffer, reservoirPosition,

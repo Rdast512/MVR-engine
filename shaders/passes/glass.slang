@@ -24,10 +24,12 @@ static const uint kGlassLightSeed = 45;
 
 [[vk::push_constant]] ConstantBuffer<FramePushData> push;
 
+[vk::constant_id(6)] const bool kGlassSecondaryResamplingSpec = true;
+
 // a layer's mirror ray, shaded as X2 of the indirect pass: emission (including light triangles, since the glass
 // surface never samples direct specular reflections) and one sampled light, no indirect light and no sky until M7's
 // environment light (C-I13-2). coneDistance: camera to the glass hit
-float3 reflectedRadiance(GpuFrameRoot root, GpuRtxdiConstants constants, RayHit hit, GlassLayer layer,
+float3 reflectedRadiance(GpuFrameRoot root, GpuRtxdiConstants constants, float3 glassSpawn, GlassLayer layer,
                          float3 direction, float coneDistance, inout RTXDI_RandomSamplerState rng,
                          inout RTXDI_RandomSamplerState coherentRng, out float reflectedDistance)
 {
@@ -39,7 +41,7 @@ float3 reflectedRadiance(GpuFrameRoot root, GpuRtxdiConstants constants, RayHit 
     {
         return float3(0.0, 0.0, 0.0);
     }
-    mirror.Origin = safeSpawnPoint(hit, layer.geoNormal);
+    mirror.Origin = glassSpawn;
     mirror.TMin = 0.0;
     mirror.TMax = kMissDistance;
     RayHit reflected = {};
@@ -50,15 +52,16 @@ float3 reflectedRadiance(GpuFrameRoot root, GpuRtxdiConstants constants, RayHit 
     }
     reflectedDistance = min(reflected.t, kMaxSpecularHitDistance);
     const PathHit x2 = shadeRayHit(root, reflected, mirror, coneDistance, true);
-    HitOrigin origin;
-    origin.hit = reflected;
-    origin.geoNormal = x2.surface.geoNormal;
-    return x2.emissive + secondaryDirectLight(root, x2.surface, origin, constants, rng, coherentRng);
+    const float3 spawnOrigin = safeSpawnPoint(reflected, x2.surface.geoNormal);
+    return x2.emissive +
+           secondaryDirectLight(root, x2.surface, spawnOrigin, constants, rng, coherentRng,
+                                kGlassSecondaryResamplingSpec);
 }
 
 // the layer's diffuse share lit by one sampled light, Lambert only
-float3 diffuseShare(GpuFrameRoot root, GpuRtxdiConstants constants, RayHit hit, GlassLayer layer, float3 direction,
-                    float hitDistance, inout RTXDI_RandomSamplerState rng, inout RTXDI_RandomSamplerState coherentRng)
+float3 diffuseShare(GpuFrameRoot root, GpuRtxdiConstants constants, float3 glassSpawn, GlassLayer layer,
+                    float3 direction, float hitDistance, inout RTXDI_RandomSamplerState rng,
+                    inout RTXDI_RandomSamplerState coherentRng)
 {
     RAB_Surface surface;
     surface.position = layer.position;
@@ -70,10 +73,7 @@ float3 diffuseShare(GpuFrameRoot root, GpuRtxdiConstants constants, RayHit hit, 
     surface.diffuseAlbedo = layer.diffuseWeight;
     surface.specularF0 = float3(0.0, 0.0, 0.0);
     surface.isLit = true;
-    HitOrigin origin;
-    origin.hit = hit;
-    origin.geoNormal = layer.geoNormal;
-    return lambertLightAt(root, surface, origin, constants, rng, coherentRng);
+    return lambertLightAt(root, surface, glassSpawn, constants, rng, coherentRng);
 }
 
 [shader("compute")]
@@ -92,15 +92,23 @@ void glassMain(uint3 id : SV_DispatchThreadID)
     const GpuRtxdiConstants constants = loadRtxdiConstants(root);
     const uint flags = root.glassFlags;
 
-    // the jittered ray the vis buffer rasterized, ending at its surface
-    const PrimaryRay primary = primaryRay(camera, pixel, float2(gRtxdiBridge.renderSize));
-    RayDesc ray = primary.ray;
-    const RAB_Surface behind = RAB_GetGBufferSurface(int2(pixel), false);
-    if (RAB_IsSurfaceValid(behind))
-    {
-        ray.TMax = min(ray.TMax, dot(behind.position - ray.Origin, ray.Direction));
-    }
-    const float originDistance = length(ray.Origin - camera.cameraPos);
+    // jittered vis-buffer ray from the precomputed camera basis; only viewDepth is needed from the surface behind
+    const float3 rayDirScaled = camera.rayOrigin + float(pixel.x) * camera.rayDx + float(pixel.y) * camera.rayDy;
+    const float rayDirLenSq = dot(rayDirScaled, rayDirScaled);
+    const float invRayDirLen = rsqrt(rayDirLenSq);
+    const float rayDirLen = rayDirLenSq * invRayDirLen;
+    const float behindDepth = asfloat(uintTex2D(targets.current.sampled[kGuideSurface]).Load(int3(pixel, 0)).x);
+    const float maxDepth = behindDepth > 0.0 ? min(behindDepth, camera.farZ) : camera.farZ;
+
+    RayDesc ray;
+    ray.Origin = camera.cameraPos + rayDirScaled * camera.nearZ;
+    ray.Direction = rayDirScaled * invRayDirLen;
+    ray.TMin = 0.0;
+    ray.TMax = max(maxDepth - camera.nearZ, 0.0) * rayDirLen;
+    const float originDistance = camera.nearZ * rayDirLen;
+    const float cosine = min(invRayDirLen, 1.0);
+    const float coneSpread = pixelSpreadAngle(camera, float2(gRtxdiBridge.renderSize)) * cosine * sqrt(cosine);
+    const float coneWidth = originDistance * coneSpread;
 
     RTXDI_RandomSamplerState rng = {};
     RTXDI_RandomSamplerState coherentRng = {};
@@ -125,8 +133,8 @@ void glassMain(uint3 id : SV_DispatchThreadID)
             break;
         }
         RayCone cone;
-        cone.spread = primary.cone.spread;
-        cone.width = primary.cone.width + primary.cone.spread * travelled;
+        cone.spread = coneSpread;
+        cone.width = coneWidth + coneSpread * travelled;
         GlassLayer layer;
         if (evaluateGlassLayer(root, hit, ray.Direction, cone, layer))
         {
@@ -143,23 +151,30 @@ void glassMain(uint3 id : SV_DispatchThreadID)
                 // primary camera hit: never direct-light sampled, so emissive glass adds its full emission
                 terms += layer.emission;
             }
-            if ((flags & kGlassFlagReflection) != 0 && any(layer.reflectance > 0.0))
+            const bool doReflection = (flags & kGlassFlagReflection) != 0 && any(layer.reflectance > 0.0);
+            const bool doDiffuse = (flags & kGlassFlagDiffuseShare) != 0 && any(layer.diffuseWeight > 0.0);
+            if (doReflection || doDiffuse)
             {
-                float reflectedDistance = 0.0;
-                const float3 reflected = layer.reflectance * reflectedRadiance(root, constants, hit, layer,
-                                                                               ray.Direction, hitDistance, rng,
-                                                                               coherentRng, reflectedDistance);
-                if (!hasGlassReflection && reflectedDistance > 0.0)
+                const float3 glassSpawn = safeSpawnPoint(hit, layer.geoNormal);
+                if (doReflection)
                 {
-                    glassReflectionDistance = reflectedDistance;
-                    hasGlassReflection = true;
+                    float reflectedDistance = 0.0;
+                    const float3 reflected = layer.reflectance * reflectedRadiance(root, constants, glassSpawn, layer,
+                                                                                   ray.Direction, hitDistance, rng,
+                                                                                   coherentRng, reflectedDistance);
+                    if (!hasGlassReflection && reflectedDistance > 0.0)
+                    {
+                        glassReflectionDistance = reflectedDistance;
+                        hasGlassReflection = true;
+                    }
+                    reflection += throughput * reflected;
+                    terms += reflected;
                 }
-                reflection += throughput * reflected;
-                terms += reflected;
-            }
-            if ((flags & kGlassFlagDiffuseShare) != 0 && any(layer.diffuseWeight > 0.0))
-            {
-                terms += diffuseShare(root, constants, hit, layer, ray.Direction, hitDistance, rng, coherentRng);
+                if (doDiffuse)
+                {
+                    terms += diffuseShare(root, constants, glassSpawn, layer, ray.Direction, hitDistance, rng,
+                                          coherentRng);
+                }
             }
             overlay += throughput * terms;
             glassDiffuseAlbedo += throughput * layer.diffuseWeight;
@@ -175,17 +190,22 @@ void glassMain(uint3 id : SV_DispatchThreadID)
         advancePastGlass(ray, hit);
     }
 
-    // M8.5 P3: skip all 11 waveCount atomics for waves with zero glass pixels
-    if (WaveActiveAnyTrue(layers > 0))
+    // M8.5 P3: skip all waveCount atomics for waves with zero glass pixels, and cap layer bins at wave max
+    const uint maxWaveLayers = WaveActiveMax(layers);
+    if (maxWaveLayers > 0)
     {
         GpuGlassCounters* counters = bdaPtr<GpuGlassCounters>(root.glassCounters);
         waveCount(counters.pixels, layers > 0);
         waveCount(counters.earlyStops, isEarlyStop);
         // the cap was reached with throughput left; glass may or may not follow
         waveCount(counters.capped, layers == root.glassMaxLayers && !isEarlyStop);
+        [unroll]
         for (uint n = 0; n < kGlassMaxLayersLimit; ++n)
         {
-            waveCount(counters.layerPixels[n], layers == n + 1);
+            if (n < maxWaveLayers)
+            {
+                waveCount(counters.layerPixels[n], layers == n + 1);
+            }
         }
     }
 

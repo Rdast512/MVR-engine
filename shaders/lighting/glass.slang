@@ -14,6 +14,9 @@ import raytracing.trace;
 // any-hit: glass instances keep FORCE_OPAQUE, each crossing is one closest hit and the next search starts past it.
 // Port of the RTXDI FullSample GlassPass.hlsl layer loop, with base color applied once and glTF's F0 and diffuse share
 
+// specialized false when glass shadow transmittance is inactive, stripping glass decode/sampling from DI/GI passes
+public [vk::constant_id(7)] const bool kGlassShadowTransmittanceSpec = true;
+
 // I13 §2: a walk stops once its throughput luminance drops below this (GlassPass.hlsl)
 public static const float kGlassMinThroughput = 0.01;
 // crossings a walk tests per counted layer: back faces of single-sided glass pass untouched
@@ -38,27 +41,32 @@ float3 dielectricF0(GpuMaterialExtension ext)
     return min(r * r * saturate(ext.specularFactor) * ext.specularColorFactor, float3(1.0, 1.0, 1.0));
 }
 
-// Schlick from f0 to f90 at cosine mu (KHR_materials_specular scales dielectric F90 by specularFactor)
-float3 schlick(float3 f0, float3 f90, float mu)
-{
-    const float grazing = pow(1.0 - saturate(mu), 5.0);
-    return f0 + (f90 - f0) * grazing;
-}
-
 // false: a back face of single-sided glass, which a walk passes untouched. cone: the footprint at the ray origin.
-// isShadowWalk skips emissive sampling when only layer.transmittance is needed
+// isShadowWalk skips emissive, reflection, diffuse and cone gradients when only layer.transmittance is needed
 public bool evaluateGlassLayer(GpuFrameRoot root, RayHit hit, float3 direction, RayCone cone, out GlassLayer layer,
                                bool isShadowWalk = false)
 {
     layer = {};
-    const DecodedHit decoded = decodeHit(root, hit, direction, cone);
-    if (!decoded.surface.isFrontFacing && !decoded.draw.isDoubleSided)
+    const DrawContext draw = loadRayDrawContext(root, hit.rayInstance, hit.meshletRow, hit.objectToWorld);
+    if (!draw.isDoubleSided)
     {
-        return false;
+        const float3 edge1 = hit.objectPos[1] - hit.objectPos[0];
+        const float3 edge2 = hit.objectPos[2] - hit.objectPos[0];
+        const float3 worldGeoNormal = mul(transpose((float3x3)hit.worldToObject), cross(edge1, edge2));
+        if (dot(worldGeoNormal, direction) >= 0.0)
+        {
+            return false;
+        }
     }
-    const uint row = materialRow(decoded.draw.primitive);
+    const uint row = materialRow(draw.primitive);
     const GpuMaterial material = loadMaterial(root, row);
     const GpuMaterialExtension extension = loadMaterialExtension(root, row);
+    const bool needsTangents = materialNeedsTangents(material);
+    const bool needsUv1 = (material.baseColorTex != kNoneIndex && material.baseColorUv != 0) ||
+                          (needsTangents && material.normalUv != 0) ||
+                          (!isShadowWalk && material.emissiveTex != kNoneIndex && material.emissiveUv != 0) ||
+                          (extension.transmission.tex != kNoneIndex && extension.transmission.uv != 0);
+    const DecodedHit decoded = decodeHitForDraw(draw, hit, direction, cone, needsTangents, needsUv1, true);
     // no DLSS LOD bias: glass layers are not reconstructed at display resolution beyond their color. Sample only the
     // slots glass uses (baseColor once, shading normal, transmission, and emissive on camera walks only)
     const float4 baseColor = sampleBaseColor(material, decoded.surface, 0.0);
@@ -72,23 +80,33 @@ public bool evaluateGlassLayer(GpuFrameRoot root, RayHit hit, float3 direction, 
     layer.normal = sampleShadingNormal(material, decoded.surface, 0.0);
     layer.geoNormal = decoded.surface.geoNormal;
     layer.position = decoded.surface.position;
-    const float mu = saturate(dot(layer.normal, -direction));
+    const float u = 1.0 - saturate(dot(layer.normal, -direction));
+    const float u2 = u * u;
+    const float grazing = u2 * u2 * u;
     const float f90 = saturate(extension.specularFactor);
-    const float3 dielectric = schlick(dielectricF0(extension), float3(f90, f90, f90), mu);
-    const float3 conductor = schlick(baseColor.rgb, float3(1.0, 1.0, 1.0), mu);
+    const float3 dF0 = dielectricF0(extension);
+    const float3 dielectric = dF0 + (float3(f90, f90, f90) - dF0) * grazing;
     const float3 dielectricShare = (1.0 - metallic) * (1.0 - dielectric) * baseColor.rgb;
-    layer.reflectance = lerp(dielectric, conductor, metallic);
     layer.transmittance = transmission * dielectricShare;
-    layer.diffuseWeight = (1.0 - transmission) * dielectricShare;
-    layer.emission = isShadowWalk ? float3(0.0, 0.0, 0.0) : sampleEmissive(material, decoded.surface, 0.0);
+    if (!isShadowWalk)
+    {
+        const float3 conductor = metallic > 0.0 ? baseColor.rgb + (float3(1.0, 1.0, 1.0) - baseColor.rgb) * grazing
+                                                : float3(0.0, 0.0, 0.0);
+        layer.reflectance = lerp(dielectric, conductor, metallic);
+        layer.diffuseWeight = (1.0 - transmission) * dielectricShare;
+        layer.emission = sampleEmissive(material, decoded.surface, 0.0);
+    }
 
     // MASK is cut by the micromap; BLEND covers alpha of the pixel and passes the rest
     if ((material.flags & kMaterialAlphaModeMask) == uint(AlphaMode.Blend))
     {
         const float alpha = saturate(baseColor.a);
-        layer.reflectance *= alpha;
-        layer.diffuseWeight *= alpha;
-        layer.emission *= alpha;
+        if (!isShadowWalk)
+        {
+            layer.reflectance *= alpha;
+            layer.diffuseWeight *= alpha;
+            layer.emission *= alpha;
+        }
         layer.transmittance = alpha * layer.transmittance + (1.0 - alpha);
     }
     return true;
@@ -140,11 +158,10 @@ public float3 glassTransmittance(GpuFrameRoot root, float3 origin, float3 direct
     return throughput;
 }
 
-// the shadow transmittance switch: kGlassFlagShadowTransmittance is uniform per frame, so scenes without glass skip
-// the walk entirely
+// the shadow transmittance switch: specialized out when inactive, uniform per frame otherwise
 public float3 shadowTransmittance(GpuFrameRoot root, float3 origin, float3 direction, float tMax)
 {
-    if ((root.glassFlags & kGlassFlagShadowTransmittance) == 0)
+    if (!kGlassShadowTransmittanceSpec || (root.glassFlags & kGlassFlagShadowTransmittance) == 0)
     {
         return float3(1.0, 1.0, 1.0);
     }

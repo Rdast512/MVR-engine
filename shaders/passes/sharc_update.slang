@@ -90,10 +90,9 @@ void sharcUpdateMain(uint3 id : SV_DispatchThreadID)
     if (isActive)
     {
         primary.roughness = max(primary.roughness, sharc.minRoughnessOverride);
-        RasterOrigin primaryOrigin;
-        primaryOrigin.surface = primary;
+        const float3 primarySpawn = rasterRayOrigin(primary);
         const float3 direct0 = clampSharcDirect(
-            directLightAt(root, primary, primaryOrigin, rtxdiConstants, lightRng, coherentRng,
+            directLightAt(root, primary, primarySpawn, rtxdiConstants, lightRng, coherentRng,
                           sharc.updateLocalLightSamples),
             sharc.fireflyClamp);
 
@@ -102,14 +101,15 @@ void sharcUpdateMain(uint3 id : SV_DispatchThreadID)
             sharc, primary.position, primary.geoNormal, primary.diffuseAlbedo, primary.specularF0,
             float3(0.0, 0.0, 0.0));
         bool hitOverflow = false;
+        const bool trackOverflow = sharc.counters != 0;
         isActive = sharcUpdateHit(sharcParams, sharcState, hitData0, direct0, RTXDI_GetNextRandom(pathRng),
-                                  hitOverflow);
+                                  trackOverflow, hitOverflow);
         isOverflow = hitOverflow;
         if (isActive)
         {
             float3 segmentThroughput = float3(1.0, 1.0, 1.0);
             float pdf = 0.0;
-            isActive = scatterBrdf(primary, primaryOrigin, pathRng, segmentThroughput, ray, pdf);
+            isActive = scatterBrdf(primary, primarySpawn, pathRng, segmentThroughput, ray, pdf);
             if (isActive)
             {
                 sharcUpdateSetThroughput(sharcState, segmentThroughput);
@@ -119,6 +119,7 @@ void sharcUpdateMain(uint3 id : SV_DispatchThreadID)
     }
 
     const uint maxBounces = sharc.maxUpdateBounces;
+    const bool trackOverflow = sharc.counters != 0;
     for (uint bounce = 1; isActive && bounce < maxBounces; ++bounce)
     {
         RayHit hit;
@@ -138,11 +139,9 @@ void sharcUpdateMain(uint3 id : SV_DispatchThreadID)
             break;
         }
         vertex.surface.roughness = max(vertex.surface.roughness, sharc.minRoughnessOverride);
-        HitOrigin origin;
-        origin.hit = hit;
-        origin.geoNormal = vertex.surface.geoNormal;
+        const float3 spawnOrigin = safeSpawnPoint(hit, vertex.surface.geoNormal);
         const float3 direct = clampSharcDirect(
-            directLightAt(root, vertex.surface, origin, rtxdiConstants, lightRng, coherentRng,
+            directLightAt(root, vertex.surface, spawnOrigin, rtxdiConstants, lightRng, coherentRng,
                           sharc.updateLocalLightSamples),
             sharc.fireflyClamp);
 
@@ -150,7 +149,8 @@ void sharcUpdateMain(uint3 id : SV_DispatchThreadID)
             sharc, vertex.surface.position, vertex.surface.geoNormal, vertex.surface.diffuseAlbedo,
             vertex.surface.specularF0, vertex.emissive);
         bool hitOverflow = false;
-        if (!sharcUpdateHit(sharcParams, sharcState, hitData, direct, RTXDI_GetNextRandom(pathRng), hitOverflow))
+        if (!sharcUpdateHit(sharcParams, sharcState, hitData, direct, RTXDI_GetNextRandom(pathRng), trackOverflow,
+                            hitOverflow))
         {
             isOverflow = isOverflow || hitOverflow;
             break;
@@ -161,7 +161,7 @@ void sharcUpdateMain(uint3 id : SV_DispatchThreadID)
         }
         float3 segmentThroughput = float3(1.0, 1.0, 1.0);
         float pdf = 0.0;
-        if (!scatterBrdf(vertex.surface, origin, pathRng, segmentThroughput, ray, pdf))
+        if (!scatterBrdf(vertex.surface, spawnOrigin, pathRng, segmentThroughput, ray, pdf))
         {
             break;
         }

@@ -86,10 +86,11 @@ public bool sharcCanQueryVoxel(SharcSdkParams p, float3 hitPositionWorld, float 
     {
         return true;
     }
-    const float alpha = min(launchRoughness, 0.99) * min(launchRoughness, 0.99);
+    const float r = min(launchRoughness, 0.99);
+    const float alpha = r * r;
     const float alpha2 = alpha * alpha;
-    const float footprint = 2.0 * segmentLength * sqrt(0.5 * alpha2 / max(1.0 - alpha2, 1e-6));
-    return footprint > voxelSize;
+    // squared comparison of 2 * segmentLength * sqrt(0.5 * alpha2 / (1 - alpha2)) > voxelSize
+    return 2.0 * segmentLength * segmentLength * alpha2 > voxelSize * voxelSize * max(1.0 - alpha2, 1e-6);
 }
 
 public bool sharcResolveVoxel(uint entryIndex, SharcSdkParams p, float3 prevCameraPos, uint accumulationFrameNum,

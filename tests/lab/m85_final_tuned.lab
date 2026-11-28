@@ -1,0 +1,17 @@
+# M8.5 (2026-11-28) stability finalist: the I16 tuned DI. Five seeds on the base alone (lab rule), one shipped set for
+# reference; compare the m85_final_* plans against each other (spec/m8/m8_5_stable_settings.md §4). Run with
+# ENGINE_CHECK_FPS=30
+base    di=tuned gi=shipped frame=shipped
+seeds   5
+cases   cafe.tables cafe.dining sponza.gallery sponza.courtyard bistro.street
+views   Lit
+kinds   stability diBias giBias
+sets    di=shipped gi=shipped frame=shipped
+cases   sponza.gallery sponza.courtyard
+views   Lit
+kinds   lightChange
+sets    di=shipped gi=shipped frame=shipped
+cases   cafe.tables cafe.dining sponza.gallery bistro.street
+views   Lit
+kinds   screenEdge
+sets    di=shipped gi=shipped frame=shipped

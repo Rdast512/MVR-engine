@@ -109,14 +109,27 @@ public bool traceClosest(GpuFrameRoot root, RayDesc ray, out RayHit hit)
 }
 
 // the vis-buffer decode chain from (node instance, meshlet, triangle); positions and transforms come from the hit
-// (m8 MG-P4)
-public DecodedHit decodeHit(GpuFrameRoot root, RayHit hit, float3 rayDirection, RayCone cone)
+public DecodedHit decodeHit(GpuFrameRoot root, RayHit hit, float3 rayDirection, RayCone cone,
+                            bool needsTangents = true, bool needsUv1 = true, bool needsNormals = true)
 {
     DecodedHit decoded;
     decoded.draw = loadRayDrawContext(root, hit.rayInstance, hit.meshletRow, hit.objectToWorld);
     const TriangleCorners corners = loadRayCornerVertices(decoded.draw, hit.triangle, hit.objectPos);
     decoded.surface = buildRaySurface(decoded.draw, corners, hit.barycentrics, cone.width + cone.spread * hit.t,
-                                      rayDirection, hit.objectToWorld, hit.worldToObject);
+                                      rayDirection, hit.objectToWorld, hit.worldToObject, needsTangents, needsUv1,
+                                      needsNormals);
+    return decoded;
+}
+
+public DecodedHit decodeHitForDraw(DrawContext draw, RayHit hit, float3 rayDirection, RayCone cone,
+                                   bool needsTangents = true, bool needsUv1 = true, bool needsNormals = true)
+{
+    DecodedHit decoded;
+    decoded.draw = draw;
+    const TriangleCorners corners = loadRayCornerVertices(draw, hit.triangle, hit.objectPos);
+    decoded.surface = buildRaySurface(draw, corners, hit.barycentrics, cone.width + cone.spread * hit.t,
+                                      rayDirection, hit.objectToWorld, hit.worldToObject, needsTangents, needsUv1,
+                                      needsNormals);
     return decoded;
 }
 

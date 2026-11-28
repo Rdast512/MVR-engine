@@ -48,11 +48,8 @@ void resolveBackground(GpuFrameRoot root, GpuTargets targets, uint2 pixel)
 {
     const GpuCameraData camera = loadCamera(root);
     const float2 targetSize = float2(targets.renderSize);
-    // match the jittered raster ray so sky motion aligns with surface motion (m8 I14 F25)
-    const float2 ndc = pixelToNdc(float2(pixel) + 0.5, targetSize) - camera.jitterOffset;
-    // a direction at infinity moves with the camera rotation only
-    const float4 farPoint = mul(camera.invViewProj, float4(ndc, 0.0, 1.0));
-    const float3 direction = farPoint.xyz / farPoint.w - camera.cameraPos;
+    // jittered ray basis at unit view depth (m8 O4); scale cancels in clip xy / w
+    const float3 direction = camera.rayOrigin + float(pixel.x) * camera.rayDx + float(pixel.y) * camera.rayDy;
     const float4 previousClip = mul(camera.prevViewProj, float4(direction, 0.0));
     const float4 currentClip = mul(camera.viewProj, float4(direction, 0.0));
     const float3 none = float3(0.0, 0.0, 0.0);
@@ -71,14 +68,16 @@ void resolveSurface(GpuFrameRoot root, GpuTargets targets, uint2 pixel, bool isU
 
     const uint payload = uintTex2D(targets.visBuffer).Load(int3(pixel, 0));
     const DrawContext draw = loadDrawContext(root, visPayloadRow(payload));
+    const GpuMaterial mat = loadMaterial(root, materialRow(draw.primitive));
+    const bool needsTangents = !isUnlit && materialNeedsTangents(mat);
+    const bool needsUv1 = materialUsesUv1(mat, !isUnlit, !isUnlit);
     const TriangleCorners corners = loadTriangleCorners(draw, camera, visPayloadTriangle(payload));
     const Barycentrics bary =
         computeBarycentrics(corners.clip[0], corners.clip[1], corners.clip[2], ndc, 2.0 / targetSize);
-    const Surface surface = buildSurface(draw, corners, bary);
+    const Surface surface = buildSurface(draw, corners, bary, needsTangents, needsUv1);
 
     // log2(render / display): DLSS-RR reconstructs display-resolution texture detail
-    const SampledMaterial material =
-        sampleMaterial(loadMaterial(root, materialRow(draw.primitive)), surface, camera.lodBias, isUnlit);
+    const SampledMaterial material = sampleMaterial(mat, surface, camera.lodBias, isUnlit, !isUnlit, true);
 
     const float3 view = normalize(camera.cameraPos - surface.position);
     const BrdfInputs brdfInputs = fromMaterial(material);
@@ -106,7 +105,7 @@ bool binPixel(GpuTargets targets, uint bin, uint3 groupId, uint3 threadId, out u
     const uint tile = bdaPtr<uint>(push.tileList)[groupId.x];
     pixel = uint2(tile & 0xffffu, tile >> 16) * kMaterialTileSize + threadId.xy;
     return all(pixel < targets.renderSize) &&
-           storageTex2D<uint, kImageFormatR8ui>(targets.binIdsStorage)[pixel] == bin;
+           uintTex2D(targets.binIdsSampled).Load(int3(pixel, 0)) == bin;
 }
 
 [shader("compute")]

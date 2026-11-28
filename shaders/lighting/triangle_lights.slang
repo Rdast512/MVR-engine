@@ -47,6 +47,27 @@ public uint rayInstanceLightEntry(TriangleLightTable table, uint rayInstance)
     return bdaPtr<uint>(table.rayInstanceLights)[rayInstance];
 }
 
+// world row of the triangle light a hit names using already-loaded draw context, or kNoneIndex
+public uint hitLightIndexForDraw(TriangleLightTable table, DrawContext draw, RayHit hit)
+{
+    const uint entry = rayInstanceLightEntry(table, hit.rayInstance);
+    if (entry == kNoneIndex)
+    {
+        return kNoneIndex;
+    }
+    GpuMeshletDesc* meshlets = bdaPtr<GpuMeshletDesc>(draw.model.meshlets);
+    const uint firstMeshlet = draw.primitive.firstMeshlet;
+    const uint corner = meshlets[hit.meshletRow].triangleOffset - meshlets[firstMeshlet].triangleOffset;
+    const uint localTri = corner / 3 + hit.triangle;
+    if ((entry & kRayInstanceLightSparseBit) != 0)
+    {
+        const uint remapOffset = entry & ~kRayInstanceLightSparseBit;
+        const uint triRow = bdaPtr<uint>(table.rayInstanceLights)[remapOffset + localTri];
+        return triRow == kNoneIndex ? kNoneIndex : table.firstLight + triRow;
+    }
+    return table.firstLight + entry + localTri;
+}
+
 // world row of the triangle light a hit names, or kNoneIndex. A primitive's triangles are stored in meshlet order
 // (GeometryStore), so the hit meshlet's triangleOffset gives its place in the primitive
 public uint hitLightIndex(TriangleLightTable table, RayHit hit)
@@ -107,31 +128,32 @@ public struct TriangleLightSample
     public float3 radiance; // emitted toward the surface
 };
 
-// the point u maps to, as seen from surfacePosition
+// the point u maps to, as seen from surfacePosition; doubleArea cancels in cosine * area
 public TriangleLightSample sampleTriangleLight(GpuTriangleLight light, float3 surfacePosition, float2 u)
 {
     const float3 barycentrics = sampleTriangleBarycentrics(u);
     TriangleLightSample sample = {};
     sample.position = light.v0 + light.edge1 * barycentrics.y + light.edge2 * barycentrics.z;
     const float3 toLight = sample.position - surfacePosition;
-    sample.distance = length(toLight);
-    const float3 scaledNormal = cross(light.edge1, light.edge2);
-    const float doubleArea = length(scaledNormal);
-    if (sample.distance <= 0.0 || doubleArea <= 0.0)
+    const float distSq = dot(toLight, toLight);
+    if (!(distSq > 0.0))
     {
         return sample;
     }
-    sample.l = toLight / sample.distance;
+    const float invDist = rsqrt(distSq);
+    sample.distance = distSq * invDist;
+    sample.l = toLight * invDist;
+    const float3 scaledNormal = cross(light.edge1, light.edge2);
     // cross(edge1, edge2) is the front face's normal unless the placement mirrors
     const float facing = (light.flags & kTriangleLightFlagMirrored) != 0 ? -1.0 : 1.0;
-    const float signedCosine = facing * dot(sample.l, -scaledNormal) / doubleArea;
-    const float cosine = (light.flags & kTriangleLightFlagDoubleSided) != 0 ? abs(signedCosine) : signedCosine;
-    if (cosine <= 0.0)
+    const float signedNdotL = facing * dot(sample.l, -scaledNormal);
+    const float nDotL = (light.flags & kTriangleLightFlagDoubleSided) != 0 ? abs(signedNdotL) : signedNdotL;
+    if (!(nDotL > 0.0))
     {
         return sample;
     }
-    // area pdf 1 / area to solid angle: d^2 / (cos * area) (PdfAtoW)
-    sample.solidAnglePdf = sample.distance * sample.distance / (cosine * 0.5 * doubleArea);
+    // area pdf 1 / area to solid angle: d^2 / (cos * area) = 2 * d^2 / (|dot(l, cross(e1, e2))|)
+    sample.solidAnglePdf = (2.0 * distSq) / nDotL;
     sample.radiance = light.radiance;
     return sample;
 }

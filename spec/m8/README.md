@@ -130,7 +130,7 @@ Performance is a hard requirement (engine spec §1.1, §2.3, §6 of `vulkan-dev`
 
 **Remaining to finish M8.5:**
 1. **Build + unit & SPIR-V gates (done 2026-11-27: both trees build, ctest 7/7 and 8/8, `spirv-val` clean on `indirect`, `sharc_update`, `sharc_resolve`, `glass`, `rtxdi_streaming_ris`, `nrc_update`, `rtxdi_shade`):** rebuild `windows-clang-release-checks` and `windows-clang-release`, run `ctest` on both (`8/8`, `7/7`), and `spirv-val --target-env vulkan1.4 --scalar-block-layout` on `indirect.spv`, `sharc_update.spv`, `sharc_resolve.spv`, `glass.spv`, and `rtxdi_streaming_ris.spv`.
-2. **P5 · Target-stack shootout & final 2000-frame matrix:**
+2. **P5 · Target-stack shootout & final 2000-frame matrix:** stability search in progress, checkpoint 2026-11-28 in [`m8_5_stable_settings.md`](./m8_5_stable_settings.md) (30 fps suite clean; round 1 done; round 2 stopped; resume steps in its §4)
    - Run `ENGINE_LAB` `Lit` stability (`sponza.gallery`, `cafe.tables`) comparing `shipped`, `targetRis` (`Power_RIS` 16 & 8), `targetRis + sharc`, `targetTemporal` (`di.permutation` off/on), `rtxpt`, and `rtxgi` (`C-I12-1`, `C-M85-6`).
    - Run full 5-pose post-P3 2000-frame matrix (`sponza.gallery`, `sponza.courtyard`, `cafe tables`, `cafe dining`, `street windows`) plus `windows-clang-release` wall-FPS cross-check.
    - Sign off on the 1.0 Engine Target defaults (`StreamingRis` vs `Temporal Basic`, `NRC` vs `SHaRC`) with the user (never flipping shipped NVIDIA defaults without sign-off).

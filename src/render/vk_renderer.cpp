@@ -1091,7 +1091,7 @@ void Renderer::recordResolve(const vk::raii::CommandBuffer& cmd)
         .dstStageMask = vk::PipelineStageFlagBits2::eCommandPreprocessEXT | vk::PipelineStageFlagBits2::eDrawIndirect |
                         vk::PipelineStageFlagBits2::eComputeShader,
         .dstAccessMask = vk::AccessFlagBits2::eCommandPreprocessReadEXT | vk::AccessFlagBits2::eIndirectCommandRead |
-                         vk::AccessFlagBits2::eShaderStorageRead,
+                         vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderSampledRead,
     };
     cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &sequenceBarrier});
     if (shaderObjects.isResolvePerBin) {
@@ -1128,10 +1128,15 @@ void Renderer::recordDirectLight(const vk::raii::CommandBuffer& cmd)
         gpuTimer.end(cmd, GpuTimerScope::RtxdiShade);
         return;
     }
+    const bool hasGlassShadow = (frameGlassFlags & GlassFlag::ShadowTransmittance) != 0;
+    const uint32_t samplingMode = std::to_underlying(rtxdi.getAppliedLocalLightSamplingMode());
+    const bool hasBrdfSamples = rtxdi.hasAppliedBrdfSamples() && worldLights.triangleLightCount() > 0;
+    const bool isInfiniteExact = rtxdi.areDiInfiniteLightsExact();
     if (mode == DirectMode::StreamingRis) {
         gpuTimer.end(cmd, GpuTimerScope::RtxdiInitial);
         gpuTimer.end(cmd, GpuTimerScope::RtxdiTemporal);
-        dispatchFullscreen(cmd, shaderObjects.frameShaders.rtxdiStreamingRis);
+        dispatchFullscreen(
+            cmd, shaderObjects.getRtxdiStreamingRisShader(samplingMode, hasBrdfSamples, isInfiniteExact, hasGlassShadow));
         gpuTimer.end(cmd, GpuTimerScope::RtxdiShade);
         return;
     }
@@ -1147,20 +1152,23 @@ void Renderer::recordDirectLight(const vk::raii::CommandBuffer& cmd)
     // rtxdi_constants.slang; no environment light). Without them rtxdi_shade only writes black or the exact sun and
     // stores empty reservoirs, so the reservoirs skipped meanwhile are never reused
     const bool hasRisCandidates =
-        worldLights.localLightCount() > 0 || (worldLights.hasLights() && !rtxdi.areDiInfiniteLightsExact());
+        worldLights.localLightCount() > 0 || (worldLights.hasLights() && !isInfiniteExact);
     if (hasRisCandidates) {
-        dispatchFullscreen(cmd, shaderObjects.frameShaders.rtxdiInitial);
+        dispatchFullscreen(cmd, shaderObjects.getRtxdiInitialShader(samplingMode, hasBrdfSamples, isInfiniteExact));
         // initial reservoirs -> the temporal pass's loads and in-place stores
         cmd.pipelineBarrier2(dependency);
     }
     gpuTimer.end(cmd, GpuTimerScope::RtxdiInitial);
     if (hasRisCandidates && rtxdi.isTemporalReuseEnabled()) {
-        dispatchFullscreen(cmd, shaderObjects.frameShaders.rtxdiTemporal);
+        dispatchFullscreen(
+            cmd, shaderObjects.getRtxdiTemporalShader(std::to_underlying(rtxdi.getAppliedTemporalBiasCorrection()),
+                                                      rtxdi.isBoilingFilterEnabled()));
         // temporal reservoirs -> the spatial pass's neighbor loads
         cmd.pipelineBarrier2(dependency);
     }
     gpuTimer.end(cmd, GpuTimerScope::RtxdiTemporal);
-    dispatchFullscreen(cmd, shaderObjects.frameShaders.rtxdiShade);
+    dispatchFullscreen(
+        cmd, shaderObjects.getRtxdiShadeShader(rtxdi.isSpatialReuseEnabled(), isInfiniteExact, hasGlassShadow));
     gpuTimer.end(cmd, GpuTimerScope::RtxdiShade);
 }
 
@@ -1185,6 +1193,7 @@ const vk::raii::CommandBuffer& Renderer::recordIndirect(const vk::raii::CommandB
     TracyVkCtx const gpuCtx = gpuTrace ? tracyContext->getHandle() : nullptr;
 #endif
     const vk::DeviceAddress frameRoot = frameData.frameRootAddress(currentFrame);
+    const bool hasGlassShadow = (frameGlassFlags & GlassFlag::ShadowTransmittance) != 0;
     // a paused cache keeps its weights; prepareFrame zeroed the slot's constants, so the query pass makes no queries
     isNrcRecorded = nrc.isActive() && !isNrcPaused();
     isSharcRecorded = sharc.isActiveThisFrame();
@@ -1202,7 +1211,7 @@ const vk::raii::CommandBuffer& Renderer::recordIndirect(const vk::raii::CommandB
 #ifdef TRACY_ENABLE
         TracyVkNamedZone(gpuCtx, gpuZoneNrcUpdate, **cmd, "GPU_NrcUpdate", gpuTrace);
 #endif
-        nrc.recordUpdate(*cmd, frameRoot, shaderObjects.frameShaders.nrcUpdate);
+        nrc.recordUpdate(*cmd, frameRoot, shaderObjects.getNrcUpdateShader(hasGlassShadow));
     }
     gpuTimer.end(*cmd, GpuTimerScope::NrcUpdate);
     if (isSharcRecorded) {
@@ -1210,7 +1219,7 @@ const vk::raii::CommandBuffer& Renderer::recordIndirect(const vk::raii::CommandB
 #ifdef TRACY_ENABLE
         TracyVkNamedZone(gpuCtx, gpuZoneSharcUpdate, **cmd, "GPU_SharcUpdate", gpuTrace);
 #endif
-        sharc.recordUpdate(*cmd, currentFrame, frameRoot, shaderObjects.frameShaders.sharcUpdate);
+        sharc.recordUpdate(*cmd, currentFrame, frameRoot, shaderObjects.getSharcUpdateShader(hasGlassShadow));
     }
     gpuTimer.end(*cmd, GpuTimerScope::SharcUpdate);
     if (isSharcRecorded) {
@@ -1245,8 +1254,8 @@ const vk::raii::CommandBuffer& Renderer::recordIndirect(const vk::raii::CommandB
                 variant = isRaw ? IndirectVariant::RawPtOff : IndirectVariant::RestirGiOff;
             }
         }
-        recordIndirectPass(*cmd, shaderObjects.frameShaders.indirectShader(variant), frameRoot, targets.getExtent(),
-                           rtxdi.isSecondaryResamplingEffective());
+        recordIndirectPass(*cmd, shaderObjects.getIndirectShader(variant, hasGlassShadow), frameRoot,
+                           targets.getExtent(), rtxdi.isSecondaryResamplingEffective());
     }
     gpuTimer.end(*cmd, GpuTimerScope::Indirect);
     if (isNrcRecorded) {
@@ -1312,7 +1321,8 @@ void Renderer::recordIndirectResampling(const vk::raii::CommandBuffer& cmd)
         cmd.pipelineBarrier2(dependency);
     }
     gpuTimer.end(cmd, GpuTimerScope::GiTemporal);
-    dispatchFullscreen(cmd, shaderObjects.frameShaders.giShade);
+    const bool hasGlassShadow = (frameGlassFlags & GlassFlag::ShadowTransmittance) != 0;
+    dispatchFullscreen(cmd, shaderObjects.getGiShadeShader(hasGlassShadow));
     // timed with the shade pass; its counts are next frame's temporal input
     if (rtxdi.isGiDuplicationMapEnabled()) {
         // the shade pass's sample ids -> the count; this frame's temporal reads of the counts -> their overwrite
@@ -1520,7 +1530,8 @@ void Renderer::recordGlass(const vk::raii::CommandBuffer& cmd)
     };
     cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &colorBarrier});
     recordCounterReset(cmd, glassCounters[currentFrame]);
-    dispatchFullscreen(cmd, shaderObjects.frameShaders.glass);
+    const bool hasGlassShadow = (frameGlassFlags & GlassFlag::ShadowTransmittance) != 0;
+    dispatchFullscreen(cmd, shaderObjects.getGlassShader(hasGlassShadow, rtxdi.isSecondaryResamplingEffective()));
     // the counters are read on the host after the slot's fence; noisyColor's consumers order themselves
     recordCounterReadback(cmd, glassCounters[currentFrame]);
 }

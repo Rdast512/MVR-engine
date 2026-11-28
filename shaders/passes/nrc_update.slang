@@ -63,12 +63,12 @@ void terminateZeroContinuation(NrcContext nrc, inout NrcPathState path, uint bou
 }
 
 // the next segment from a lit vertex; false: absorbed
-bool scatter<Origin : IRayOrigin>(RAB_Surface surface, Origin origin, NrcContext nrc, uint nextBounce,
-                                   inout RTXDI_RandomSamplerState rng, inout float3 throughput, inout float3 radiance,
-                                   inout NrcPathState path, inout RayDesc ray)
+bool scatter(RAB_Surface surface, float3 spawnOrigin, NrcContext nrc, uint nextBounce,
+             inout RTXDI_RandomSamplerState rng, inout float3 throughput, inout float3 radiance,
+             inout NrcPathState path, inout RayDesc ray)
 {
     float pdf;
-    if (!scatterBrdf(surface, origin, rng, throughput, ray, pdf))
+    if (!scatterBrdf(surface, spawnOrigin, rng, throughput, ray, pdf))
     {
         terminateZeroContinuation(nrc, path, nextBounce, throughput, radiance,
                                   NrcDebugPathTerminationReason::BRDFAbsorption);
@@ -130,15 +130,14 @@ void nrcUpdateMain(uint3 id : SV_DispatchThreadID)
         if (progress != NrcProgressState::TerminateImmediately)
         {
             // the root's own light only reaches the network; the image takes the primary's direct light from ReSTIR DI
-            RasterOrigin origin;
-            origin.surface = primary;
+            const float3 primarySpawn = rasterRayOrigin(primary);
             const float3 emissive =
                 tex2D(gRtxdiBridge.current.sampled[kGuideEmissive]).Load(int3(int2(pixel), 0)).rgb;
             radiance +=
-                throughput * (emissive + directLightAt(root, primary, origin, rtxdiConstants, lightRng, coherentRng));
+                throughput * (emissive + directLightAt(root, primary, primarySpawn, rtxdiConstants, lightRng, coherentRng));
             if (progress == NrcProgressState::Continue)
             {
-                isActive = scatter(primary, origin, nrc, 1, rng, throughput, radiance, path, ray);
+                isActive = scatter(primary, primarySpawn, nrc, 1, rng, throughput, radiance, path, ray);
             }
         }
     }
@@ -160,12 +159,10 @@ void nrcUpdateMain(uint3 id : SV_DispatchThreadID)
         {
             break;
         }
-        HitOrigin origin;
-        origin.hit = hit;
-        origin.geoNormal = vertex.surface.geoNormal;
+        const float3 spawnOrigin = safeSpawnPoint(hit, vertex.surface.geoNormal);
         radiance += throughput *
-                    (vertex.emissive + directLightAt(root, vertex.surface, origin, rtxdiConstants, lightRng, coherentRng));
-        // M8.1 BUG-E7: tag MaxPathVertices before TerminateAfterDirectLighting so the debug reason is reachable
+                    (vertex.emissive + directLightAt(root, vertex.surface, spawnOrigin, rtxdiConstants, lightRng, coherentRng));
+        // tag MaxPathVertices before TerminateAfterDirectLighting so the debug reason is reachable
         if (bounce == maxPathVertices - 1)
         {
             NrcSetDebugPathTerminationReason(path, NrcDebugPathTerminationReason::MaxPathVertices);
@@ -176,7 +173,7 @@ void nrcUpdateMain(uint3 id : SV_DispatchThreadID)
         {
             break;
         }
-        isActive = scatter(vertex.surface, origin, nrc, bounce + 1, rng, throughput, radiance, path, ray);
+        isActive = scatter(vertex.surface, spawnOrigin, nrc, bounce + 1, rng, throughput, radiance, path, ray);
     }
 
     NrcWriteFinalPathInfo(nrc, path, throughput, radiance);

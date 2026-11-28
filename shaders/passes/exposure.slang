@@ -42,10 +42,31 @@ void exposureHistogramMain(uint3 id : SV_DispatchThreadID, uint index : SV_Group
                 float(kExposureHistogramBins - 1);
             const uint lowerBin = uint(bin);
             const uint upperWeight = uint(frac(bin) * float(kFixedPointScale));
-            InterlockedAdd(localBins[lowerBin], kFixedPointScale - upperWeight);
-            if (upperWeight != 0)
+            const uint lowerWeight = kFixedPointScale - upperWeight;
+            // coalesce shared-memory atomics across uniform-bin waves (sky, flat walls)
+            if (WaveActiveAllEqual(lowerBin))
             {
-                InterlockedAdd(localBins[lowerBin + 1], upperWeight);
+                const uint waveLower = WaveActiveSum(lowerWeight);
+                const uint waveUpper = WaveActiveSum(upperWeight);
+                if (WaveIsFirstLane())
+                {
+                    if (waveLower != 0)
+                    {
+                        InterlockedAdd(localBins[lowerBin], waveLower);
+                    }
+                    if (waveUpper != 0)
+                    {
+                        InterlockedAdd(localBins[lowerBin + 1], waveUpper);
+                    }
+                }
+            }
+            else
+            {
+                InterlockedAdd(localBins[lowerBin], lowerWeight);
+                if (upperWeight != 0)
+                {
+                    InterlockedAdd(localBins[lowerBin + 1], upperWeight);
+                }
             }
         }
     }

@@ -7,26 +7,6 @@
 #include "Rtxdi/DI/InitialSampling.hlsli"
 #include "Rtxdi/DI/SpatialResampling.hlsli"
 
-// where a vertex's rays start: the traced triangle or the raster pixel (strictly front-side along geoNormal, m8 I14)
-interface IRayOrigin
-{
-    float3 spawn();
-};
-
-struct HitOrigin : IRayOrigin
-{
-    RayHit hit;
-    float3 geoNormal;
-    float3 spawn() { return safeSpawnPoint(hit, geoNormal); }
-};
-
-// the primary surface is a raster pixel, no traced triangle
-struct RasterOrigin : IRayOrigin
-{
-    RAB_Surface surface;
-    float3 spawn() { return rasterRayOrigin(surface); }
-};
-
 bool areInfiniteLightsExactAtPathVertices(GpuRtxdiConstants constants)
 {
     return (constants.giFlags & kGiFlagExactInfiniteLights) != 0;
@@ -54,7 +34,7 @@ RAB_LightSample exactInfiniteLightSample(GpuRtxdiConstants constants, uint index
 // one RIS-sampled light at a lit vertex, without reuse. Light candidates alone reach every light, triangles included;
 // a BRDF candidate would spend one more ray per vertex. Local lights are sampled in the primary surface's mode, from
 // the same presampled tiles and ReGIR cells, with constants.pathLocalLightSamples candidates (the primary's count
-// unless gi.pathLocalLightSamples caps it, M8.5 P3). maxLocalLightSamples > 0 caps them further (SHaRC update)
+// unless gi.pathLocalLightSamples caps it). maxLocalLightSamples > 0 caps them further (SHaRC update)
 RTXDI_DIReservoir sampleLightsAt(RAB_Surface surface, GpuRtxdiConstants constants, inout RTXDI_RandomSamplerState rng,
                                  inout RTXDI_RandomSamplerState coherentRng, out RAB_LightSample lightSample,
                                  uint maxLocalLightSamples = 0u)
@@ -69,10 +49,8 @@ RTXDI_DIReservoir sampleLightsAt(RAB_Surface surface, GpuRtxdiConstants constant
     sampling.numLocalLightSamples = maxLocalLightSamples > 0u
                                         ? min(constants.pathLocalLightSamples, maxLocalLightSamples)
                                         : constants.pathLocalLightSamples;
-    // m8 I2 F18: shadeLightReservoir traces visibility from origin.spawn (safeSpawnPoint for ray hits); leaving
-    // enableInitialVisibility on traces an extra ray from rasterRayOrigin (RTXDI sample LightingPasses.cpp:64)
+    // shadeVisibleLight traces visibility from spawnOrigin; enableInitialVisibility would trace an extra ray
     sampling.enableInitialVisibility = 0;
-    // each caller adds them through exactInfiniteLightSample (m8 I16 phase 2c)
     if (areInfiniteLightsExactAtPathVertices(constants))
     {
         sampling.numInfiniteLightSamples = 0;
@@ -82,50 +60,42 @@ RTXDI_DIReservoir sampleLightsAt(RAB_Surface surface, GpuRtxdiConstants constant
                                         regirParameters(), lightSample);
 }
 
-// a light sample's contribution with one visibility ray
-float3 shadeVisibleLight<Origin : IRayOrigin>(RAB_Surface surface, Origin origin, RAB_LightSample lightSample)
+// a light sample's contribution with one visibility ray and glass shadow transmittance (single segment evaluation)
+float3 shadeVisibleLight(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin, RAB_LightSample lightSample)
 {
     const float3 shade = shadeLightSample(surface, lightSample);
-    if (all(shade <= 0.0) || !traceLightVisibility(origin.spawn(), lightSample))
+    if (!any(shade > 0.0))
     {
         return float3(0.0, 0.0, 0.0);
     }
-    return shade;
+    float3 dir;
+    float tMax;
+    if (!lightVisibilitySegment(spawnOrigin, lightSample, dir, tMax))
+    {
+        return shade;
+    }
+    if (!traceVisibility(gRtxdiBridge.rays, spawnOrigin, dir, 0.0, tMax))
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    return shade * shadowTransmittance(root, spawnOrigin, dir, tMax);
 }
 
-// a sampled light's contribution with one visibility ray
-float3 shadeLightReservoir<Origin : IRayOrigin>(RAB_Surface surface, Origin origin, RTXDI_DIReservoir reservoir,
-                                                 RAB_LightSample lightSample)
+// a sampled light's contribution with one visibility ray and glass shadow transmittance
+float3 shadeLightReservoir(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin, RTXDI_DIReservoir reservoir,
+                           RAB_LightSample lightSample)
 {
     if (!RTXDI_IsValidDIReservoir(reservoir))
     {
         return float3(0.0, 0.0, 0.0);
     }
-    return shadeVisibleLight(surface, origin, lightSample) * RTXDI_GetDIReservoirInvPdf(reservoir);
+    return shadeVisibleLight(root, surface, spawnOrigin, lightSample) * RTXDI_GetDIReservoirInvPdf(reservoir);
 }
 
-// a light's visible contribution attenuated by the glass on its shadow segment (m8 I13 §3)
-float3 throughGlass<Origin : IRayOrigin>(GpuFrameRoot root, Origin origin, RAB_LightSample lightSample, float3 radiance)
-{
-    if ((root.glassFlags & kGlassFlagShadowTransmittance) == 0 || !any(radiance > 0.0))
-    {
-        return radiance;
-    }
-    const float3 spawn = origin.spawn();
-    float3 dir;
-    float tMax;
-    if (!lightVisibilitySegment(spawn, lightSample, dir, tMax))
-    {
-        return radiance;
-    }
-    return radiance * shadowTransmittance(root, spawn, dir, tMax);
-}
-
-// one RIS-sampled light without reuse and one visibility ray, plus the exact directional lights (M8.1 BUG-E4: applies
-// glass shadowTransmittance when active so NRC training and reference paths match secondaryDirectLight)
-float3 directLightAt<Origin : IRayOrigin>(GpuFrameRoot root, RAB_Surface surface, Origin origin,
-                                          GpuRtxdiConstants constants, inout RTXDI_RandomSamplerState rng,
-                                          inout RTXDI_RandomSamplerState coherentRng, uint maxLocalLightSamples = 0u)
+// one RIS-sampled light without reuse and one visibility ray, plus the exact directional lights
+float3 directLightAt(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin, GpuRtxdiConstants constants,
+                     inout RTXDI_RandomSamplerState rng, inout RTXDI_RandomSamplerState coherentRng,
+                     uint maxLocalLightSamples = 0u)
 {
     if (gRtxdiBridge.lightCount == 0 || !surface.isLit)
     {
@@ -134,18 +104,16 @@ float3 directLightAt<Origin : IRayOrigin>(GpuFrameRoot root, RAB_Surface surface
     RAB_LightSample lightSample;
     const RTXDI_DIReservoir reservoir =
         sampleLightsAt(surface, constants, rng, coherentRng, lightSample, maxLocalLightSamples);
-    float3 radiance =
-        throughGlass(root, origin, lightSample, shadeLightReservoir(surface, origin, reservoir, lightSample));
+    float3 radiance = shadeLightReservoir(root, surface, spawnOrigin, reservoir, lightSample);
     for (uint i = 0; i < exactInfiniteLightCount(constants); ++i)
     {
         const RAB_LightSample sun = exactInfiniteLightSample(constants, i, surface);
-        radiance += throughGlass(root, origin, sun, shadeVisibleLight(surface, origin, sun));
+        radiance += shadeVisibleLight(root, surface, spawnOrigin, sun);
     }
     return radiance;
 }
 
-// RTXDI sample Ultra preset secondarySurfaceReSTIRDIParams: 2 samples, 4 px (1 px truncates all 8192 offsets to
-// (0, 0)), ray-traced. Unbiased only on unbiased DI reservoirs: NVIDIA's Medium DI darkens them (m8 O2, §2.7)
+// RTXDI sample Ultra preset secondarySurfaceReSTIRDIParams: 2 samples, 4 px, ray-traced
 RTXDI_DISpatialResamplingParameters secondaryResamplingParams(GpuRtxdiConstants constants)
 {
     RTXDI_DISpatialResamplingParameters params = constants.spatialResampling;
@@ -162,9 +130,8 @@ RTXDI_DISpatialResamplingParameters secondaryResamplingParams(GpuRtxdiConstants 
 }
 
 // X2's direct light (the indirect pass, the glass pass's reflections); with kGiFlagSecondaryResampling the sampled
-// light is resampled against this frame's final ReSTIR DI reservoirs around X2's pixel when X2 is on screen, as the
-// RTXDI sample's ShadeSecondarySurfaces. Light through glass is attenuated here, not in the resampling (m8 I13 §3)
-float3 secondaryDirectLight(GpuFrameRoot root, RAB_Surface surface, HitOrigin origin, GpuRtxdiConstants constants,
+// light is resampled against this frame's final ReSTIR DI reservoirs around X2's pixel when X2 is on screen
+float3 secondaryDirectLight(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin, GpuRtxdiConstants constants,
                             inout RTXDI_RandomSamplerState rng, inout RTXDI_RandomSamplerState coherentRng,
                             bool isSecondaryResamplingAllowed = true)
 {
@@ -174,15 +141,13 @@ float3 secondaryDirectLight(GpuFrameRoot root, RAB_Surface surface, HitOrigin or
     }
     RAB_LightSample lightSample;
     RTXDI_DIReservoir reservoir = sampleLightsAt(surface, constants, rng, coherentRng, lightSample);
-    // without candidates the DI reservoirs it would resample are empty too (secondary resampling follows DI's
-    // exact-infinite choice, RtxdiContext::arePathInfiniteLightsExact)
     if (isSecondaryResamplingAllowed && (constants.giFlags & kGiFlagSecondaryResampling) != 0 &&
         hasPathLightCandidates(constants))
     {
-        const GpuCameraData camera = loadCamera(root);
-        const float4 clip = mul(camera.viewProj, float4(surface.position, 1.0));
+        GpuCameraData* camera = bdaPtr<GpuCameraData>(root.camera);
+        const float4 clip = mul(camera->viewProj, float4(surface.position, 1.0));
         // the guides were rasterized jittered
-        const float2 ndc = clip.xy / max(clip.w, 1e-6) + camera.jitterOffset;
+        const float2 ndc = clip.xy / max(clip.w, 1e-6) + camera->jitterOffset;
         if (clip.w > 0.0 && all(abs(ndc) < 1.0))
         {
             const uint2 pixel = min(uint2((ndc * 0.5 + 0.5) * float2(gRtxdiBridge.renderSize)),
@@ -203,39 +168,37 @@ float3 secondaryDirectLight(GpuFrameRoot root, RAB_Surface surface, HitOrigin or
             }
         }
     }
-    float3 radiance = throughGlass(root, origin, lightSample, shadeLightReservoir(surface, origin, reservoir, lightSample));
+    float3 radiance = shadeLightReservoir(root, surface, spawnOrigin, reservoir, lightSample);
     for (uint i = 0; i < exactInfiniteLightCount(constants); ++i)
     {
         const RAB_LightSample sun = exactInfiniteLightSample(constants, i, surface);
-        radiance += throughGlass(root, origin, sun, shadeVisibleLight(surface, origin, sun));
+        radiance += shadeVisibleLight(root, surface, spawnOrigin, sun);
     }
     return radiance;
 }
 
 // a light sample shaded Lambert with its visibility and shadow transmittance
-float3 lambertLight(GpuFrameRoot root, RAB_Surface surface, HitOrigin origin, RAB_LightSample lightSample)
+float3 lambertLight(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin, RAB_LightSample lightSample)
 {
     const float nDotL = dot(surface.normal, lightSample.l);
     if (nDotL <= 0.0 || dot(surface.geoNormal, lightSample.l) <= 0.0)
     {
         return float3(0.0, 0.0, 0.0);
     }
-    const float3 spawn = origin.spawn();
     float3 dir;
     float tMax;
-    const bool hasSegment = lightVisibilitySegment(spawn, lightSample, dir, tMax);
-    if (hasSegment && !traceVisibility(gRtxdiBridge.rays, spawn, dir, 0.0, tMax))
+    const bool hasSegment = lightVisibilitySegment(spawnOrigin, lightSample, dir, tMax);
+    if (hasSegment && !traceVisibility(gRtxdiBridge.rays, spawnOrigin, dir, 0.0, tMax))
     {
         return float3(0.0, 0.0, 0.0);
     }
     const float3 transmittance =
-        hasSegment ? shadowTransmittance(root, spawn, dir, tMax) : float3(1.0, 1.0, 1.0);
+        hasSegment ? shadowTransmittance(root, spawnOrigin, dir, tMax) : float3(1.0, 1.0, 1.0);
     return surface.diffuseAlbedo * (nDotL / kPi) * lightSample.radiance * transmittance;
 }
 
-// the glass's diffuse share (m8 I13 §2): one RIS-sampled light and the exact directional lights, shaded Lambert
-// only. The RIS target is the bridge BRDF of the same surface, non-zero wherever Lambert is
-float3 lambertLightAt(GpuFrameRoot root, RAB_Surface surface, HitOrigin origin, GpuRtxdiConstants constants,
+// the glass's diffuse share: one RIS-sampled light and the exact directional lights, shaded Lambert only
+float3 lambertLightAt(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin, GpuRtxdiConstants constants,
                       inout RTXDI_RandomSamplerState rng, inout RTXDI_RandomSamplerState coherentRng)
 {
     if (gRtxdiBridge.lightCount == 0 || !surface.isLit)
@@ -245,11 +208,11 @@ float3 lambertLightAt(GpuFrameRoot root, RAB_Surface surface, HitOrigin origin, 
     RAB_LightSample lightSample;
     const RTXDI_DIReservoir reservoir = sampleLightsAt(surface, constants, rng, coherentRng, lightSample);
     float3 radiance = RTXDI_IsValidDIReservoir(reservoir)
-                          ? lambertLight(root, surface, origin, lightSample) * RTXDI_GetDIReservoirInvPdf(reservoir)
+                          ? lambertLight(root, surface, spawnOrigin, lightSample) * RTXDI_GetDIReservoirInvPdf(reservoir)
                           : float3(0.0, 0.0, 0.0);
     for (uint i = 0; i < exactInfiniteLightCount(constants); ++i)
     {
-        radiance += lambertLight(root, surface, origin, exactInfiniteLightSample(constants, i, surface));
+        radiance += lambertLight(root, surface, spawnOrigin, exactInfiniteLightSample(constants, i, surface));
     }
     return radiance;
 }
@@ -260,13 +223,16 @@ struct PathHit
     float3 emissive; // after the one emission rule (hitEmission), unless isLightEmissionKept
 };
 
-// the one emission rule (spec/m7/e2_emissive_triangles.md): a light triangle's light reaches every vertex through
-// light sampling, so its hit adds no emission; other emitters (unlit, or baked zero-power triangles that NEE cannot
-// sample, m8 I14 F27) add theirs. Counting both would double it
-float3 hitEmission(GpuFrameRoot root, RayHit hit, float3 emissive)
+// the one emission rule: a light triangle's light reaches every vertex through light sampling, so its hit adds no
+// emission; other emitters (unlit, or baked zero-power triangles) add theirs
+float3 hitEmission(GpuFrameRoot root, DrawContext draw, RayHit hit, float3 emissive)
 {
+    if (!any(emissive > 0.0))
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
     const TriangleLightTable table = loadTriangleLightTable(root);
-    const uint lightIndex = hitLightIndex(table, hit);
+    const uint lightIndex = hitLightIndexForDraw(table, draw, hit);
     if (lightIndex == kNoneIndex)
     {
         return emissive;
@@ -275,30 +241,35 @@ float3 hitEmission(GpuFrameRoot root, RayHit hit, float3 emissive)
     return any(light.radiance > 0.0) ? float3(0.0, 0.0, 0.0) : emissive;
 }
 
-// decode + material at a hit. coneDistance is camera to ray.Origin; decodeHit adds cone.spread * hit.t. No DLSS LOD
-// bias: indirect texture detail is never reconstructed at display resolution. isLightEmissionKept: delta mirror rays
-// (glass reflection) never sample specular light at the glass surface, so light-triangle emission stays intact
-PathHit shadeRayHit(GpuFrameRoot root, RayHit hit, RayDesc ray, float coneDistance, bool isLightEmissionKept = false)
+// decode + material at a hit. coneDistance is camera to ray.Origin; decodeHit adds cone.spread * hit.t.
+// isLightEmissionKept: delta mirror rays (glass reflection) never sample specular light at the glass surface
+PathHit shadeRayHit(GpuFrameRoot root, RayHit hit, RayDesc ray, float coneDistance, bool isLightEmissionKept = false,
+                    bool isNormalNeeded = true)
 {
-    const GpuCameraData camera = loadCamera(root);
+    const float proj11 = bdaPtr<GpuCameraData>(root.camera)->proj[1][1];
     RayCone cone;
-    cone.spread = pixelSpreadAngle(camera, float2(gRtxdiBridge.renderSize));
+    cone.spread = 2.0 / (abs(proj11) * float(gRtxdiBridge.renderSize.y));
     cone.width = cone.spread * coneDistance;
-    const DecodedHit decoded = decodeHit(root, hit, ray.Direction, cone);
+    const DrawContext draw = loadRayDrawContext(root, hit.rayInstance, hit.meshletRow, hit.objectToWorld);
+    const GpuMaterial materialRowData = loadMaterial(root, materialRow(draw.primitive));
+    const bool needsTangents = isNormalNeeded && materialNeedsTangents(materialRowData);
+    const bool needsUv1 = materialUsesUv1(materialRowData, false, isNormalNeeded);
+    const DecodedHit decoded = decodeHitForDraw(draw, hit, ray.Direction, cone, needsTangents, needsUv1, isNormalNeeded);
     const SampledMaterial material =
-        sampleMaterial(loadMaterial(root, materialRow(decoded.draw.primitive)), decoded.surface, 0.0);
+        sampleMaterial(materialRowData, decoded.surface, 0.0, materialBin(materialRowData.flags) == kMaterialBinUnlit,
+                       false, isNormalNeeded);
     PathHit result;
     result.surface = rayHitSurface(decoded, material, ray.Direction, hit.t);
-    // M8.1 BUG-A5: single-sided back faces do not emit on ray hits (matches triangle_lights.slang)
+    // single-sided back faces do not emit on ray hits (matches triangle_lights.slang)
     const float3 rawEmissive =
         (decoded.surface.isFrontFacing || decoded.draw.isDoubleSided) ? material.emissive : float3(0.0, 0.0, 0.0);
-    result.emissive = isLightEmissionKept ? rawEmissive : hitEmission(root, hit, rawEmissive);
+    result.emissive = isLightEmissionKept ? rawEmissive : hitEmission(root, decoded.draw, hit, rawEmissive);
     return result;
 }
 
 // the next segment from a lit vertex along a full-BRDF sample; false: absorbed. pdf: the sample's solid-angle pdf
-bool scatterBrdf<Origin : IRayOrigin>(RAB_Surface surface, Origin origin, inout RTXDI_RandomSamplerState rng,
-                                       inout float3 throughput, inout RayDesc ray, out float pdf)
+bool scatterBrdf(RAB_Surface surface, float3 spawnOrigin, inout RTXDI_RandomSamplerState rng, inout float3 throughput,
+                 inout RayDesc ray, out float pdf)
 {
     pdf = 0.0;
     if (!surface.isLit)
@@ -315,20 +286,19 @@ bool scatterBrdf<Origin : IRayOrigin>(RAB_Surface surface, Origin origin, inout 
     }
     throughput *= brdf.weight;
     pdf = brdf.pdf;
-    ray.Origin = origin.spawn();
+    ray.Origin = spawnOrigin;
     ray.Direction = brdf.l;
     return true;
 }
 
-// engine spec §14 ground truth: the radiance leaving vertex toward the previous one from `bounces` further vertices,
-// each adding its emission and one sampled light, with no radiance cache and no roulette. pathLength: camera to vertex
-float3 referencePathRadiance(GpuFrameRoot root, RAB_Surface start, HitOrigin startOrigin, uint bounces,
+// engine spec §14 ground truth: the radiance leaving vertex toward the previous one from `bounces` further vertices
+float3 referencePathRadiance(GpuFrameRoot root, RAB_Surface start, float3 startSpawnOrigin, uint bounces,
                              float startPathLength, GpuRtxdiConstants constants,
                              inout RTXDI_RandomSamplerState pathRng, inout RTXDI_RandomSamplerState lightRng,
                              inout RTXDI_RandomSamplerState coherentRng)
 {
     RAB_Surface vertex = start;
-    HitOrigin origin = startOrigin;
+    float3 spawnOrigin = startSpawnOrigin;
     float pathLength = startPathLength;
     float3 radiance = float3(0.0, 0.0, 0.0);
     float3 throughput = float3(1.0, 1.0, 1.0);
@@ -340,7 +310,7 @@ float3 referencePathRadiance(GpuFrameRoot root, RAB_Surface start, HitOrigin sta
     for (uint bounce = 0; bounce < bounces; ++bounce)
     {
         float pdf;
-        if (!scatterBrdf(vertex, origin, pathRng, throughput, ray, pdf))
+        if (!scatterBrdf(vertex, spawnOrigin, pathRng, throughput, ray, pdf))
         {
             break;
         }
@@ -351,10 +321,9 @@ float3 referencePathRadiance(GpuFrameRoot root, RAB_Surface start, HitOrigin sta
         }
         const PathHit next = shadeRayHit(root, hit, ray, pathLength);
         pathLength += hit.t;
-        origin.hit = hit;
-        origin.geoNormal = next.surface.geoNormal;
+        spawnOrigin = safeSpawnPoint(hit, next.surface.geoNormal);
         radiance +=
-            throughput * (next.emissive + directLightAt(root, next.surface, origin, constants, lightRng, coherentRng));
+            throughput * (next.emissive + directLightAt(root, next.surface, spawnOrigin, constants, lightRng, coherentRng));
         vertex = next.surface;
     }
     return radiance;

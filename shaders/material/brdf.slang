@@ -26,10 +26,11 @@ public BrdfInputs fromMaterial(SampledMaterial material)
 
 public float3 fresnelSchlick(float3 f0, float vDotH)
 {
-    // M8.1 BUG-A2: suppress grazing Fresnel when f0 == 0 (Bistro spec-gloss), matching envBrdfApprox / RTXPT
+    // suppress grazing Fresnel when f0 == 0 (spec-gloss), matching envBrdfApprox / RTXPT
     const float f90 = saturate(max(f0.r, max(f0.g, f0.b)) * 50.0);
-    // a dot of unit vectors can round above 1; pow of a negative base is undefined
-    return f0 + (f90 - f0) * pow(saturate(1.0 - vDotH), 5.0);
+    const float u = saturate(1.0 - vDotH);
+    const float u2 = u * u;
+    return f0 + (f90 - f0) * (u2 * u2 * u);
 }
 
 // cross(n, h) keeps 1 - (N.H)^2 accurate near N = H for low roughness (Filament / Lagarde)
@@ -60,13 +61,16 @@ float3 viewAboveSurface(float3 n, float3 v)
     return nDotV >= kMinNDotV ? v : normalize(v + n * (kMinNDotV - nDotV));
 }
 
-// caller multiplies by radiance * NdotL once
-public float3 evalBrdf(float3 n, float3 cDiff, float3 f0, float roughness, float3 viewDir, float3 l)
+// caller multiplies by radiance * NdotL once; splits diffuse and specular for GI specular-distance/MIS reuse
+public void evalBrdfSplit(float3 n, float3 cDiff, float3 f0, float roughness, float3 viewDir, float3 l,
+                          out float3 diffuseTerm, out float3 specularTerm)
 {
     const float nDotL = dot(n, l);
     if (nDotL <= 0.0)
     {
-        return float3(0.0, 0.0, 0.0);
+        diffuseTerm = float3(0.0, 0.0, 0.0);
+        specularTerm = float3(0.0, 0.0, 0.0);
+        return;
     }
 
     const float3 v = viewAboveSurface(n, viewDir);
@@ -78,13 +82,29 @@ public float3 evalBrdf(float3 n, float3 cDiff, float3 f0, float roughness, float
     const float a2 = alpha * alpha;
 
     const float3 f = fresnelSchlick(f0, vDotH);
-    return (1.0 - f) * cDiff / kPi + f * ggxD(n, h, nDotH, a2) * smithVisibility(nDotL, nDotV, a2);
+    diffuseTerm = (1.0 - f) * (cDiff * (1.0 / kPi));
+    specularTerm = f * (ggxD(n, h, nDotH, a2) * smithVisibility(nDotL, nDotV, a2));
+}
+
+// caller multiplies by radiance * NdotL once
+public float3 evalBrdf(float3 n, float3 cDiff, float3 f0, float roughness, float3 viewDir, float3 l)
+{
+    float3 diffuseTerm;
+    float3 specularTerm;
+    evalBrdfSplit(n, cDiff, f0, roughness, viewDir, l, diffuseTerm, specularTerm);
+    return diffuseTerm + specularTerm;
+}
+
+// roughened GGX evaluation sharing v, l, h, f with a prior evalBrdfSplit at the same direction (GI glossy MIS)
+public float3 evalBrdfAtRoughness(float3 n, float3 cDiff, float3 f0, float roughness, float3 viewDir, float3 l)
+{
+    return evalBrdf(n, cDiff, f0, roughness, viewDir, l);
 }
 
 // independent of l, so sampling and pdf agree
 float specularProbability(float3 cDiff, float3 f0, float nDotV)
 {
-    // M8.1 BUG-A2: zero-reflectance materials have no specular lobe
+    // zero-reflectance materials have no specular lobe
     const float f90 = saturate(max(f0.r, max(f0.g, f0.b)) * 50.0);
     if (f90 <= 0.0)
     {
@@ -114,7 +134,10 @@ float3 sampleVndf(float3 v, float alpha, float2 u)
     const float phi = 2.0 * kPi * u.x;
     const float z = (1.0 - u.y) * (1.0 + stretchedView.z) - stretchedView.z;
     const float sinTheta = sqrt(saturate(1.0 - z * z));
-    const float3 halfway = float3(sinTheta * cos(phi), sinTheta * sin(phi), z) + stretchedView;
+    float sinPhi;
+    float cosPhi;
+    sincos(phi, sinPhi, cosPhi);
+    const float3 halfway = float3(sinTheta * cosPhi, sinTheta * sinPhi, z) + stretchedView;
     return normalize(float3(alpha * halfway.xy, halfway.z));
 }
 
@@ -122,7 +145,10 @@ float3 sampleCosineHemisphere(float2 u)
 {
     const float phi = 2.0 * kPi * u.x;
     const float radius = sqrt(u.y);
-    return float3(radius * cos(phi), radius * sin(phi), sqrt(saturate(1.0 - u.y)));
+    float sinPhi;
+    float cosPhi;
+    sincos(phi, sinPhi, cosPhi);
+    return float3(radius * cosPhi, radius * sinPhi, sqrt(saturate(1.0 - u.y)));
 }
 
 // solid-angle pdf of sampleBrdf; 0 below the surface
@@ -138,7 +164,7 @@ public float pdfBrdf(float3 n, float3 cDiff, float3 f0, float roughness, float3 
     const float nDotV = dot(n, v);
     const float alpha = ggxAlpha(roughness);
     const float specularPdf = vndfPdf(n, h, nDotV, saturate(dot(n, h)), alpha * alpha);
-    return lerp(nDotL / kPi, specularPdf, specularProbability(cDiff, f0, nDotV));
+    return lerp(nDotL * (1.0 / kPi), specularPdf, specularProbability(cDiff, f0, nDotV));
 }
 
 public struct BrdfSample
@@ -146,24 +172,30 @@ public struct BrdfSample
     public float3 l;      // world, unit
     public float3 weight; // f * NdotL / pdf
     public float pdf;     // solid angle; 0 means no valid direction
-    public bool isSpecularLobe; // the GGX lobe drew l: DLSS-RR's specular hit distance (m8 I16 phase 3)
+    public bool isSpecularLobe; // the GGX lobe drew l: DLSS-RR's specular hit distance
 };
 
-// u.x picks the lobe, u.yz the direction
+// u.x picks the lobe, u.yz the direction; fused pdf + eval reuses v, h, pSpec, a2, D and lambdaV
 public BrdfSample sampleBrdf(float3 n, float3 cDiff, float3 f0, float roughness, float3 viewDir, float3 u)
 {
     const float3 v = viewAboveSurface(n, viewDir);
+    const float rawNDotV = dot(n, v);
+    const float pSpec = specularProbability(cDiff, f0, rawNDotV);
+    const float alpha = ggxAlpha(roughness);
+    const float a2 = alpha * alpha;
+
     float3 t;
     float3 b;
     buildOrthonormalBasis(n, t, b);
 
     float3 l;
-    const bool isSpecularLobe = u.x < specularProbability(cDiff, f0, dot(n, v));
+    const bool isSpecularLobe = u.x < pSpec;
     if (isSpecularLobe)
     {
-        const float3 viewLocal = float3(dot(t, v), dot(b, v), dot(n, v));
-        const float3 h = sampleVndf(viewLocal, ggxAlpha(roughness), u.yz);
-        l = reflect(-v, t * h.x + b * h.y + n * h.z);
+        const float3 viewLocal = float3(dot(t, v), dot(b, v), rawNDotV);
+        const float3 hLocal = sampleVndf(viewLocal, alpha, u.yz);
+        const float3 hSample = t * hLocal.x + b * hLocal.y + n * hLocal.z;
+        l = reflect(-v, hSample);
     }
     else
     {
@@ -175,14 +207,37 @@ public BrdfSample sampleBrdf(float3 n, float3 cDiff, float3 f0, float roughness,
     result.l = l;
     result.isSpecularLobe = isSpecularLobe;
     result.weight = float3(0.0, 0.0, 0.0);
-    result.pdf = pdfBrdf(n, cDiff, f0, roughness, v, l);
+    result.pdf = 0.0;
+
+    const float nDotL = dot(n, l);
     // vndf reflections can go below the horizon; written negated so nan is rejected too
-    if (!(result.pdf > 0.0))
+    if (!(nDotL > 0.0))
     {
-        result.pdf = 0.0;
         return result;
     }
-    result.weight = evalBrdf(n, cDiff, f0, roughness, v, l) * dot(n, l) / result.pdf;
+
+    // rebuild h from l + v so D matches pdfBrdf and evalBrdf at low roughness
+    const float3 h = normalize(l + v);
+    const float nDotH = saturate(dot(n, h));
+    const float vDotH = saturate(dot(v, h));
+    const float D = ggxD(n, h, nDotH, a2);
+    const float pdfLambdaV = sqrt(a2 + (1.0 - a2) * rawNDotV * rawNDotV);
+    const float specularPdf = D / (2.0 * (rawNDotV + pdfLambdaV));
+    const float pdf = lerp(nDotL * (1.0 / kPi), specularPdf, pSpec);
+    if (!(pdf > 0.0))
+    {
+        return result;
+    }
+
+    const float3 f = fresnelSchlick(f0, vDotH);
+    const float nDotV = max(rawNDotV, kMinNDotV);
+    const float evalLambdaV = rawNDotV >= kMinNDotV ? pdfLambdaV : sqrt(nDotV * nDotV * (1.0 - a2) + a2);
+    const float ggxV = nDotL * evalLambdaV;
+    const float ggxL = nDotV * sqrt(nDotL * nDotL * (1.0 - a2) + a2);
+    const float V = 0.5 / max(ggxV + ggxL, 1e-7);
+    const float3 brdf = (1.0 - f) * (cDiff * (1.0 / kPi)) + f * (D * V);
+    result.pdf = pdf;
+    result.weight = brdf * (nDotL / pdf);
     return result;
 }
 

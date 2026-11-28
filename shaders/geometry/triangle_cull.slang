@@ -50,7 +50,13 @@ public void countTriangles(DrawContext draw, uint tested, uint backface, uint sm
         const uint phase = draw.visibleRow >= draw.root.lateVisibleBase ? 1 : 0;
         GpuCullCounters* counters = bdaPtr<GpuCullCounters>(draw.root.cullCounters) + phase;
         InterlockedAdd(counters.trianglesTested, waveTested);
-        InterlockedAdd(counters.trianglesBackface, waveBackface);
-        InterlockedAdd(counters.trianglesSmall, waveSmall);
+        if (waveBackface > 0)
+        {
+            InterlockedAdd(counters.trianglesBackface, waveBackface);
+        }
+        if (waveSmall > 0)
+        {
+            InterlockedAdd(counters.trianglesSmall, waveSmall);
+        }
     }
 }

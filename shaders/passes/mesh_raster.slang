@@ -1,4 +1,5 @@
 import types;
+import core.binding;
 import core.frame;
 import core.math;
 import core.culling;
@@ -25,7 +26,7 @@ interface IRasterVertex
     // what every vertex of the workgroup's meshlet shares
     associatedtype Shared;
     static Shared loadShared(DrawContext draw, GpuCameraData camera);
-    static This create(Shared shared, DrawContext draw, uint vertexIndex, GpuVertex vertex, float4 clip);
+    static This create(Shared shared, DrawContext draw, uint vertexIndex, float4 clip);
 }
 
 struct NoShared
@@ -41,7 +42,7 @@ extension MeshVertexOut : IRasterVertex
         return {};
     }
 
-    static MeshVertexOut create(NoShared shared, DrawContext draw, uint vertexIndex, GpuVertex vertex, float4 clip)
+    static MeshVertexOut create(NoShared shared, DrawContext draw, uint vertexIndex, float4 clip)
     {
         MeshVertexOut result;
         result.pos = clip;
@@ -70,17 +71,17 @@ extension MeshAlphaVertexOut : IRasterVertex
         return shared;
     }
 
-    static MeshAlphaVertexOut create(AlphaShared shared, DrawContext draw, uint vertexIndex, GpuVertex vertex,
-                                     float4 clip)
+    static MeshAlphaVertexOut create(AlphaShared shared, DrawContext draw, uint vertexIndex, float4 clip)
     {
         float2 uv1 = float2(0.0, 0.0);
         if (shared.material.baseColorUv != 0)
         {
             uv1 = loadVertexUv1(draw, vertexIndex);
         }
+        const uint texCoord = bdaPtr<GpuVertex>(draw.model.vertices)[vertexIndex].texCoord;
         MeshAlphaVertexOut result;
         result.pos = clip;
-        result.uv = baseColorUv(shared.material, loadVertexUv0(draw, vertexIndex, vertex.texCoord), uv1);
+        result.uv = baseColorUv(shared.material, loadVertexUv0(draw, vertexIndex, texCoord), uv1);
         result.baseColor = shared.baseColor;
         result.alphaTest = shared.alphaTest;
         return result;
@@ -109,20 +110,26 @@ void rasterMeshlet<V : IRasterVertex>(
     float4x4 mvp = objectToClip(camera, draw.nodeInstance.worldMatrix);
     const V.Shared shared = V.loadShared(draw, camera);
 
-    for (uint vi = gtid; vi < vertCount; vi += kGroupSize)
-    {
-        const uint vertexIndex = loadMeshletVertexIndex(draw, meshlet, vi);
-        const GpuVertex vertex = loadVertex(draw, vertexIndex);
-        const float4 clip = jitterClip(camera, mul(mvp, float4(vertex.pos, 1.0)));
-        verts[vi] = V.create(shared, draw, vertexIndex, vertex, clip);
-        clipCorners[vi] = clip;
-    }
-
-    // uniform for the whole draw, so the barrier stays in uniform control flow
+    // uniform for the whole draw, so the barrier and clipCorners writes stay in uniform control flow
     const uint triangleCull = draw.root.triangleCull;
     const bool isCulling = (triangleCull & (kTriangleCullBackface | kTriangleCullSmall)) != 0;
     const bool isDoubleSided = draw.isDoubleSided;
-    if (isCulling || isDoubleSided)
+    const bool needsClipCorners = isCulling || isDoubleSided;
+
+    GpuVertex* vertices = bdaPtr<GpuVertex>(draw.model.vertices);
+    for (uint vi = gtid; vi < vertCount; vi += kGroupSize)
+    {
+        const uint vertexIndex = loadMeshletVertexIndex(draw, meshlet, vi);
+        const float3 pos = vertices[vertexIndex].pos;
+        const float4 clip = jitterClip(camera, mul(mvp, float4(pos, 1.0)));
+        verts[vi] = V.create(shared, draw, vertexIndex, clip);
+        if (needsClipCorners)
+        {
+            clipCorners[vi] = clip;
+        }
+    }
+
+    if (needsClipCorners)
     {
         GroupMemoryBarrierWithGroupSync();
     }

@@ -65,23 +65,50 @@ public float2 baseColorUv(GpuMaterial material, float2 uv0, float2 uv1)
     return transformUv(material, kUvSlotBaseColor, material.baseColorUv == 0 ? uv0 : uv1);
 }
 
-// lodBias: log2(render / display) under DLSS (GpuCameraData.lodBias); applied by scaling the gradients
-TextureGradients textureGradients(GpuMaterial material, uint slot, Surface surface, uint uvSet, float lodBias)
+public bool materialNeedsTangents(GpuMaterial material)
 {
-    const uint set = min(uvSet, 1u);
-    const float scale = exp2(lodBias);
+    return material.normalTex != kNoneIndex && material.normalSamp != kNoneIndex;
+}
+
+public bool materialUsesUv1(GpuMaterial material, bool isAoNeeded = true, bool isNormalNeeded = true)
+{
+    return (material.baseColorTex != kNoneIndex && material.baseColorUv != 0) ||
+           (material.metalRoughTex != kNoneIndex && material.metalRoughUv != 0) ||
+           (isNormalNeeded && material.normalTex != kNoneIndex && material.normalUv != 0) ||
+           (isAoNeeded && material.occlusionTex != kNoneIndex && material.occlusionUv != 0) ||
+           (material.emissiveTex != kNoneIndex && material.emissiveUv != 0);
+}
+
+// lodScale: exp2(GpuCameraData.lodBias) under DLSS, 1.0 on ray hits
+TextureGradients textureGradientsScaled(GpuMaterial material, uint slot, Surface surface, uint uvSet, float lodScale)
+{
+    const bool useUv1 = uvSet != 0;
+    const float2 uv = useUv1 ? surface.uv1 : surface.uv0;
+    const float2 ddx = (useUv1 ? surface.uv1Ddx : surface.uv0Ddx) * lodScale;
+    const float2 ddy = (useUv1 ? surface.uv1Ddy : surface.uv0Ddy) * lodScale;
     TextureGradients result;
-    result.uv = transformUv(material, slot, surface.uv[set]);
-    result.ddx = surface.uvDdx[set] * scale;
-    result.ddy = surface.uvDdy[set] * scale;
     if ((material.flags & (kMaterialFlagUvTransformBaseColor << slot)) != 0)
     {
         const GpuUvMatrix transform = material.uvMatrices[slot];
+        const float3 homogeneousUv = float3(uv, 1.0);
+        result.uv = float2(dot(transform.row0, homogeneousUv), dot(transform.row1, homogeneousUv));
         // gradients are directions: no translation
-        result.ddx = float2(dot(transform.row0.xy, result.ddx), dot(transform.row1.xy, result.ddx));
-        result.ddy = float2(dot(transform.row0.xy, result.ddy), dot(transform.row1.xy, result.ddy));
+        result.ddx = float2(dot(transform.row0.xy, ddx), dot(transform.row1.xy, ddx));
+        result.ddy = float2(dot(transform.row0.xy, ddy), dot(transform.row1.xy, ddy));
+    }
+    else
+    {
+        result.uv = uv;
+        result.ddx = ddx;
+        result.ddy = ddy;
     }
     return result;
+}
+
+// lodBias: log2(render / display) under DLSS (GpuCameraData.lodBias); applied by scaling the gradients
+TextureGradients textureGradients(GpuMaterial material, uint slot, Surface surface, uint uvSet, float lodBias)
+{
+    return textureGradientsScaled(material, slot, surface, uvSet, lodBias == 0.0 ? 1.0 : exp2(lodBias));
 }
 
 // matches isAlphaTested in src/core/material_store.hpp: the alpha-tested raster bin and the OMM bake take these
@@ -110,14 +137,14 @@ public TextureGradients baseColorGradients(GpuMaterial material, Surface surface
 }
 
 // absent texture: the factor alone (kNoneIndex never becomes a handle)
-float4 sampleSlot(GpuMaterial material, uint slot, uint texture, uint samplerIndex, uint uvSet, Surface surface,
-                  float lodBias, float4 fallback)
+float4 sampleSlotScaled(GpuMaterial material, uint slot, uint texture, uint samplerIndex, uint uvSet, Surface surface,
+                        float lodScale, float4 fallback)
 {
     if (texture == kNoneIndex || samplerIndex == kNoneIndex)
     {
         return fallback;
     }
-    const TextureGradients gradients = textureGradients(material, slot, surface, uvSet, lodBias);
+    const TextureGradients gradients = textureGradientsScaled(material, slot, surface, uvSet, lodScale);
     return tex2D(NonUniformResourceIndex(texture))
         .SampleGrad(samplerOf(NonUniformResourceIndex(samplerIndex)), gradients.uv, gradients.ddx, gradients.ddy);
 }
@@ -141,21 +168,36 @@ void transformTangentFrame(GpuUvMatrix transform, inout float3 t, inout float3 b
     b = bitangent;
 }
 
+float3 sampleEmissiveScaled(GpuMaterial material, Surface surface, float lodScale)
+{
+    if (all(material.emissiveFactor == 0.0))
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    const float4 one = float4(1.0, 1.0, 1.0, 1.0);
+    return material.emissiveFactor * sampleSlotScaled(material, kUvSlotEmissive, material.emissiveTex,
+                                                      material.emissiveSamp, material.emissiveUv, surface, lodScale,
+                                                      one).rgb;
+}
+
 // emissiveFactor x the emissive texture; also a triangle light's radiance at its uv centroid (passes/light_world.slang)
 public float3 sampleEmissive(GpuMaterial material, Surface surface, float lodBias)
 {
+    return sampleEmissiveScaled(material, surface, lodBias == 0.0 ? 1.0 : exp2(lodBias));
+}
+
+float4 sampleBaseColorScaled(GpuMaterial material, Surface surface, float lodScale)
+{
     const float4 one = float4(1.0, 1.0, 1.0, 1.0);
-    return material.emissiveFactor * sampleSlot(material, kUvSlotEmissive, material.emissiveTex, material.emissiveSamp,
-                                                material.emissiveUv, surface, lodBias, one).rgb;
+    return material.baseColorFactor * float4(surface.color, 1.0) *
+        sampleSlotScaled(material, kUvSlotBaseColor, material.baseColorTex, material.baseColorSamp,
+                         material.baseColorUv, surface, lodScale, one);
 }
 
 // factor x COLOR_0 x texture, alpha included; sRGB views decode the texture in hardware
 public float4 sampleBaseColor(GpuMaterial material, Surface surface, float lodBias)
 {
-    const float4 one = float4(1.0, 1.0, 1.0, 1.0);
-    return material.baseColorFactor * float4(surface.color, 1.0) *
-        sampleSlot(material, kUvSlotBaseColor, material.baseColorTex, material.baseColorSamp, material.baseColorUv,
-                   surface, lodBias, one);
+    return sampleBaseColorScaled(material, surface, lodBias == 0.0 ? 1.0 : exp2(lodBias));
 }
 
 // a KHR_materials_* texture (GpuMaterialExtension) with its own KHR_texture_transform, M = T * R * S as
@@ -166,54 +208,70 @@ public float4 sampleExtensionTexture(GpuTextureRef ref, Surface surface, float l
     {
         return fallback;
     }
-    const uint set = min(ref.uv, 1u);
-    const float c = cos(ref.uvXform.rotation);
-    const float s = sin(ref.uvXform.rotation);
-    const float2x2 linear = float2x2(c * ref.uvXform.scale.x, s * ref.uvXform.scale.y,
-                                     -s * ref.uvXform.scale.x, c * ref.uvXform.scale.y);
-    const float scale = exp2(lodBias);
-    const float2 uv = mul(linear, surface.uv[set]) + ref.uvXform.offset;
-    const float2 ddx = mul(linear, surface.uvDdx[set]) * scale;
-    const float2 ddy = mul(linear, surface.uvDdy[set]) * scale;
+    const bool useUv1 = ref.uv != 0;
+    const float2 rawUv = useUv1 ? surface.uv1 : surface.uv0;
+    const float2 rawDdx = useUv1 ? surface.uv1Ddx : surface.uv0Ddx;
+    const float2 rawDdy = useUv1 ? surface.uv1Ddy : surface.uv0Ddy;
+    const float scale = lodBias == 0.0 ? 1.0 : exp2(lodBias);
+    float2 uv;
+    float2 ddx;
+    float2 ddy;
+    if (ref.uvXform.rotation != 0.0)
+    {
+        const float c = cos(ref.uvXform.rotation);
+        const float s = sin(ref.uvXform.rotation);
+        const float2x2 linear = float2x2(c * ref.uvXform.scale.x, s * ref.uvXform.scale.y,
+                                         -s * ref.uvXform.scale.x, c * ref.uvXform.scale.y);
+        uv = mul(linear, rawUv) + ref.uvXform.offset;
+        ddx = mul(linear, rawDdx) * scale;
+        ddy = mul(linear, rawDdy) * scale;
+    }
+    else
+    {
+        uv = rawUv * ref.uvXform.scale + ref.uvXform.offset;
+        ddx = rawDdx * (ref.uvXform.scale * scale);
+        ddy = rawDdy * (ref.uvXform.scale * scale);
+    }
     return tex2D(NonUniformResourceIndex(ref.tex))
         .SampleGrad(samplerOf(NonUniformResourceIndex(ref.samp)), uv, ddx, ddy);
 }
 
-// world-space shading normal with normal mapping and facing / geometric-hemisphere guard (m8 I2 F19)
-public float3 sampleShadingNormal(GpuMaterial material, Surface surface, float lodBias)
+float3 sampleShadingNormalScaled(GpuMaterial material, Surface surface, float lodScale)
 {
-    const float4 one = float4(1.0, 1.0, 1.0, 1.0);
     float3 n = surface.normal;
-    // assets can ship tangents parallel to the normal; normalizing the zero residual gives NaN
-    const float3 orthoTangent = surface.tangent.xyz - surface.normal * dot(surface.normal, surface.tangent.xyz);
-    const float orthoLengthSq = dot(orthoTangent, orthoTangent);
-
     // tangent-less meshes keep the vertex normal (spec B1 guard)
-    if (material.normalTex != kNoneIndex && material.normalSamp != kNoneIndex && surface.tangent.w != 0.0 &&
-        orthoLengthSq > kMinOrthoTangentLengthSq)
+    if (material.normalTex != kNoneIndex && material.normalSamp != kNoneIndex && surface.tangent.w != 0.0)
     {
-        const float2 encodedNormal = sampleSlot(material, kUvSlotNormal, material.normalTex, material.normalSamp,
-                                                material.normalUv, surface, lodBias, one).xy;
-        // z from xy: two-channel (BC5) maps have no blue channel
-        float3 tangentNormal;
-        tangentNormal.xy = encodedNormal * 2.0 - 1.0;
-        tangentNormal.z = sqrt(saturate(1.0 - dot(tangentNormal.xy, tangentNormal.xy)));
-        tangentNormal.xy *= material.normalScale;
-        float3 t = orthoTangent / sqrt(orthoLengthSq);
-        // back faces flipped the normal; the bitangent follows it
-        float3 b = cross(surface.normal, t) * surface.tangent.w;
-        // negate t too, so the back-face normal is the exact negation of the front-face one (Khronos sample viewer)
-        if (!surface.isFrontFacing)
+        // assets can ship tangents parallel to the normal; normalizing the zero residual gives NaN
+        const float3 orthoTangent = surface.tangent.xyz - surface.normal * dot(surface.normal, surface.tangent.xyz);
+        const float orthoLengthSq = dot(orthoTangent, orthoTangent);
+        if (orthoLengthSq > kMinOrthoTangentLengthSq)
         {
-            t = -t;
+            const float4 one = float4(1.0, 1.0, 1.0, 1.0);
+            const float2 encodedNormal = sampleSlotScaled(material, kUvSlotNormal, material.normalTex,
+                                                          material.normalSamp, material.normalUv, surface, lodScale,
+                                                          one).xy;
+            // z from xy: two-channel (BC5) maps have no blue channel
+            float3 tangentNormal;
+            tangentNormal.xy = encodedNormal * 2.0 - 1.0;
+            tangentNormal.z = sqrt(saturate(1.0 - dot(tangentNormal.xy, tangentNormal.xy)));
+            tangentNormal.xy *= material.normalScale;
+            float3 t = orthoTangent * rsqrt(orthoLengthSq);
+            // back faces flipped the normal; the bitangent follows it
+            float3 b = cross(surface.normal, t) * surface.tangent.w;
+            // negate t too, so the back-face normal is the exact negation of the front-face one (Khronos sample viewer)
+            if (!surface.isFrontFacing)
+            {
+                t = -t;
+            }
+            if ((material.flags & kMaterialFlagUvTransformNormal) != 0)
+            {
+                transformTangentFrame(material.uvMatrices[kUvSlotNormal], t, b);
+            }
+            n = normalize(tangentNormal.x * t + tangentNormal.y * b + tangentNormal.z * surface.normal);
         }
-        if ((material.flags & kMaterialFlagUvTransformNormal) != 0)
-        {
-            transformTangentFrame(material.uvMatrices[kUvSlotNormal], t, b);
-        }
-        n = normalize(tangentNormal.x * t + tangentNormal.y * b + tangentNormal.z * surface.normal);
     }
-    // M8.1 BUG-A3: project steep normal-mapped normals back into geoNormal's hemisphere instead of flipping 180 deg
+    // project steep normal-mapped normals back into geoNormal's hemisphere instead of flipping 180 deg
     const float geoDotN = dot(surface.geoNormal, n);
     if (geoDotN < 1e-4)
     {
@@ -224,26 +282,55 @@ public float3 sampleShadingNormal(GpuMaterial material, Surface surface, float l
     return n;
 }
 
+// world-space shading normal with normal mapping and facing / geometric-hemisphere guard
+public float3 sampleShadingNormal(GpuMaterial material, Surface surface, float lodBias)
+{
+    return sampleShadingNormalScaled(material, surface, lodBias == 0.0 ? 1.0 : exp2(lodBias));
+}
+
 // rays hit every material: the unlit body is picked per row
 public SampledMaterial sampleMaterial(GpuMaterial material, Surface surface, float lodBias)
 {
-    return sampleMaterial(material, surface, lodBias, materialBin(material.flags) == kMaterialBinUnlit);
+    return sampleMaterial(material, surface, lodBias, materialBin(material.flags) == kMaterialBinUnlit, true, true);
 }
 
 // isUnlit: a constant in each resolve bin's entry, so the bin compiles only its own body
 public SampledMaterial sampleMaterial(GpuMaterial material, Surface surface, float lodBias, bool isUnlit)
 {
+    return sampleMaterial(material, surface, lodBias, isUnlit, true, true);
+}
+
+public SampledMaterial sampleMaterial(GpuMaterial material, Surface surface, float lodBias, bool isUnlit,
+                                      bool isAoNeeded, bool isNormalNeeded)
+{
+    const float lodScale = lodBias == 0.0 ? 1.0 : exp2(lodBias);
     const float4 one = float4(1.0, 1.0, 1.0, 1.0);
-    const float4 baseColor = sampleBaseColor(material, surface, lodBias);
-    // metal-rough: B metal, G rough; spec-gloss: RGB specular (sRGB view), A glossiness
-    const float4 parameters = sampleSlot(material, kUvSlotMetalRough, material.metalRoughTex, material.metalRoughSamp,
-                                         material.metalRoughUv, surface, lodBias, one);
-    const float occlusion = sampleSlot(material, kUvSlotOcclusion, material.occlusionTex, material.occlusionSamp,
-                                       material.occlusionUv, surface, lodBias, one).r;
-    const float3 emissive = sampleEmissive(material, surface, lodBias);
+    const float4 baseColor = sampleBaseColorScaled(material, surface, lodScale);
 
     SampledMaterial result;
     result.opacity = baseColor.a;
+    if (isUnlit)
+    {
+        // unlit: no diffuse or specular response, the color is all emission; skip metal-rough, AO and emissive maps
+        result.emissive = baseColor.rgb;
+        result.cDiff = float3(0.0, 0.0, 0.0);
+        result.f0 = float3(kDielectricF0, kDielectricF0, kDielectricF0);
+        result.roughness = saturate(material.roughnessFactor);
+        result.ao = 1.0;
+        result.n = isNormalNeeded ? sampleShadingNormalScaled(material, surface, lodScale) : surface.normal;
+        result.specularWeight = 0.0;
+        return result;
+    }
+
+    // metal-rough: B metal, G rough; spec-gloss: RGB specular (sRGB view), A glossiness
+    const float4 parameters = sampleSlotScaled(material, kUvSlotMetalRough, material.metalRoughTex,
+                                               material.metalRoughSamp, material.metalRoughUv, surface, lodScale, one);
+    const float occlusion = isAoNeeded
+        ? sampleSlotScaled(material, kUvSlotOcclusion, material.occlusionTex, material.occlusionSamp,
+                           material.occlusionUv, surface, lodScale, one).r
+        : 1.0;
+    const float3 emissive = sampleEmissiveScaled(material, surface, lodScale);
+
     if ((material.flags & kMaterialFlagSpecularGlossiness) != 0)
     {
         // the extension's model: F0 = specular, cDiff = diffuse (1 - max(specular)), roughness = 1 - glossiness
@@ -260,16 +347,7 @@ public SampledMaterial sampleMaterial(GpuMaterial material, Surface surface, flo
     }
     result.ao = lerp(1.0, occlusion, material.occlusionStrength);
     result.emissive = emissive;
-    result.n = sampleShadingNormal(material, surface, lodBias);
+    result.n = isNormalNeeded ? sampleShadingNormalScaled(material, surface, lodScale) : surface.normal;
     result.specularWeight = 1.0;
-
-    // unlit: no diffuse or specular response, the color is all emission
-    if (isUnlit)
-    {
-        result.emissive = baseColor.rgb;
-        result.cDiff = float3(0.0, 0.0, 0.0);
-        result.f0 = float3(kDielectricF0, kDielectricF0, kDielectricF0);
-        result.specularWeight = 0.0;
-    }
     return result;
 }

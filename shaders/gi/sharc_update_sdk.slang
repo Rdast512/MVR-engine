@@ -69,6 +69,7 @@ SharcParameters toVendorParams(SharcUpdateParams p)
 SharcState toVendorState(SharcUpdatePath path)
 {
     SharcState state;
+    [unroll]
     for (uint i = 0; i < SHARC_PROPAGATION_DEPTH; ++i)
     {
         state.cacheIndices[i] = path.cacheIndices[i];
@@ -81,6 +82,7 @@ SharcState toVendorState(SharcUpdatePath path)
 SharcUpdatePath fromVendorState(SharcState state)
 {
     SharcUpdatePath path;
+    [unroll]
     for (uint i = 0; i < SHARC_PROPAGATION_DEPTH; ++i)
     {
         path.cacheIndices[i] = state.cacheIndices[i];
@@ -109,10 +111,9 @@ public void sharcUpdateMiss(SharcUpdateParams p, SharcUpdatePath path, float3 ra
     SharcUpdateMiss(toVendorParams(p), toVendorState(path), radiance);
 }
 
-// Returns true to continue tracing. Sets isOverflow = true when HashGridInsertEntry failed (bucket full), distinguishing
-// bucket overflow from normal SHARC_ENABLE_CACHE_RESAMPLING early path termination with zero fast-path overhead.
+// Returns true to continue tracing. Sets isOverflow = true when HashGridInsertEntry failed (bucket full)
 public bool sharcUpdateHit(SharcUpdateParams p, inout SharcUpdatePath path, SharcUpdateHitData h, float3 directLighting,
-                           float random, out bool isOverflow)
+                           float random, bool trackOverflow, out bool isOverflow)
 {
     const SharcParameters vp = toVendorParams(p);
     SharcHitData vh;
@@ -127,7 +128,7 @@ public bool sharcUpdateHit(SharcUpdateParams p, inout SharcUpdatePath path, Shar
     path = fromVendorState(state);
 
     isOverflow = false;
-    if (!keepGoing && state.pathLength == prevPathLength)
+    if (trackOverflow && !keepGoing && state.pathLength == prevPathLength)
     {
         const HashGridKey key =
             HashGridComputeSpatialHash(vh.positionWorld, vh.normalWorld, vp.hashGridParameters);

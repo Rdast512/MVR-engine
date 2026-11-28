@@ -51,7 +51,6 @@ void rtxdiGiDuplicationMain(uint3 groupId : SV_GroupID, uint3 localId : SV_Group
     uint count = 0u;
     if (ownSample != 0u)
     {
-        [unroll]
         for (int ny = -kDuplicationRadius; ny <= kDuplicationRadius; ++ny)
         {
             [unroll]

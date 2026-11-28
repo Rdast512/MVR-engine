@@ -1,0 +1,7 @@
+# M8.5 (2026-11-28): light change on a sun-only scene after the toggle-pair fix; Lit measures the sun move only
+base    di=tuned gi=shipped frame=shipped
+seeds   1
+cases   sponza.gallery
+views   Lit
+kinds   lightChange
+sets    di=shipped gi=shipped frame=shipped

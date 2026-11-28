@@ -387,8 +387,9 @@ namespace
         }},
         {"LightPdfMipsPushData", sizeof(LightPdfMipsPushData), {
             LAYOUT_FIELD(LightPdfMipsPushData, srcImage),
-            LAYOUT_FIELD(LightPdfMipsPushData, dstImage),
-            LAYOUT_FIELD(LightPdfMipsPushData, dstSize),
+            LAYOUT_FIELD(LightPdfMipsPushData, dstImages),
+            LAYOUT_FIELD(LightPdfMipsPushData, levelCount),
+            LAYOUT_FIELD(LightPdfMipsPushData, dstSide),
         }},
         {"RtInstancesPushData", sizeof(RtInstancesPushData), {
             LAYOUT_FIELD(RtInstancesPushData, frameRoot),

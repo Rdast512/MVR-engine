@@ -17,12 +17,18 @@ float3 worldToObject(float4x4 world, float3 position)
     return float3(dot(r0, offset), dot(cross(c2, c0), offset), dot(cross(c0, c1), offset)) / dot(c0, r0);
 }
 
+// object-space box under pre-multiplied occlusion WVP, against the view's pyramid
+bool isBoxOccludedWvp(GpuCullView view, float4x4 occlusionWvp, float3 bboxMin, float3 bboxMax)
+{
+    ClipBounds bounds;
+    intersectFrustumWvp(occlusionWvp, bboxMin, bboxMax, bounds);
+    return isHiZOccluded(bounds, view.hizSize, view.hizPyramid, view.hizFarSampler);
+}
+
 // object-space box under world, against the view's pyramid and occlusionViewProj
 bool isBoxOccluded(GpuCullView view, float4x4 world, float3 bboxMin, float3 bboxMax)
 {
-    ClipBounds bounds;
-    intersectFrustum(view.occlusionViewProj, bboxMin, bboxMax, world, bounds);
-    return isHiZOccluded(bounds, view.hizSize, view.hizPyramid, view.hizFarSampler);
+    return isBoxOccludedWvp(view, mul(view.occlusionViewProj, world), bboxMin, bboxMax);
 }
 
 // meshoptimizer sphere form: no apex needed, no singularity at the center
@@ -208,9 +214,15 @@ void cullMeshlets(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
         bdaPtr<GpuMeshletGroup>(model.meshletGroups)[primitive.firstGroup + record.groupOffset];
 
     const bool isPresent = lane < meshletGroup.meshletCount;
+    const bool isStats = (view.flags & kCullStats) != 0;
     const float4x4 world = instance.worldMatrix;
     // early: where the bounds were when the previous pyramid was drawn
     const float4x4 occlusionWorld = isLate ? world : instance.prevWorldMatrix;
+    // hoist group-uniform WVP matrices and object-space camera out of per-meshlet tests
+    const float4x4 cullWvp = mul(view.cullViewProj, world);
+    const float4x4 occlusionWvp = (view.flags & kCullOcclusion) != 0
+        ? mul(view.occlusionViewProj, occlusionWorld)
+        : cullWvp;
 
     // group-uniform; same order as the meshlet tests below, without the cone
     bool isGroupFrustumCulled = false;
@@ -220,7 +232,7 @@ void cullMeshlets(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
     if ((view.flags & (kCullFrustum | kCullSubPixel)) != 0)
     {
         const bool isInFrustum =
-            intersectFrustum(view.cullViewProj, meshletGroup.bboxMin, meshletGroup.bboxMax, world, groupBounds);
+            intersectFrustumWvp(cullWvp, meshletGroup.bboxMin, meshletGroup.bboxMax, groupBounds);
         isGroupFrustumCulled = (view.flags & kCullFrustum) != 0 && !isInFrustum;
     }
     if (!isGroupFrustumCulled && (view.flags & kCullSubPixel) != 0)
@@ -229,31 +241,38 @@ void cullMeshlets(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
     }
     if (!isGroupFrustumCulled && !isGroupSubPixel && (view.flags & kCullOcclusion) != 0)
     {
-        isGroupOccluded = isBoxOccluded(view, occlusionWorld, meshletGroup.bboxMin, meshletGroup.bboxMax);
+        isGroupOccluded = isBoxOccludedWvp(view, occlusionWvp, meshletGroup.bboxMin, meshletGroup.bboxMax);
     }
 
-    bool isFrustumCulled = false;
+    const bool isConeEnabled = (view.flags & kCullCone) != 0 && (record.flags & kDrawRecordTwoSided) == 0;
+    const float3 objectCamera = (!isGroupFrustumCulled && isConeEnabled && (!isGroupSubPixel || isStats))
+        ? worldToObject(world, view.cameraPos)
+        : float3(0.0, 0.0, 0.0);
+
+    bool isFrustumCulled = isPresent && isGroupFrustumCulled;
     bool isConeCulled = false;
     bool isSubPixelCulled = false;
     bool isOccluded = false;
-    if (isPresent)
+    if (isPresent && !isGroupFrustumCulled && (!isGroupSubPixel || isStats))
     {
         const uint row = primitive.firstMeshlet + meshletIndex;
-        const GpuMeshletDesc meshlet = bdaPtr<GpuMeshletDesc>(model.meshlets)[row];
-        const GpuMeshletBounds box = bdaPtr<GpuMeshletBounds>(model.meshletBounds)[row];
 
-        // one projection for the frustum and sub-pixel tests, skipped when the group decided both
+        // one projection for the frustum and sub-pixel tests, skipped when the group decided sub-pixel
         ClipBounds bounds = clipBoundsBegin();
-        isFrustumCulled = isGroupFrustumCulled;
-        if (!isFrustumCulled && !isGroupSubPixel && (view.flags & (kCullFrustum | kCullSubPixel)) != 0)
+        bool hasBox = false;
+        GpuMeshletBounds box = {};
+        if (!isGroupSubPixel && (view.flags & (kCullFrustum | kCullSubPixel)) != 0)
         {
-            const bool isInFrustum = intersectFrustum(view.cullViewProj, box.bboxMin, box.bboxMax, world, bounds);
+            box = bdaPtr<GpuMeshletBounds>(model.meshletBounds)[row];
+            hasBox = true;
+            const bool isInFrustum = intersectFrustumWvp(cullWvp, box.bboxMin, box.bboxMax, bounds);
             isFrustumCulled = (view.flags & kCullFrustum) != 0 && !isInFrustum;
         }
         // double-sided faces are visible from behind
-        if (!isFrustumCulled && (view.flags & kCullCone) != 0 && (record.flags & kDrawRecordTwoSided) == 0)
+        if (!isFrustumCulled && isConeEnabled)
         {
-            isConeCulled = isConeBackfacing(meshlet, worldToObject(world, view.cameraPos));
+            const GpuMeshletDesc meshlet = bdaPtr<GpuMeshletDesc>(model.meshlets)[row];
+            isConeCulled = isConeBackfacing(meshlet, objectCamera);
         }
         // final in either phase, so a sub-pixel meshlet never becomes a candidate
         if (!isFrustumCulled && !isConeCulled && (view.flags & kCullSubPixel) != 0)
@@ -262,12 +281,23 @@ void cullMeshlets(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
         }
         if (!isFrustumCulled && !isConeCulled && !isSubPixelCulled && (view.flags & kCullOcclusion) != 0)
         {
-            isOccluded =
-                isGroupOccluded || isBoxOccluded(view, occlusionWorld, box.bboxMin, box.bboxMax);
+            if (isGroupOccluded)
+            {
+                isOccluded = true;
+            }
+            else
+            {
+                if (!hasBox)
+                {
+                    box = bdaPtr<GpuMeshletBounds>(model.meshletBounds)[row];
+                }
+                isOccluded = isBoxOccludedWvp(view, occlusionWvp, box.bboxMin, box.bboxMax);
+            }
         }
     }
 
-    const bool isVisible = isPresent && !isFrustumCulled && !isConeCulled && !isSubPixelCulled && !isOccluded;
+    const bool isVisible = isPresent && !isFrustumCulled && !isConeCulled && !isSubPixelCulled && !isOccluded &&
+                           !isGroupSubPixel;
     // every lane of a group shares the record, so the bin is wave-uniform
     const uint slot = waveAppend(counters.visibleMeshlets[bin], isVisible);
     const bool isStored = isVisible && slot < view.binVisibleCapacity[bin];
@@ -286,23 +316,35 @@ void cullMeshlets(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
     // used the current (or frozen) matrix the late phase uses, so every set bit is inside it
     if (!isLate)
     {
-        if (lane == 0)
+        if (WaveGetLaneCount() >= kMeshletGroupMaxSize)
         {
-            groupRejectMask = 0;
+            const uint mask = WaveActiveBallot(isOccluded).x;
+            if (lane == 0)
+            {
+                bdaPtr<uint>(view.rejectMasks)[groupId.x] = mask;
+            }
         }
-        GroupMemoryBarrierWithGroupSync();
-        if (isOccluded)
+        else
         {
-            InterlockedOr(groupRejectMask, 1u << lane);
-        }
-        GroupMemoryBarrierWithGroupSync();
-        if (lane == 0)
-        {
-            bdaPtr<uint>(view.rejectMasks)[groupId.x] = groupRejectMask;
+            if (lane == 0)
+            {
+                groupRejectMask = 0;
+            }
+            GroupMemoryBarrierWithGroupSync();
+            const uint waveMask = WaveActiveBitOr(isOccluded ? (1u << lane) : 0u);
+            if (WaveIsFirstLane() && waveMask != 0)
+            {
+                InterlockedOr(groupRejectMask, waveMask);
+            }
+            GroupMemoryBarrierWithGroupSync();
+            if (lane == 0)
+            {
+                bdaPtr<uint>(view.rejectMasks)[groupId.x] = groupRejectMask;
+            }
         }
     }
 
-    if ((view.flags & kCullStats) != 0)
+    if (isStats)
     {
         if (lane == 0)
         {
@@ -348,20 +390,25 @@ void cullRejectedMeshlets(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
     GpuNodeInstance* instance = bdaPtr<GpuNodeInstance>(root.nodeInstances) + record.nodeInstanceIndex;
     GpuModel* model = bdaPtr<GpuModel>(root.models) + instance.modelIndex;
     const uint bin = record.flags & kDrawRecordBinMask;
-    const float4x4 world = instance.worldMatrix;
+    const float4x4 occlusionWvp = mul(view.occlusionViewProj, instance.worldMatrix);
 
     // group-uniform: a group box still occluded keeps all its bits occluded
     const GpuMeshletGroup meshletGroup =
         bdaPtr<GpuMeshletGroup>(model.meshletGroups)[primitive.firstGroup + record.groupOffset];
-    const bool isGroupOccluded = isBoxOccluded(view, world, meshletGroup.bboxMin, meshletGroup.bboxMax);
+    const bool isGroupOccluded = isBoxOccludedWvp(view, occlusionWvp, meshletGroup.bboxMin, meshletGroup.bboxMax);
+    const bool isStats = (view.flags & kCullStats) != 0;
+    if (isGroupOccluded && !isStats)
+    {
+        return;
+    }
 
     const bool isRejected = (rejectMask & (1u << lane)) != 0;
-    bool isOccluded = false;
-    if (isRejected)
+    bool isOccluded = isRejected && isGroupOccluded;
+    if (isRejected && !isGroupOccluded)
     {
         const uint row = primitive.firstMeshlet + record.meshletOffset + lane;
         const GpuMeshletBounds box = bdaPtr<GpuMeshletBounds>(model.meshletBounds)[row];
-        isOccluded = isGroupOccluded || isBoxOccluded(view, world, box.bboxMin, box.bboxMax);
+        isOccluded = isBoxOccludedWvp(view, occlusionWvp, box.bboxMin, box.bboxMax);
     }
 
     const bool isVisible = isRejected && !isOccluded;
@@ -376,7 +423,7 @@ void cullRejectedMeshlets(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
         bdaPtr<GpuVisibleMeshlet>(view.visibleMeshlets)[view.binVisibleOffset[bin] + slot] = entry;
     }
 
-    if ((view.flags & kCullStats) != 0)
+    if (isStats)
     {
         waveCount(counters.meshletsRetested, isRejected);
         waveCount(counters.occlusionCulled, isOccluded);

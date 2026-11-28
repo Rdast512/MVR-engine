@@ -296,8 +296,8 @@ void rayCheckMain(uint3 id : SV_DispatchThreadID)
 
                 // footprint areas in uv set 0: |ddx x ddy| for raster, the cone's square for the ray
                 const float rasterArea =
-                    abs(raster.uvDdx[0].x * raster.uvDdy[0].y - raster.uvDdx[0].y * raster.uvDdy[0].x);
-                const float coneArea = traced.uvDdx[0].x * traced.uvDdy[0].y;
+                    abs(raster.uv0Ddx.x * raster.uv0Ddy.y - raster.uv0Ddx.y * raster.uv0Ddy.x);
+                const float coneArea = traced.uv0Ddx.x * traced.uv0Ddy.y;
                 if (rasterArea > 0.0 && coneArea > 0.0 && max(rasterArea, coneArea) > kMinUvFootprintArea)
                 {
                     mipError = abs(0.5 * log2(coneArea / rasterArea));
@@ -312,8 +312,10 @@ void rayCheckMain(uint3 id : SV_DispatchThreadID)
                     angleDegrees(rasterMaterialNormal, sampleMaterial(material, decodedAtRaster, 0.0).n);
                 // same gradients: the mip choice is checked above
                 Surface tracedWithRasterGradients = traced;
-                tracedWithRasterGradients.uvDdx = raster.uvDdx;
-                tracedWithRasterGradients.uvDdy = raster.uvDdy;
+                tracedWithRasterGradients.uv0Ddx = raster.uv0Ddx;
+                tracedWithRasterGradients.uv0Ddy = raster.uv0Ddy;
+                tracedWithRasterGradients.uv1Ddx = raster.uv1Ddx;
+                tracedWithRasterGradients.uv1Ddy = raster.uv1Ddy;
                 hitMaterialNormalError =
                     angleDegrees(rasterMaterialNormal, sampleMaterial(material, tracedWithRasterGradients, 0.0).n);
 

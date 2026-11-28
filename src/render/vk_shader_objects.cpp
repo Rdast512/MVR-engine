@@ -3,10 +3,13 @@
 #include "static_headers/logger.hpp"
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -130,95 +133,318 @@ void ShaderObjects::createFrameShaders()
     frameShaders.rtxdiPresample = createComputeShader("rtxdi_presample.spv", "rtxdiPresampleMain", "RtxdiPresample");
     frameShaders.rtxdiPresampleRegir =
         createComputeShader("rtxdi_presample.spv", "rtxdiPresampleRegirMain", "RtxdiPresampleRegir");
-    frameShaders.rtxdiStreamingRis =
-        createComputeShader("rtxdi_streaming_ris.spv", "rtxdiStreamingRisMain", "RtxdiStreamingRis");
-    frameShaders.rtxdiInitial = createComputeShader("rtxdi_initial.spv", "rtxdiInitialMain", "RtxdiInitial");
-    frameShaders.rtxdiTemporal = createComputeShader("rtxdi_temporal.spv", "rtxdiTemporalMain", "RtxdiTemporal");
-    frameShaders.rtxdiShade = createComputeShader("rtxdi_shade.spv", "rtxdiShadeMain", "RtxdiShade");
-    {
-        // M8.5 P3: specialize indirect.spv by cache backend, RawPt/RestirGi, SHaRC bounce count, reference path tracer
-        // and secondary DI resampling so active variants strip dead ray loops and unused cache state
-        struct IndirectSpecData
-        {
-            vk::Bool32 debugRays = kDebugRays ? vk::True : vk::False;
-            uint32_t cacheMode = 3u;
-            uint32_t indirectMode = 2u;
-            vk::Bool32 sharcMultiBounce = vk::True;
-            vk::Bool32 reference = vk::True;
-            vk::Bool32 secondaryResampling = vk::True;
-        };
-        constexpr std::array<vk::SpecializationMapEntry, 6> kMapEntries = {{
-            {.constantID = 1, .offset = offsetof(IndirectSpecData, debugRays), .size = sizeof(vk::Bool32)},
-            {.constantID = 2, .offset = offsetof(IndirectSpecData, cacheMode), .size = sizeof(uint32_t)},
-            {.constantID = 3, .offset = offsetof(IndirectSpecData, indirectMode), .size = sizeof(uint32_t)},
-            {.constantID = 4, .offset = offsetof(IndirectSpecData, sharcMultiBounce), .size = sizeof(vk::Bool32)},
-            {.constantID = 5, .offset = offsetof(IndirectSpecData, reference), .size = sizeof(vk::Bool32)},
-            {.constantID = 6, .offset = offsetof(IndirectSpecData, secondaryResampling), .size = sizeof(vk::Bool32)},
-        }};
-        struct VariantSpec
-        {
-            FrameShaders::IndirectVariant variant;
-            const char* name;
-            uint32_t cacheMode;
-            uint32_t indirectMode;
-            bool sharcMulti;
-            bool reference;
-            bool secondaryResamp;
-        };
-        constexpr std::array<VariantSpec, FrameShaders::kIndirectVariantCount> kVariants = {{
-            {FrameShaders::IndirectVariant::RawPtOff, "Indirect_RawPtOff", 0u, 1u, false, false, false},
-            {FrameShaders::IndirectVariant::RawPtNrc, "Indirect_RawPtNrc", 1u, 1u, false, false, false},
-            {FrameShaders::IndirectVariant::RawPtSharcQ1, "Indirect_RawPtSharcQ1", 2u, 1u, false, false, false},
-            {FrameShaders::IndirectVariant::RawPtSharcQ2, "Indirect_RawPtSharcQ2", 2u, 1u, true, false, false},
-            {FrameShaders::IndirectVariant::RestirGiOff, "Indirect_RestirGiOff", 0u, 0u, false, false, false},
-            {FrameShaders::IndirectVariant::RestirGiNrc, "Indirect_RestirGiNrc", 1u, 0u, false, false, false},
-            {FrameShaders::IndirectVariant::RestirGiSharc, "Indirect_RestirGiSharc", 2u, 0u, true, false, false},
-            {FrameShaders::IndirectVariant::General, "Indirect_General", 3u, 2u, true, true, true},
-        }};
-        const std::vector<char> indirectSpirv = readPassSpirv("indirect.spv");
-        for (const VariantSpec& spec : kVariants) {
-            const IndirectSpecData data{
-                .debugRays = kDebugRays ? vk::True : vk::False,
-                .cacheMode = spec.cacheMode,
-                .indirectMode = spec.indirectMode,
-                .sharcMultiBounce = spec.sharcMulti ? vk::True : vk::False,
-                .reference = spec.reference ? vk::True : vk::False,
-                .secondaryResampling = spec.secondaryResamp ? vk::True : vk::False,
-            };
-            const vk::SpecializationInfo specialization{
-                .mapEntryCount = static_cast<uint32_t>(kMapEntries.size()),
-                .pMapEntries = kMapEntries.data(),
-                .dataSize = sizeof(data),
-                .pData = &data,
-            };
-            const vk::ShaderCreateInfoEXT createInfo{
-                .flags = vk::ShaderCreateFlagBitsEXT::eDescriptorHeap,
-                .stage = vk::ShaderStageFlagBits::eCompute,
-                .codeType = vk::ShaderCodeTypeEXT::eSpirv,
-                .codeSize = indirectSpirv.size(),
-                .pCode = indirectSpirv.data(),
-                .pName = "indirectMain",
-                .pSpecializationInfo = &specialization,
-            };
-            vk::raii::ShaderEXT shader = device.createShaderEXT(createInfo);
-            setDebugName(device, shader, std::format("ShaderObject_{}_Compute", spec.name));
-            frameShaders.indirectVariants[std::to_underlying(spec.variant)] = std::move(shader);
-        }
-    }
-    frameShaders.nrcUpdate = createComputeShader("nrc_update.spv", "nrcUpdateMain", "NrcUpdate");
+    frameShaders.rtxdiStreamingRis = {.spirv = readPassSpirv("rtxdi_streaming_ris.spv"),
+                                      .entry = "rtxdiStreamingRisMain",
+                                      .debugName = "RtxdiStreamingRis",
+                                      .variants = {}};
+    frameShaders.rtxdiInitial = {.spirv = readPassSpirv("rtxdi_initial.spv"),
+                                 .entry = "rtxdiInitialMain",
+                                 .debugName = "RtxdiInitial",
+                                 .variants = {}};
+    frameShaders.rtxdiTemporal = {.spirv = readPassSpirv("rtxdi_temporal.spv"),
+                                  .entry = "rtxdiTemporalMain",
+                                  .debugName = "RtxdiTemporal",
+                                  .variants = {}};
+    frameShaders.rtxdiShade = {.spirv = readPassSpirv("rtxdi_shade.spv"),
+                               .entry = "rtxdiShadeMain",
+                               .debugName = "RtxdiShade",
+                               .variants = {}};
+    frameShaders.indirect = {.spirv = readPassSpirv("indirect.spv"),
+                             .entry = "indirectMain",
+                             .debugName = "Indirect",
+                             .variants = {}};
+    frameShaders.nrcUpdate = {.spirv = readPassSpirv("nrc_update.spv"),
+                              .entry = "nrcUpdateMain",
+                              .debugName = "NrcUpdate",
+                              .variants = {}};
     frameShaders.nrcResolve = createComputeShader("nrc_resolve.spv", "nrcResolveMain", "NrcResolve");
-    frameShaders.sharcUpdate = createComputeShader("sharc_update.spv", "sharcUpdateMain", "SharcUpdate");
+    frameShaders.sharcUpdate = {.spirv = readPassSpirv("sharc_update.spv"),
+                                .entry = "sharcUpdateMain",
+                                .debugName = "SharcUpdate",
+                                .variants = {}};
     frameShaders.sharcResolve = createComputeShader("sharc_resolve.spv", "sharcResolveMain", "SharcResolve");
     frameShaders.giTemporal = createComputeShader("rtxdi_gi_temporal.spv", "rtxdiGiTemporalMain", "RtxdiGiTemporal");
-    frameShaders.giShade = createComputeShader("rtxdi_gi_shade.spv", "rtxdiGiShadeMain", "RtxdiGiShade");
+    frameShaders.giShade = {.spirv = readPassSpirv("rtxdi_gi_shade.spv"),
+                            .entry = "rtxdiGiShadeMain",
+                            .debugName = "RtxdiGiShade",
+                            .variants = {}};
     frameShaders.giDuplication =
         createComputeShader("rtxdi_gi_duplication.spv", "rtxdiGiDuplicationMain", "RtxdiGiDuplication");
     frameShaders.combine = createComputeShader("combine.spv", "combineMain", "Combine");
-    frameShaders.glass = createComputeShader("glass.spv", "glassMain", "Glass");
+    frameShaders.glass = {.spirv = readPassSpirv("glass.spv"),
+                          .entry = "glassMain",
+                          .debugName = "Glass",
+                          .variants = {}};
     frameShaders.exposureHistogram = createComputeShader("exposure.spv", "exposureHistogramMain", "ExposureHistogram");
     frameShaders.exposureAdapt = createComputeShader("exposure.spv", "exposureAdaptMain", "ExposureAdapt");
     frameShaders.post = createComputeShader("post.spv", "postMain", "Post");
     frameShaders.accumulate = createComputeShader("accumulate.spv", "accumulateMain", "Accumulate");
+}
+
+namespace
+{
+    [[nodiscard]] const vk::raii::ShaderEXT& getOrCreateSpecialized(
+        const vk::raii::Device& device, const ShaderObjects::FrameShaders::SpecializedCache& cache, uint64_t key,
+        std::string_view suffix, std::span<const vk::SpecializationMapEntry> mapEntries, const void* data,
+        size_t dataSize)
+    {
+        if (const auto it = cache.variants.find(key); it != cache.variants.end()) {
+            return it->second;
+        }
+        const vk::SpecializationInfo specialization{
+            .mapEntryCount = static_cast<uint32_t>(mapEntries.size()),
+            .pMapEntries = mapEntries.data(),
+            .dataSize = dataSize,
+            .pData = data,
+        };
+        const vk::ShaderCreateInfoEXT createInfo{
+            .flags = vk::ShaderCreateFlagBitsEXT::eDescriptorHeap,
+            .stage = vk::ShaderStageFlagBits::eCompute,
+            .codeType = vk::ShaderCodeTypeEXT::eSpirv,
+            .codeSize = cache.spirv.size(),
+            .pCode = cache.spirv.data(),
+            .pName = cache.entry,
+            .pSpecializationInfo = &specialization,
+        };
+        vk::raii::ShaderEXT shader = device.createShaderEXT(createInfo);
+        setDebugName(device, shader, std::format("ShaderObject_{}_{}_Compute", cache.debugName, suffix));
+        return cache.variants.emplace(key, std::move(shader)).first->second;
+    }
+
+    [[nodiscard]] const vk::raii::ShaderEXT& getGlassSpecialized(
+        const vk::raii::Device& device, const ShaderObjects::FrameShaders::SpecializedCache& cache, bool hasGlassShadow)
+    {
+        struct GlassSpecData
+        {
+            vk::Bool32 debugRays = kDebugRays ? vk::True : vk::False;
+            vk::Bool32 glassShadow = vk::True;
+        };
+        constexpr std::array<vk::SpecializationMapEntry, 2> kEntries = {{
+            {.constantID = 1, .offset = offsetof(GlassSpecData, debugRays), .size = sizeof(vk::Bool32)},
+            {.constantID = 7, .offset = offsetof(GlassSpecData, glassShadow), .size = sizeof(vk::Bool32)},
+        }};
+        const GlassSpecData data{
+            .debugRays = kDebugRays ? vk::True : vk::False,
+            .glassShadow = hasGlassShadow ? vk::True : vk::False,
+        };
+        return getOrCreateSpecialized(device, cache, hasGlassShadow ? 1u : 0u, hasGlassShadow ? "Glass" : "NoGlass",
+                                      kEntries, &data, sizeof(data));
+    }
+} // namespace
+
+const vk::raii::ShaderEXT& ShaderObjects::getIndirectShader(FrameShaders::IndirectVariant variant,
+                                                            bool hasGlassShadow) const
+{
+    struct IndirectSpecData
+    {
+        vk::Bool32 debugRays = kDebugRays ? vk::True : vk::False;
+        uint32_t cacheMode = 3u;
+        uint32_t indirectMode = 2u;
+        vk::Bool32 sharcMultiBounce = vk::True;
+        vk::Bool32 reference = vk::True;
+        vk::Bool32 secondaryResampling = vk::True;
+        vk::Bool32 glassShadow = vk::True;
+    };
+    constexpr std::array<vk::SpecializationMapEntry, 7> kEntries = {{
+        {.constantID = 1, .offset = offsetof(IndirectSpecData, debugRays), .size = sizeof(vk::Bool32)},
+        {.constantID = 2, .offset = offsetof(IndirectSpecData, cacheMode), .size = sizeof(uint32_t)},
+        {.constantID = 3, .offset = offsetof(IndirectSpecData, indirectMode), .size = sizeof(uint32_t)},
+        {.constantID = 4, .offset = offsetof(IndirectSpecData, sharcMultiBounce), .size = sizeof(vk::Bool32)},
+        {.constantID = 5, .offset = offsetof(IndirectSpecData, reference), .size = sizeof(vk::Bool32)},
+        {.constantID = 6, .offset = offsetof(IndirectSpecData, secondaryResampling), .size = sizeof(vk::Bool32)},
+        {.constantID = 7, .offset = offsetof(IndirectSpecData, glassShadow), .size = sizeof(vk::Bool32)},
+    }};
+    struct VariantSpec
+    {
+        const char* name;
+        uint32_t cacheMode;
+        uint32_t indirectMode;
+        bool sharcMulti;
+        bool reference;
+        bool secondaryResamp;
+    };
+    constexpr std::array<VariantSpec, FrameShaders::kIndirectVariantCount> kVariants = {{
+        {"RawPtOff", 0u, 1u, false, false, false},
+        {"RawPtNrc", 1u, 1u, false, false, false},
+        {"RawPtSharcQ1", 2u, 1u, false, false, false},
+        {"RawPtSharcQ2", 2u, 1u, true, false, false},
+        {"RestirGiOff", 0u, 0u, false, false, false},
+        {"RestirGiNrc", 1u, 0u, false, false, false},
+        {"RestirGiSharc", 2u, 0u, true, false, false},
+        {"General", 3u, 2u, true, true, true},
+    }};
+    const uint32_t idx = std::to_underlying(variant);
+    const VariantSpec& spec = kVariants[idx];
+    const IndirectSpecData data{
+        .debugRays = kDebugRays ? vk::True : vk::False,
+        .cacheMode = spec.cacheMode,
+        .indirectMode = spec.indirectMode,
+        .sharcMultiBounce = spec.sharcMulti ? vk::True : vk::False,
+        .reference = spec.reference ? vk::True : vk::False,
+        .secondaryResampling = spec.secondaryResamp ? vk::True : vk::False,
+        .glassShadow = hasGlassShadow ? vk::True : vk::False,
+    };
+    const uint64_t key = (static_cast<uint64_t>(hasGlassShadow ? 1u : 0u) << 8) | idx;
+    return getOrCreateSpecialized(device, frameShaders.indirect, key,
+                                  std::format("{}_{}", spec.name, hasGlassShadow ? "Glass" : "NoGlass"), kEntries,
+                                  &data, sizeof(data));
+}
+
+const vk::raii::ShaderEXT& ShaderObjects::getNrcUpdateShader(bool hasGlassShadow) const
+{
+    return getGlassSpecialized(device, frameShaders.nrcUpdate, hasGlassShadow);
+}
+
+const vk::raii::ShaderEXT& ShaderObjects::getSharcUpdateShader(bool hasGlassShadow) const
+{
+    return getGlassSpecialized(device, frameShaders.sharcUpdate, hasGlassShadow);
+}
+
+const vk::raii::ShaderEXT& ShaderObjects::getGiShadeShader(bool hasGlassShadow) const
+{
+    return getGlassSpecialized(device, frameShaders.giShade, hasGlassShadow);
+}
+
+const vk::raii::ShaderEXT& ShaderObjects::getGlassShader(bool hasGlassShadow, bool isSecondaryResampling) const
+{
+    struct GlassPassSpecData
+    {
+        vk::Bool32 debugRays = kDebugRays ? vk::True : vk::False;
+        vk::Bool32 secondaryResampling = vk::True;
+        vk::Bool32 glassShadow = vk::True;
+    };
+    constexpr std::array<vk::SpecializationMapEntry, 3> kEntries = {{
+        {.constantID = 1, .offset = offsetof(GlassPassSpecData, debugRays), .size = sizeof(vk::Bool32)},
+        {.constantID = 6, .offset = offsetof(GlassPassSpecData, secondaryResampling), .size = sizeof(vk::Bool32)},
+        {.constantID = 7, .offset = offsetof(GlassPassSpecData, glassShadow), .size = sizeof(vk::Bool32)},
+    }};
+    const GlassPassSpecData data{
+        .debugRays = kDebugRays ? vk::True : vk::False,
+        .secondaryResampling = isSecondaryResampling ? vk::True : vk::False,
+        .glassShadow = hasGlassShadow ? vk::True : vk::False,
+    };
+    const uint64_t key = (hasGlassShadow ? 1ull : 0ull) | (isSecondaryResampling ? 2ull : 0ull);
+    return getOrCreateSpecialized(device, frameShaders.glass, key,
+                                  std::format("G{}_Sec{}", hasGlassShadow ? 1 : 0, isSecondaryResampling ? 1 : 0),
+                                  kEntries, &data, sizeof(data));
+}
+
+const vk::raii::ShaderEXT& ShaderObjects::getRtxdiStreamingRisShader(uint32_t samplingMode, bool hasBrdfSamples,
+                                                                     bool isInfiniteExact, bool hasGlassShadow) const
+{
+    struct StreamingRisSpecData
+    {
+        vk::Bool32 debugRays = kDebugRays ? vk::True : vk::False;
+        vk::Bool32 glassShadow = vk::True;
+        uint32_t samplingMode = 3u;
+        vk::Bool32 brdfSamples = vk::True;
+        uint32_t infiniteExact = 2u;
+    };
+    constexpr std::array<vk::SpecializationMapEntry, 5> kEntries = {{
+        {.constantID = 1, .offset = offsetof(StreamingRisSpecData, debugRays), .size = sizeof(vk::Bool32)},
+        {.constantID = 7, .offset = offsetof(StreamingRisSpecData, glassShadow), .size = sizeof(vk::Bool32)},
+        {.constantID = 8, .offset = offsetof(StreamingRisSpecData, samplingMode), .size = sizeof(uint32_t)},
+        {.constantID = 9, .offset = offsetof(StreamingRisSpecData, brdfSamples), .size = sizeof(vk::Bool32)},
+        {.constantID = 10, .offset = offsetof(StreamingRisSpecData, infiniteExact), .size = sizeof(uint32_t)},
+    }};
+    const StreamingRisSpecData data{
+        .debugRays = kDebugRays ? vk::True : vk::False,
+        .glassShadow = hasGlassShadow ? vk::True : vk::False,
+        .samplingMode = samplingMode,
+        .brdfSamples = hasBrdfSamples ? vk::True : vk::False,
+        .infiniteExact = isInfiniteExact ? 1u : 0u,
+    };
+    const uint64_t key = (static_cast<uint64_t>(samplingMode) & 0x3u) | (hasBrdfSamples ? 1ull << 2 : 0ull) |
+        (isInfiniteExact ? 1ull << 3 : 0ull) | (hasGlassShadow ? 1ull << 4 : 0ull);
+    return getOrCreateSpecialized(device, frameShaders.rtxdiStreamingRis, key,
+                                  std::format("M{}_B{}_I{}_G{}", samplingMode, hasBrdfSamples ? 1 : 0,
+                                              isInfiniteExact ? 1 : 0, hasGlassShadow ? 1 : 0),
+                                  kEntries, &data, sizeof(data));
+}
+
+const vk::raii::ShaderEXT& ShaderObjects::getRtxdiInitialShader(uint32_t samplingMode, bool hasBrdfSamples,
+                                                                bool isInfiniteExact) const
+{
+    struct InitialSpecData
+    {
+        vk::Bool32 debugRays = kDebugRays ? vk::True : vk::False;
+        uint32_t samplingMode = 3u;
+        vk::Bool32 brdfSamples = vk::True;
+        uint32_t infiniteExact = 2u;
+    };
+    constexpr std::array<vk::SpecializationMapEntry, 4> kEntries = {{
+        {.constantID = 1, .offset = offsetof(InitialSpecData, debugRays), .size = sizeof(vk::Bool32)},
+        {.constantID = 8, .offset = offsetof(InitialSpecData, samplingMode), .size = sizeof(uint32_t)},
+        {.constantID = 9, .offset = offsetof(InitialSpecData, brdfSamples), .size = sizeof(vk::Bool32)},
+        {.constantID = 10, .offset = offsetof(InitialSpecData, infiniteExact), .size = sizeof(uint32_t)},
+    }};
+    const InitialSpecData data{
+        .debugRays = kDebugRays ? vk::True : vk::False,
+        .samplingMode = samplingMode,
+        .brdfSamples = hasBrdfSamples ? vk::True : vk::False,
+        .infiniteExact = isInfiniteExact ? 1u : 0u,
+    };
+    const uint64_t key = (static_cast<uint64_t>(samplingMode) & 0x3u) | (hasBrdfSamples ? 1ull << 2 : 0ull) |
+        (isInfiniteExact ? 1ull << 3 : 0ull);
+    return getOrCreateSpecialized(device, frameShaders.rtxdiInitial, key,
+                                  std::format("M{}_B{}_I{}", samplingMode, hasBrdfSamples ? 1 : 0,
+                                              isInfiniteExact ? 1 : 0),
+                                  kEntries, &data, sizeof(data));
+}
+
+const vk::raii::ShaderEXT& ShaderObjects::getRtxdiTemporalShader(uint32_t biasCorrectionMode,
+                                                                 bool hasBoilingFilter) const
+{
+    struct TemporalSpecData
+    {
+        vk::Bool32 debugRays = kDebugRays ? vk::True : vk::False;
+        uint32_t biasMode = 3u;
+        uint32_t boilingFilter = 2u;
+    };
+    constexpr std::array<vk::SpecializationMapEntry, 3> kEntries = {{
+        {.constantID = 1, .offset = offsetof(TemporalSpecData, debugRays), .size = sizeof(vk::Bool32)},
+        {.constantID = 11, .offset = offsetof(TemporalSpecData, biasMode), .size = sizeof(uint32_t)},
+        {.constantID = 12, .offset = offsetof(TemporalSpecData, boilingFilter), .size = sizeof(uint32_t)},
+    }};
+    const TemporalSpecData data{
+        .debugRays = kDebugRays ? vk::True : vk::False,
+        .biasMode = biasCorrectionMode,
+        .boilingFilter = hasBoilingFilter ? 1u : 0u,
+    };
+    const uint64_t key = (static_cast<uint64_t>(biasCorrectionMode) & 0x3u) | (hasBoilingFilter ? 1ull << 2 : 0ull);
+    return getOrCreateSpecialized(device, frameShaders.rtxdiTemporal, key,
+                                  std::format("Bias{}_Boil{}", biasCorrectionMode, hasBoilingFilter ? 1 : 0), kEntries,
+                                  &data, sizeof(data));
+}
+
+const vk::raii::ShaderEXT& ShaderObjects::getRtxdiShadeShader(bool isSpatialEnabled, bool isInfiniteExact,
+                                                              bool hasGlassShadow) const
+{
+    struct ShadeSpecData
+    {
+        vk::Bool32 debugRays = kDebugRays ? vk::True : vk::False;
+        vk::Bool32 glassShadow = vk::True;
+        uint32_t infiniteExact = 2u;
+        uint32_t spatial = 2u;
+    };
+    constexpr std::array<vk::SpecializationMapEntry, 4> kEntries = {{
+        {.constantID = 1, .offset = offsetof(ShadeSpecData, debugRays), .size = sizeof(vk::Bool32)},
+        {.constantID = 7, .offset = offsetof(ShadeSpecData, glassShadow), .size = sizeof(vk::Bool32)},
+        {.constantID = 10, .offset = offsetof(ShadeSpecData, infiniteExact), .size = sizeof(uint32_t)},
+        {.constantID = 13, .offset = offsetof(ShadeSpecData, spatial), .size = sizeof(uint32_t)},
+    }};
+    const ShadeSpecData data{
+        .debugRays = kDebugRays ? vk::True : vk::False,
+        .glassShadow = hasGlassShadow ? vk::True : vk::False,
+        .infiniteExact = isInfiniteExact ? 1u : 0u,
+        .spatial = isSpatialEnabled ? 1u : 0u,
+    };
+    const uint64_t key = (isSpatialEnabled ? 1ull : 0ull) | (isInfiniteExact ? 1ull << 1 : 0ull) |
+        (hasGlassShadow ? 1ull << 2 : 0ull);
+    return getOrCreateSpecialized(device, frameShaders.rtxdiShade, key,
+                                  std::format("S{}_I{}_G{}", isSpatialEnabled ? 1 : 0, isInfiniteExact ? 1 : 0,
+                                              hasGlassShadow ? 1 : 0),
+                                  kEntries, &data, sizeof(data));
 }
 
 void ShaderObjects::createResolveShaders()

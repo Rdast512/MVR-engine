@@ -67,7 +67,8 @@ void nrcResolveMain(uint3 id : SV_DispatchThreadID)
     answer.prefixThroughput = float3(0.0, 0.0, 0.0);
     const bool isQueried = isInBounds && nrcLoadQueryAnswer(nrcConstants, id.xy, answer);
     const bool isAnswerFinite = isNrcAnswerFinite(answer);
-    const float3 cached = isQueried && isAnswerFinite ? nrcPathRadiance(answer) : float3(0.0, 0.0, 0.0);
+    const float3 cached =
+        isQueried && isAnswerFinite ? max(answer.radiance * answer.prefixThroughput, 0.0) : float3(0.0, 0.0, 0.0);
     const GpuRtxdiConstants constants = loadRtxdiConstants(root);
     // M8.3 PERF-D1: Raw 1-Bounce PT fast path writes indirectRadiance directly without GI reservoir round-trip
     if ((root.frameFlags & kFrameFlagRawIndirect) != 0)

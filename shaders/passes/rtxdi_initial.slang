@@ -15,6 +15,10 @@ static const uint kRtxdiTile = 8; // matches src/render/vk_renderer.cpp
 
 [[vk::push_constant]] ConstantBuffer<FramePushData> push;
 
+[vk::constant_id(8)] const uint kDiSamplingModeSpec = 3u;   // 0 = Uniform, 1 = PowerRis, 2 = RegirRis, 3 = Dynamic
+[vk::constant_id(9)] const bool kDiBrdfSamplesSpec = true;
+[vk::constant_id(10)] const uint kDiInfiniteExactSpec = 2u; // 0 = false, 1 = true, 2 = Dynamic
+
 [shader("compute")]
 [numthreads(kRtxdiTile, kRtxdiTile, 1)]
 void rtxdiInitialMain(uint3 id : SV_DispatchThreadID)
@@ -35,18 +39,32 @@ void rtxdiInitialMain(uint3 id : SV_DispatchThreadID)
 
     const RAB_Surface surface = RAB_GetGBufferSurface(int2(id.xy), false);
     RTXDI_DIReservoir reservoir = RTXDI_EmptyDIReservoir();
-    // M8.1 BUG-C3: skip DI candidate sampling on unlit surfaces
+    // skip DI candidate sampling on unlit surfaces
     if (RAB_IsSurfaceValid(surface) && surface.isLit)
     {
         RTXDI_DIInitialSamplingParameters sampling = constants.initialSampling;
-        // m8 I6 O8: without emissive triangles or an environment light no BRDF ray can hit a light
-        if (gRtxdiBridge.triangleLights.lightCount == 0 &&
-            constants.lightBuffer.environmentLightParams.lightPresent == 0)
+        if (kDiSamplingModeSpec == 0u)
+        {
+            sampling.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode_UNIFORM;
+        }
+        else if (kDiSamplingModeSpec == 1u)
+        {
+            sampling.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode_POWER_RIS;
+        }
+        else if (kDiSamplingModeSpec == 2u)
+        {
+            sampling.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode_REGIR_RIS;
+        }
+        // without emissive triangles or an environment light no BRDF ray can hit a light
+        if (!kDiBrdfSamplesSpec ||
+            (gRtxdiBridge.triangleLights.lightCount == 0 &&
+             constants.lightBuffer.environmentLightParams.lightPresent == 0))
         {
             sampling.numBrdfSamples = 0;
         }
-        // rtxdi_shade adds them exactly (m8 I16 F28)
-        if ((constants.diFlags & kDiFlagExactInfiniteLights) != 0)
+        const bool isInfiniteExact =
+            kDiInfiniteExactSpec == 2u ? ((constants.diFlags & kDiFlagExactInfiniteLights) != 0) : (kDiInfiniteExactSpec == 1u);
+        if (isInfiniteExact)
         {
             sampling.numInfiniteLightSamples = 0;
         }

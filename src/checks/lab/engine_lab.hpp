@@ -269,6 +269,7 @@ private:
 
     // execution
     [[nodiscard]] bool startNextRun();
+    // the light change's toggle pair needs hasLightsBesidesSun for the run's case
     void buildPhases(const Run& run);
     void startPhase(Camera& camera, Renderer& renderer, std::optional<glm::vec4> modelBounds);
     [[nodiscard]] WorldLights::Sun sunFor(SunState state) const;
@@ -327,6 +328,8 @@ private:
     uint32_t settleFrames = 0;
     std::map<std::string, Reference> references;
     size_t referencesCase = SIZE_MAX;
+    // set when referencesCase changes, after its model loaded; false: no light remains with the sun off
+    bool hasLightsBesidesSun = true;
 
     std::optional<size_t> currentRun;
     std::vector<Phase> phases;

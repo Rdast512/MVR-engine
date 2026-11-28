@@ -1,0 +1,18 @@
+# M8.5 (2026-11-28) stability finalist: Engine Target (RIS) with 32 candidates, smallest café pops in round 2. Five
+# seeds on the base alone (lab rule), one shipped set for reference; compare the m85_final_* plans
+# (m8_5_stable_settings.md §4). The base spells out pipeline=targetRis as the lab expanded it, with 32 candidates. Run
+# with ENGINE_CHECK_FPS=30
+base    di=shipped gi=shipped frame=shipped di.sampling=power_ris di.localSamples=32 di.brdfSamples=0 di.initialVisibility=off di.exactInfinite=on di.perPixelLightTiles=on gi.pathLocalLightSamples=8 frame.directMode=streamingRis
+seeds   5
+cases   cafe.tables cafe.dining sponza.gallery sponza.courtyard bistro.street
+views   Lit
+kinds   stability diBias giBias
+sets    di=shipped gi=shipped frame=shipped
+cases   sponza.gallery sponza.courtyard
+views   Lit
+kinds   lightChange
+sets    di=shipped gi=shipped frame=shipped
+cases   cafe.tables cafe.dining sponza.gallery bistro.street
+views   Lit
+kinds   screenEdge
+sets    di=shipped gi=shipped frame=shipped

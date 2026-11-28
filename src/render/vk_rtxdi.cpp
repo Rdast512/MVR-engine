@@ -35,6 +35,10 @@ static_assert(std::to_underlying(ReSTIRDI_LocalLightSamplingMode::Uniform) == 0)
 static_assert(std::to_underlying(ReSTIRDI_LocalLightSamplingMode::Power_RIS) == 1);
 static_assert(std::to_underlying(ReSTIRDI_LocalLightSamplingMode::ReGIR_RIS) == 2);
 static_assert(RtxdiContext::kLocalLightSamplingModeCount == 3);
+// rtxdi_temporal.slang kDiTemporalBiasSpec matches RTXDI_BIAS_CORRECTION_*
+static_assert(std::to_underlying(ReSTIRDI_TemporalBiasCorrectionMode::Off) == 0);
+static_assert(std::to_underlying(ReSTIRDI_TemporalBiasCorrectionMode::Basic) == 1);
+static_assert(std::to_underlying(ReSTIRDI_TemporalBiasCorrectionMode::Raytraced) == 3);
 
 namespace
 {
@@ -1073,14 +1077,23 @@ void RtxdiContext::recordLightPreparation(const vk::raii::CommandBuffer& cmd, ui
     cmd.pipelineBarrier2(passDependency);
 
     ShaderObjects::bindComputeShader(cmd, shaderObjects.frameShaders.lightPdfMips);
-    for (uint32_t mip = 1; mip < lightPdfMipIndices.size(); ++mip) {
+    for (uint32_t mip = 1; mip < lightPdfMipIndices.size();) {
+        const uint32_t remaining = static_cast<uint32_t>(lightPdfMipIndices.size()) - mip;
+        const uint32_t levels = std::min(remaining, kLightPdfMipsPerDispatch);
         const uint32_t side = std::max(lightPdfSide >> mip, 1u);
-        const LightPdfMipsPushData push{.srcImage = lightPdfMipIndices[mip - 1],
-                                        .dstImage = lightPdfMipIndices[mip],
-                                        .dstSize = {.width = side, .height = side}};
+        LightPdfMipsPushData push{
+            .srcImage = lightPdfMipIndices[mip - 1],
+            .dstImages = {},
+            .levelCount = levels,
+            .dstSide = side,
+        };
+        for (uint32_t i = 0; i < levels; ++i) {
+            push.dstImages[i] = lightPdfMipIndices[mip + i];
+        }
         cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &push, .size = sizeof(push)}});
         cmd.dispatch(divideRoundUp(side, kLightPdfMipsTile), divideRoundUp(side, kLightPdfMipsTile), 1);
         cmd.pipelineBarrier2(passDependency);
+        mip += levels;
     }
     if (isTimed) {
         cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *lightPrepTimestamps, firstQuery + 2);

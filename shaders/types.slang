@@ -597,12 +597,13 @@ public struct LightWorldPushData
     public uint pad0;
 };
 
-// 16 B, matches src/render/push_data.hpp
+// 28 B, matches src/render/push_data.hpp: reduces up to 4 square power-of-two mips per dispatch
 public struct LightPdfMipsPushData
 {
-    public uint srcImage; // resource heap: storage view of the read mip
-    public uint dstImage; // resource heap: storage view of the written mip
-    public uint2 dstSize;
+    public uint srcImage;     // resource heap: storage view of the read mip
+    public uint dstImages[4]; // resource heap: storage views of the written mips, first levelCount valid
+    public uint levelCount;
+    public uint dstSide;      // side length of dstImages[0]
 };
 
 // matches src/core/types.hpp: what the trace helpers report under kDebugRays (raytracing/trace.slang)

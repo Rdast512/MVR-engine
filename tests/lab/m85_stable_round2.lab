@@ -1,0 +1,15 @@
+# M8.5 (2026-11-28): second stability screen over the I16 tuned DI (m85_stable_screen winner). Levers past the first
+# screen: more candidates, wider spatial reuse, DLAA input, DLSS-RR preset E with one spatial sample, Streaming RIS with
+# preset E or 32 candidates. Run with ENGINE_CHECK_FPS=30. Sponza and DLAA were measured on 2026-11-28 before the stop
+# (m8_5_stable_settings.md §3); this rerun covers the café and Bistro only
+base    di=tuned gi=shipped frame=shipped
+seeds   3
+cases   cafe.tables cafe.dining bistro.street
+views   Lit
+kinds   stability diBias giBias
+sets    di=tuned di.localSamples=64
+sets    di=tuned di.spatialSamples=3
+sets    di=tuned di.spatialSamples=1 frame.dlssPreset=e
+sets    pipeline=targetRis frame.dlssPreset=e
+sets    pipeline=targetRis di.localSamples=32
+sets    pipeline=targetRis di.spatialSamples=2 di.permutation=on

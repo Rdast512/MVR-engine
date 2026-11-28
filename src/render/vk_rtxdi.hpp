@@ -401,6 +401,27 @@ public:
             (appliedDirectResampling == DirectResamplingMode::Temporal ||
              appliedDirectResampling == DirectResamplingMode::TemporalAndSpatial);
     }
+    // ReSTIR DI spatial resampling runs in RestirDi Spatial and TemporalAndSpatial modes
+    [[nodiscard]] bool isSpatialReuseEnabled() const noexcept
+    {
+        return appliedDirectMode == DirectMode::RestirDi &&
+            (appliedDirectResampling == DirectResamplingMode::Spatial ||
+             appliedDirectResampling == DirectResamplingMode::TemporalAndSpatial);
+    }
+    [[nodiscard]] ReSTIRDI_LocalLightSamplingMode getAppliedLocalLightSamplingMode() const noexcept
+    {
+        return isDirectReferenceApplied() ? ReSTIRDI_LocalLightSamplingMode::Power_RIS
+                                          : appliedSettings.localLightSamplingMode;
+    }
+    [[nodiscard]] bool hasAppliedBrdfSamples() const noexcept
+    {
+        return !isDirectReferenceApplied() && appliedSettings.brdfSamples > 0u;
+    }
+    [[nodiscard]] ReSTIRDI_TemporalBiasCorrectionMode getAppliedTemporalBiasCorrection() const noexcept
+    {
+        return appliedSettings.temporalBiasCorrection;
+    }
+    [[nodiscard]] bool isBoilingFilterEnabled() const noexcept { return appliedSettings.isBoilingFilterEnabled; }
     // primary DI shades directional lights outside RIS; off in reference mode so kReferenceInfiniteLightSamples runs
     [[nodiscard]] bool areDiInfiniteLightsExact() const noexcept
     {

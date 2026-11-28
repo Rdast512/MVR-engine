@@ -21,6 +21,9 @@ static const uint kRtxdiTile = 8; // matches src/render/vk_renderer.cpp
 
 [[vk::push_constant]] ConstantBuffer<FramePushData> push;
 
+[vk::constant_id(11)] const uint kDiTemporalBiasSpec = 4u;  // 0 = Off, 1 = Basic, 3 = Raytraced, 4 = Dynamic
+[vk::constant_id(12)] const uint kDiBoilingFilterSpec = 2u; // 0 = Off, 1 = On, 2 = Dynamic
+
 [shader("compute")]
 [numthreads(kRtxdiTile, kRtxdiTile, 1)]
 void rtxdiTemporalMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupThreadID)
@@ -46,13 +49,28 @@ void rtxdiTemporalMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupT
             RTXDI_InitRandomSampler(id.xy, constants.runtime.frameIndex, RTXDI_DI_TEMPORAL_RESAMPLING_RANDOM_SEED);
         const float3 motion = tex2D(gRtxdiBridge.current.sampled[kGuideMotion]).Load(int3(id.xy, 0)).xyz;
         int2 temporalPixel;
+        RTXDI_DITemporalResamplingParameters temporal = constants.temporalResampling;
+        if (kDiTemporalBiasSpec == 0u)
+        {
+            temporal.biasCorrectionMode = RTXDI_BIAS_CORRECTION_OFF;
+        }
+        else if (kDiTemporalBiasSpec == 1u)
+        {
+            temporal.biasCorrectionMode = RTXDI_BIAS_CORRECTION_BASIC;
+        }
+        else if (kDiTemporalBiasSpec == 3u)
+        {
+            temporal.biasCorrectionMode = RTXDI_BIAS_CORRECTION_RAY_TRACED;
+        }
         // the shade pass evaluates the final reservoir's light again
         RAB_LightSample selectedSample = RAB_EmptyLightSample();
         reservoir = RTXDI_DITemporalResampling(id.xy, surface, initial, rng, constants.runtime, constants.reservoirBuffer,
                                                motion, constants.bufferIndices.temporalResamplingInputBufferIndex,
-                                               constants.temporalResampling, temporalPixel, selectedSample);
+                                               temporal, temporalPixel, selectedSample);
     }
-    if (constants.boilingFilter.enableBoilingFilter != 0)
+    const bool isBoilingEnabled =
+        kDiBoilingFilterSpec == 2u ? (constants.boilingFilter.enableBoilingFilter != 0) : (kDiBoilingFilterSpec == 1u);
+    if (isBoilingEnabled)
     {
         RTXDI_BoilingFilter(localId.xy, constants.boilingFilter.boilingFilterStrength, reservoir);
     }

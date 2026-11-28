@@ -51,65 +51,81 @@ uint findMeshlet(GpuMeshletDesc* meshlets, GpuPrimitive primitive, uint index, o
 void centroidFootprint(float2 uv[3], out float2 center, out float2 ddx, out float2 ddy)
 {
     const float2 edges[3] = { uv[1] - uv[0], uv[2] - uv[1], uv[0] - uv[2] };
-    const float3 lengths = float3(length(edges[0]), length(edges[1]), length(edges[2]));
+    const float lenSq0 = dot(edges[0], edges[0]);
+    const float lenSq1 = dot(edges[1], edges[1]);
+    const float lenSq2 = dot(edges[2], edges[2]);
     uint shortest = 2;
-    if (lengths[0] < lengths[1] && lengths[0] < lengths[2])
+    if (lenSq0 < lenSq1 && lenSq0 < lenSq2)
     {
         shortest = 0;
     }
-    else if (lengths[1] < lengths[2])
+    else if (lenSq1 < lenSq2)
     {
         shortest = 1;
     }
     const float2 longEdge1 = edges[(shortest + 1) % 3];
     const float2 longEdge2 = edges[(shortest + 2) % 3];
-    center = (uv[0] + uv[1] + uv[2]) / 3.0;
+    center = (uv[0] + uv[1] + uv[2]) * (1.0 / 3.0);
     ddx = edges[shortest] * (2.0 / 3.0);
-    ddy = (longEdge2 - longEdge1) / 3.0;
+    ddy = (longEdge2 - longEdge1) * (1.0 / 3.0);
 }
 
-// emissiveFactor x the emissive texture averaged over 4 equal-area sub-triangles at half footprint (m8 I14 F27):
-// reduces coarse-mip bleed across UV-atlas boundaries on large housing triangles and catches partial emitters
-float3 triangleRadiance(GpuMaterial material, DrawContext draw, TriangleCorners corners)
+// emissiveFactor x the emissive texture averaged over 4 equal-area sub-triangles at half footprint
+float3 triangleRadiance(GpuMaterial material, DrawContext draw, uint3 vertexIndex, float2 uv0[3])
 {
+    if (all(material.emissiveFactor == 0.0))
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
     if (material.emissiveTex == kNoneIndex || material.emissiveSamp == kNoneIndex)
     {
         return max(material.emissiveFactor, 0.0);
     }
-    Surface surface = {};
-    float2 uv[3] = corners.texCoord;
+    float2 uv[3] = uv0;
     if (material.emissiveUv != 0)
     {
         [unroll]
         for (uint i = 0; i < 3; ++i)
         {
-            uv[i] = loadVertexUv1(draw, corners.vertexIndex[i]);
+            uv[i] = loadVertexUv1(draw, vertexIndex[i]);
         }
     }
-    const uint set = min(material.emissiveUv, 1u);
     float2 center;
     float2 ddx;
     float2 ddy;
     centroidFootprint(uv, center, ddx, ddy);
-    // each of the 4 equal-area sub-triangles has half the linear span; cap footprint to prevent full-atlas mip bleed
-    const float2 subDdx = ddx * 0.5;
-    const float2 subDdy = ddy * 0.5;
-    surface.uvDdx[set] = subDdx;
-    surface.uvDdy[set] = subDdy;
+    // each of the 4 equal-area sub-triangles has half the linear span; hoist 2x2 gradient transform once
+    float2 subDdx = ddx * 0.5;
+    float2 subDdy = ddy * 0.5;
+    const bool hasUvTransform = (material.flags & kMaterialFlagUvTransformEmissive) != 0;
+    GpuUvMatrix uvXform = {};
+    if (hasUvTransform)
+    {
+        uvXform = material.uvMatrices[4];
+        subDdx = float2(dot(uvXform.row0.xy, subDdx), dot(uvXform.row1.xy, subDdx));
+        subDdy = float2(dot(uvXform.row0.xy, subDdy), dot(uvXform.row1.xy, subDdy));
+    }
     const float2 taps[4] = {
         center,
-        (4.0 * uv[0] + uv[1] + uv[2]) / 6.0,
-        (uv[0] + 4.0 * uv[1] + uv[2]) / 6.0,
-        (uv[0] + uv[1] + 4.0 * uv[2]) / 6.0,
+        (4.0 * uv[0] + uv[1] + uv[2]) * (1.0 / 6.0),
+        (uv[0] + 4.0 * uv[1] + uv[2]) * (1.0 / 6.0),
+        (uv[0] + uv[1] + 4.0 * uv[2]) * (1.0 / 6.0),
     };
+    const Texture2D tex = tex2D(NonUniformResourceIndex(material.emissiveTex));
+    const SamplerState samp = samplerOf(NonUniformResourceIndex(material.emissiveSamp));
     float3 sum = float3(0.0, 0.0, 0.0);
     [unroll]
     for (uint i = 0; i < 4; ++i)
     {
-        surface.uv[set] = taps[i];
-        sum += max(sampleEmissive(material, surface, 0.0), 0.0);
+        float2 sampleUv = taps[i];
+        if (hasUvTransform)
+        {
+            const float3 h = float3(sampleUv, 1.0);
+            sampleUv = float2(dot(uvXform.row0, h), dot(uvXform.row1, h));
+        }
+        sum += max(tex.SampleGrad(samp, sampleUv, subDdx, subDdy).rgb, 0.0);
     }
-    return sum * 0.25;
+    return max(material.emissiveFactor, 0.0) * (sum * 0.25);
 }
 
 // triangle light `index` of the triangle region, in world space
@@ -124,22 +140,40 @@ GpuTriangleLight triangleLight(GpuFrameRoot root, uint index)
     const GpuTriangleLightRef ref = bdaPtr<GpuTriangleLightRef>(push.triangleLightRefs)[index];
     const GpuRayInstance instance = bdaPtr<GpuRayInstance>(root.rayInstances)[ref.rayInstance];
     const GpuPrimitive primitive = bdaPtr<GpuPrimitive>(root.primitives)[instance.primitiveRow];
-    const uint modelIndex = bdaPtr<GpuNodeInstance>(root.nodeInstances)[instance.nodeInstanceIndex].modelIndex;
-    GpuMeshletDesc* meshlets = bdaPtr<GpuMeshletDesc>(bdaPtr<GpuModel>(root.models)[modelIndex].meshlets);
+    const GpuNodeInstance nodeInstance = bdaPtr<GpuNodeInstance>(root.nodeInstances)[instance.nodeInstanceIndex];
+    const GpuModel model = bdaPtr<GpuModel>(root.models)[nodeInstance.modelIndex];
+    GpuMeshletDesc* meshlets = bdaPtr<GpuMeshletDesc>(model.meshlets);
     uint triangle;
-    GpuVisibleMeshlet visible;
-    visible.nodeInstanceIndex = instance.nodeInstanceIndex;
-    visible.meshletRow = findMeshlet(meshlets, primitive, ref.localTriangle, triangle);
-    const DrawContext draw = loadDrawContext(root, visible, kNoneIndex);
+    const uint meshletRow = findMeshlet(meshlets, primitive, ref.localTriangle, triangle);
 
-    // meshlet corner order, as the CLAS the hits come from: hit barycentrics map onto (v0, edge1, edge2)
-    const TriangleCorners corners = loadCornerVertices(draw, triangle);
-    const float4x4 world = draw.nodeInstance.worldMatrix;
+    DrawContext draw = {};
+    draw.root = root;
+    draw.visibleRow = kNoneIndex;
+    draw.visible.nodeInstanceIndex = instance.nodeInstanceIndex;
+    draw.visible.meshletRow = meshletRow;
+    draw.nodeInstance = nodeInstance;
+    draw.model = model;
+    draw.primitiveRow = kNoneIndex;
+    draw.primitive = primitive;
+    draw.isDoubleSided = (primitive.flags & kPrimitiveFlagDoubleSided) != 0;
+
+    const GpuMaterial material = loadMaterial(root, materialRow(primitive));
+    const bool needsUv0 = material.emissiveTex != kNoneIndex && material.emissiveSamp != kNoneIndex &&
+                          material.emissiveUv == 0;
+    const GpuMeshletDesc meshlet = meshlets[meshletRow];
+    const uint3 local = loadMeshletTriangle(draw, meshlet, triangle);
+    const float4x4 world = nodeInstance.worldMatrix;
+    uint3 vertexIndex;
     float3 positions[3];
+    float2 uv0[3];
+    GpuVertex* vertices = bdaPtr<GpuVertex>(model.vertices);
     [unroll]
     for (uint i = 0; i < 3; ++i)
     {
-        positions[i] = mul(world, float4(corners.objectPos[i], 1.0)).xyz;
+        const uint vi = loadMeshletVertexIndex(draw, meshlet, local[i]);
+        vertexIndex[i] = vi;
+        positions[i] = mul(world, float4(vertices[vi].pos, 1.0)).xyz;
+        uv0[i] = needsUv0 ? loadVertexUv0(draw, vi, vertices[vi].texCoord) : float2(0.0, 0.0);
     }
     light.v0 = positions[0];
     light.edge1 = positions[1] - positions[0];
@@ -148,11 +182,11 @@ GpuTriangleLight triangleLight(GpuFrameRoot root, uint index)
     {
         light.flags |= kTriangleLightFlagDoubleSided;
     }
-    if (determinant((float3x3)world) < 0.0)
+    if ((nodeInstance.flags & kNodeFlagFlipWinding) != 0)
     {
         light.flags |= kTriangleLightFlagMirrored;
     }
-    light.radiance = triangleRadiance(loadMaterial(root, materialRow(primitive)), draw, corners);
+    light.radiance = triangleRadiance(material, draw, vertexIndex, uv0);
     return light;
 }
 

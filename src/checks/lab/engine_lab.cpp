@@ -674,6 +674,10 @@ void EngineLab::buildPhases(const Run& run)
     case LabKind::LightChange:
         for (const auto& [prefix, before, after] : {std::tuple{"move.", SunState::Case, SunState::Moved},
                                                     std::tuple{"toggle.", SunState::Off, SunState::Case}}) {
+            // sun off in a sun-only scene: Lit presents unlit albedo at the render extent, nothing to measure
+            if (before == SunState::Off && run.view == DebugView::Lit && !hasLightsBesidesSun) {
+                continue;
+            }
             phases.push_back({.type = PhaseType::LightReference, .view = run.view, .config = run.config,
                               .warmup = kLightReferenceWarmup, .frames = kLightReferenceFrames, .sun = after,
                               .sunAfter = after, .seed = phaseSeed(std::format("{}reference", prefix))});
@@ -824,6 +828,14 @@ EngineLab::Request EngineLab::beginFrame(Camera& camera, Renderer& renderer, std
     if (referencesCase != runs[*currentRun].caseIndex) {
         references.clear();
         referencesCase = runs[*currentRun].caseIndex;
+        // the case's model has loaded and settled
+        const WorldLights& lights = renderer.getWorldLights();
+        hasLightsBesidesSun = lights.lightCount() > (lights.sun.isEnabled ? 1u : 0u);
+        if (!hasLightsBesidesSun) {
+            logInfo(std::format("{}: no lights besides the sun; Lit light change measures the sun move only",
+                                labCase.name),
+                    kCategory);
+        }
         // the phases were built against the old references
         buildPhases(runs[*currentRun]);
     }

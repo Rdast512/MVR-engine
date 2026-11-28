@@ -4,8 +4,12 @@
 #include "../core/types.hpp"
 
 #include <array>
+#include <cstdint>
 #include <filesystem>
+#include <span>
+#include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 // Debug builds count the ray-query candidates the ray contract rules out (raytracing/trace.slang kDebugRays,
@@ -113,13 +117,9 @@ public:
         vk::raii::ShaderEXT lightPdfMips = nullptr;
         vk::raii::ShaderEXT rtxdiPresample = nullptr;
         vk::raii::ShaderEXT rtxdiPresampleRegir = nullptr;
-        // passes/rtxdi_streaming_ris.slang: single-pass fused Streaming RIS (m8.3 PERF-C1)
-        vk::raii::ShaderEXT rtxdiStreamingRis = nullptr;
-        // passes/rtxdi_initial.slang, rtxdi_temporal.slang and rtxdi_shade.slang: ReSTIR DI, after the TLAS wait
-        vk::raii::ShaderEXT rtxdiInitial = nullptr;
-        vk::raii::ShaderEXT rtxdiTemporal = nullptr;
-        vk::raii::ShaderEXT rtxdiShade = nullptr;
-        // passes/indirect.slang: specialized variants (M8.5 P3) stripping dead cache backends and ray loops
+        // passes/rtxdi_streaming_ris.slang, rtxdi_initial.slang, rtxdi_temporal.slang, rtxdi_shade.slang,
+        // indirect.slang, nrc_update.slang, sharc_update.slang, rtxdi_gi_shade.slang: specialized on demand by
+        // active mode and glass shadow transmittance (constant IDs 1..13)
         enum class IndirectVariant : uint8_t
         {
             RawPtOff = 0,
@@ -133,28 +133,33 @@ public:
             Count,
         };
         static constexpr size_t kIndirectVariantCount = std::to_underlying(IndirectVariant::Count);
-        std::array<vk::raii::ShaderEXT, kIndirectVariantCount> indirectVariants = {
-            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-        [[nodiscard]] const vk::raii::ShaderEXT& indirectShader(IndirectVariant variant) const noexcept
+        struct SpecializedCache
         {
-            return indirectVariants[std::to_underlying(variant)];
-        }
-        // passes/nrc_update.slang: NRC's training paths
-        vk::raii::ShaderEXT nrcUpdate = nullptr;
+            std::vector<char> spirv;
+            const char* entry = nullptr;
+            std::string debugName;
+            mutable std::unordered_map<uint64_t, vk::raii::ShaderEXT> variants;
+        };
+        SpecializedCache rtxdiStreamingRis;
+        SpecializedCache rtxdiInitial;
+        SpecializedCache rtxdiTemporal;
+        SpecializedCache rtxdiShade;
+        SpecializedCache indirect;
+        SpecializedCache nrcUpdate;
+        SpecializedCache sharcUpdate;
+        SpecializedCache giShade;
         // passes/nrc_resolve.slang: NRC's cache term into the GI reservoirs
         vk::raii::ShaderEXT nrcResolve = nullptr;
-        // passes/sharc_update.slang and passes/sharc_resolve.slang: SHaRC radiance cache (M8.4)
-        vk::raii::ShaderEXT sharcUpdate = nullptr;
+        // passes/sharc_resolve.slang: SHaRC radiance cache (M8.4)
         vk::raii::ShaderEXT sharcResolve = nullptr;
-        // passes/rtxdi_gi_temporal.slang and rtxdi_gi_shade.slang: ReSTIR GI into indirectRadiance
+        // passes/rtxdi_gi_temporal.slang: ReSTIR GI temporal reuse
         vk::raii::ShaderEXT giTemporal = nullptr;
-        vk::raii::ShaderEXT giShade = nullptr;
         // passes/rtxdi_gi_duplication.slang: the duplication map for history reduction
         vk::raii::ShaderEXT giDuplication = nullptr;
         // passes/combine.slang: noisyColor, the DLSS-RR color input
         vk::raii::ShaderEXT combine = nullptr;
-        // passes/glass.slang: thin-walled glass layers over noisyColor (m8 I13)
-        vk::raii::ShaderEXT glass = nullptr;
+        // passes/glass.slang: thin-walled glass layers over noisyColor (m8 I13), specialized on glass shadow & sec DI
+        SpecializedCache glass;
         // passes/accumulate.slang: running mean of noisyColor while the denoiser is off (Accumulation AA)
         vk::raii::ShaderEXT accumulate = nullptr;
         // passes/exposure.slang: luminance histogram of the post input, then the adapted exposure
@@ -164,6 +169,22 @@ public:
         vk::raii::ShaderEXT post = nullptr;
     };
     FrameShaders frameShaders;
+
+    [[nodiscard]] const vk::raii::ShaderEXT& getIndirectShader(FrameShaders::IndirectVariant variant,
+                                                               bool hasGlassShadow) const;
+    [[nodiscard]] const vk::raii::ShaderEXT& getNrcUpdateShader(bool hasGlassShadow) const;
+    [[nodiscard]] const vk::raii::ShaderEXT& getSharcUpdateShader(bool hasGlassShadow) const;
+    [[nodiscard]] const vk::raii::ShaderEXT& getGiShadeShader(bool hasGlassShadow) const;
+    [[nodiscard]] const vk::raii::ShaderEXT& getGlassShader(bool hasGlassShadow, bool isSecondaryResampling) const;
+    [[nodiscard]] const vk::raii::ShaderEXT& getRtxdiStreamingRisShader(uint32_t samplingMode, bool hasBrdfSamples,
+                                                                        bool isInfiniteExact,
+                                                                        bool hasGlassShadow) const;
+    [[nodiscard]] const vk::raii::ShaderEXT& getRtxdiInitialShader(uint32_t samplingMode, bool hasBrdfSamples,
+                                                                   bool isInfiniteExact) const;
+    [[nodiscard]] const vk::raii::ShaderEXT& getRtxdiTemporalShader(uint32_t biasCorrectionMode,
+                                                                    bool hasBoilingFilter) const;
+    [[nodiscard]] const vk::raii::ShaderEXT& getRtxdiShadeShader(bool isSpatialEnabled, bool isInfiniteExact,
+                                                                 bool hasGlassShadow) const;
 
     // passes/resolve.slang, one per MaterialBin: the resolve's DGC execution set (ResolvePushData)
     std::array<vk::raii::ShaderEXT, kMaterialBinCount> resolveShaders = {nullptr, nullptr, nullptr};

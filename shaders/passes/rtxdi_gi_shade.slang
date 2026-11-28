@@ -140,82 +140,139 @@ float decorrelationProbability(RTXDI_PTDecorrelationParameters params, float smo
     return params.fireflyReplacementFilterEnable != 0 && isFirefly ? 1.0 : probability;
 }
 
-// the initial sample's MIS share at a direction: high where the true lobe is far sharper than one roughened to
-// kMisRoughness, where reuse from neighbors and history is least reliable
-float glossyMisWeight(RAB_Surface surface, float3 samplePosition)
+// one-shot GI BRDF evaluation toward samplePosition, returning split diffuse/specular * NdotL and distance
+struct GiBrdfEval
 {
-    RAB_Surface roughened = surface;
-    roughened.roughness = max(roughened.roughness, kMisRoughness);
-    const float3 unit = float3(1.0, 1.0, 1.0);
-    const float3 roughBrdf = clamp(shadeGiSample(roughened, samplePosition, unit), 1.0e-4, kMaxBrdfValue);
-    const float3 trueBrdf = clamp(shadeGiSample(surface, samplePosition, unit), 0.0, kMaxBrdfValue);
+    float3 totalNdotL;
+    float3 specNdotL;
+    float3 l;
+    float distance;
+    bool isValid;
+};
+
+GiBrdfEval evaluateGiBrdf(RAB_Surface surface, float3 samplePosition)
+{
+    GiBrdfEval result = {};
+    if (!RAB_IsSurfaceValid(surface) || !surface.isLit)
+    {
+        return result;
+    }
+    const float3 toSample = samplePosition - surface.position;
+    const float distanceSq = dot(toSample, toSample);
+    if (!(distanceSq > 0.0))
+    {
+        return result;
+    }
+    const float invDist = rsqrt(distanceSq);
+    const float3 l = toSample * invDist;
+    const float nDotL = dot(surface.normal, l);
+    if (nDotL <= 0.0 || dot(surface.geoNormal, l) <= 0.0)
+    {
+        return result;
+    }
+    float3 diff;
+    float3 spec;
+    evalBrdfSplit(surface.normal, surface.diffuseAlbedo, surface.specularF0, surface.roughness, surface.viewDir, l,
+                  diff, spec);
+    result.totalNdotL = (diff + spec) * nDotL;
+    result.specNdotL = spec * nDotL;
+    result.l = l;
+    result.distance = distanceSq * invDist;
+    result.isValid = true;
+    return result;
+}
+
+// the initial sample's MIS share at a direction: reuses trueBrdfNdotL from evaluateGiBrdf
+float glossyMisWeightFromEval(RAB_Surface surface, GiBrdfEval eval)
+{
+    if (!eval.isValid)
+    {
+        return 0.0;
+    }
+    const float rough = max(surface.roughness, kMisRoughness);
+    const float3 trueBrdf = clamp(eval.totalNdotL, 0.0, kMaxBrdfValue);
+    float3 roughBrdf = trueBrdf;
+    if (rough > surface.roughness)
+    {
+        const float nDotL = dot(surface.normal, eval.l);
+        roughBrdf = evalBrdf(surface.normal, surface.diffuseAlbedo, surface.specularF0, rough, surface.viewDir, eval.l) *
+                    nDotL;
+    }
+    roughBrdf = clamp(roughBrdf, 1.0e-4, kMaxBrdfValue);
     const float weight = saturate(luminance(trueBrdf) / luminance(trueBrdf + roughBrdf));
     return weight * weight * weight;
 }
 
-// m8 I13 §3: the glass on the primary-to-X2 segment, as the reconnection ray sees it; targets and the resampling
-// stay glass-free
-float3 reconnectionTransmittance(GpuFrameRoot root, RAB_Surface surface, float3 samplePosition)
-{
-    if ((root.glassFlags & kGlassFlagShadowTransmittance) == 0)
-    {
-        return float3(1.0, 1.0, 1.0);
-    }
-    const float3 origin = rasterRayOrigin(surface);
-    float3 l;
-    float tMax;
-    if (!visibilitySegment(origin, samplePosition, true, l, tMax))
-    {
-        return float3(1.0, 1.0, 1.0);
-    }
-    return glassTransmittance(root, origin, l, tMax);
-}
-
-// the shadow transmittance's uniform switch: without it the shading keeps its pre-I13 expressions, so a scene without
-// glass reads bit for bit as before (folding a 1.0 factor in changes the driver's FMA contraction)
+// the shadow transmittance's uniform switch: specialized out when inactive
 bool isGiShadowTransmitted(GpuFrameRoot root)
 {
-    return (root.glassFlags & kGlassFlagShadowTransmittance) != 0;
+    return kGlassShadowTransmittanceSpec && (root.glassFlags & kGlassFlagShadowTransmittance) != 0;
 }
 
-float3 shadeFinalReservoir(GpuFrameRoot root, RAB_Surface surface, RTXDI_GIReservoir reservoir,
-                           RTXDI_GIReservoir initial, RTXDI_GIFinalShadingParameters params,
+// single-segment opaque visibility + glass transmittance for a reconnection ray
+bool traceReconnection(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin, float3 samplePosition,
+                       bool testOpaque, out float3 transmittance)
+{
+    transmittance = float3(1.0, 1.0, 1.0);
+    if (!testOpaque && !isGiShadowTransmitted(root))
+    {
+        return true;
+    }
+    const float3 toSample = samplePosition - surface.position;
+    if (testOpaque && (dot(toSample, toSample) <= 0.0 || dot(surface.geoNormal, toSample) <= 0.0))
+    {
+        return false;
+    }
+    float3 l;
+    float tMax;
+    if (!visibilitySegment(spawnOrigin, samplePosition, true, l, tMax))
+    {
+        return true;
+    }
+    if (testOpaque && !traceVisibility(gRtxdiBridge.rays, spawnOrigin, l, 0.0, tMax))
+    {
+        return false;
+    }
+    if (isGiShadowTransmitted(root))
+    {
+        transmittance = glassTransmittance(root, spawnOrigin, l, tMax);
+    }
+    return true;
+}
+
+float3 shadeFinalReservoir(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin, RTXDI_GIReservoir reservoir,
+                           GiBrdfEval resEval, RTXDI_GIReservoir initial, RTXDI_GIFinalShadingParameters params,
                            bool computeSpecularDistance, out float reconnectionSpecularDistance)
 {
     reconnectionSpecularDistance = 0.0;
-    if (!RTXDI_IsValidGIReservoir(reservoir))
+    if (!RTXDI_IsValidGIReservoir(reservoir) || !resEval.isValid)
     {
         return float3(0.0, 0.0, 0.0);
     }
-    float3 radiance = shadeGiSample(surface, reservoir.position, reservoir.radiance) * reservoir.weightSum;
-    // the sample may be a neighbor's or last frame's: test opaque occlusion before walking glass layers
-    if (params.enableFinalVisibility != 0 && any(radiance > 0.0) &&
-        !isReconnectionVisible(surface, reservoir.position))
+    float3 radiance = resEval.totalNdotL * reservoir.radiance * reservoir.weightSum;
+    if (any(radiance > 0.0))
     {
-        radiance = float3(0.0, 0.0, 0.0);
-    }
-    if (isGiShadowTransmitted(root) && any(radiance > 0.0))
-    {
-        radiance *= reconnectionTransmittance(root, surface, reservoir.position);
+        float3 transmittance;
+        if (!traceReconnection(root, surface, spawnOrigin, reservoir.position, params.enableFinalVisibility != 0,
+                               transmittance))
+        {
+            radiance = float3(0.0, 0.0, 0.0);
+        }
+        else if (isGiShadowTransmitted(root))
+        {
+            radiance *= transmittance;
+        }
     }
     if (params.enableFinalMIS != 0)
     {
-        radiance *= 1.0 - glossyMisWeight(surface, reservoir.position);
+        radiance *= 1.0 - glossyMisWeightFromEval(surface, resEval);
     }
-    // m8 I16 phase 3: when the resampled reconnection contributes specular-dominated radiance, report its true X1->X2
-    // distance (any(radiance > 0) excludes m8 I2 F13's kMissDistance zero-radiance placeholder)
+    // report true X1->X2 distance when the resampled reconnection is specular-dominated
     if (computeSpecularDistance && any(radiance > 0.0) && any(surface.specularF0 > 0.0))
     {
-        const float3 toSample = reservoir.position - surface.position;
-        const float distance = length(toSample);
-        const float3 l = toSample / distance;
-        const float3 specBrdf = evalBrdf(surface.normal, float3(0.0, 0.0, 0.0), surface.specularF0, surface.roughness,
-                                         surface.viewDir, l);
-        const float3 totalBrdf = evalBrdf(surface.normal, surface.diffuseAlbedo, surface.specularF0, surface.roughness,
-                                          surface.viewDir, l);
-        if (2.0 * luminance(specBrdf) > luminance(totalBrdf))
+        if (2.0 * luminance(resEval.specNdotL) > luminance(resEval.totalNdotL))
         {
-            reconnectionSpecularDistance = min(distance, kMaxSpecularHitDistance);
+            reconnectionSpecularDistance = min(resEval.distance, kMaxSpecularHitDistance);
         }
     }
     if (params.enableFinalMIS == 0)
@@ -225,19 +282,23 @@ float3 shadeFinalReservoir(GpuFrameRoot root, RAB_Surface surface, RTXDI_GIReser
     // traced from this surface this frame: visible by construction
     if (RTXDI_IsValidGIReservoir(initial))
     {
-        if (isGiShadowTransmitted(root))
+        const GiBrdfEval initEval = evaluateGiBrdf(surface, initial.position);
+        if (initEval.isValid)
         {
-            const float3 initialRadiance = shadeGiSample(surface, initial.position, initial.radiance) * initial.weightSum;
-            if (any(initialRadiance > 0.0))
+            const float3 initialRadiance = initEval.totalNdotL * initial.radiance * initial.weightSum;
+            if (isGiShadowTransmitted(root))
             {
-                radiance += initialRadiance * reconnectionTransmittance(root, surface, initial.position) *
-                            glossyMisWeight(surface, initial.position);
+                if (any(initialRadiance > 0.0))
+                {
+                    float3 initTrans;
+                    traceReconnection(root, surface, spawnOrigin, initial.position, false, initTrans);
+                    radiance += initialRadiance * initTrans * glossyMisWeightFromEval(surface, initEval);
+                }
             }
-        }
-        else
-        {
-            radiance += shadeGiSample(surface, initial.position, initial.radiance) * initial.weightSum *
-                        glossyMisWeight(surface, initial.position);
+            else
+            {
+                radiance += initialRadiance * glossyMisWeightFromEval(surface, initEval);
+            }
         }
     }
     return radiance;
@@ -267,16 +328,20 @@ uint duplicationSampleId(RTXDI_GIReservoir reservoir)
 
 // the initial sample alone: the reference's estimate, and a decorrelated pixel's. The MIS of a sample with itself is
 // the identity, and it was traced from this surface this frame, so it needs no visibility ray
-float3 shadeInitialSample(GpuFrameRoot root, RAB_Surface surface, RTXDI_GIReservoir initial)
+float3 shadeInitialSample(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin, RTXDI_GIReservoir initial)
 {
     if (!RTXDI_IsValidGIReservoir(initial))
     {
         return float3(0.0, 0.0, 0.0);
     }
     const float3 radiance = shadeGiSample(surface, initial.position, initial.radiance) * initial.weightSum;
-    return isGiShadowTransmitted(root) && any(radiance > 0.0)
-        ? radiance * reconnectionTransmittance(root, surface, initial.position)
-        : radiance;
+    if (isGiShadowTransmitted(root) && any(radiance > 0.0))
+    {
+        float3 trans;
+        traceReconnection(root, surface, spawnOrigin, initial.position, false, trans);
+        return radiance * trans;
+    }
+    return radiance;
 }
 
 [shader("compute")]
@@ -288,10 +353,11 @@ void rtxdiGiShadeMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupTh
     // no early return before the firefly test: it synchronizes the group. Out of bounds the surface is invalid and
     // the reservoirs stay empty, so padding lanes never add to the group threshold
     const bool isInBounds = all(id.xy < gRtxdiBridge.renderSize);
-    const GpuTargets targets = bdaPtr<GpuTargets>(root.targets)[0];
+    const GpuTargets targets = loadTargets(root);
     const GpuRtxdiConstants constants = loadRtxdiConstants(root);
     const RTXDI_PTDecorrelationParameters decorrelation = constants.giDecorrelation;
     const RAB_Surface surface = RAB_GetGBufferSurface(int2(id.xy), false);
+    const float3 spawnOrigin = RAB_IsSurfaceValid(surface) ? rasterRayOrigin(surface) : float3(0.0, 0.0, 0.0);
     const uint2 reservoirPosition = RTXDI_PixelPosToReservoirPos(id.xy, constants.runtime.activeCheckerboardField);
     RTXDI_GIReservoir initial = RTXDI_EmptyGIReservoir();
     if (isInBounds)
@@ -304,7 +370,7 @@ void rtxdiGiShadeMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupTh
     if (constants.giResamplingMode == 0)
     {
         // the unbiased 1-sample estimate the reuse converges to
-        radiance = shadeInitialSample(root, surface, initial);
+        radiance = shadeInitialSample(root, surface, spawnOrigin, initial);
     }
     else
     {
@@ -338,31 +404,28 @@ void rtxdiGiShadeMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupTh
                     duplicationSampleId(reservoir);
             }
         }
+        // evaluate BRDF once for both the firefly filter and final shading / MIS / specular hit distance
+        const GiBrdfEval resEval =
+            RTXDI_IsValidGIReservoir(reservoir) ? evaluateGiBrdf(surface, reservoir.position) : (GiBrdfEval)0;
         // uniform: RTXDI_PTApplyDecorrelation's gate. Temporal reuse runs whenever reuse does
         const bool isDecorrelated = decorrelation.decorrelationMode != RTXDI_PT_DECORRELATION_MODE_NONE &&
             decorrelation.decorrelationFactor > 0.0 && (constants.giResamplingMode & 1u) != 0;
         bool isFirefly = false;
         if (isDecorrelated && decorrelation.fireflyReplacementFilterEnable != 0)
         {
-            // RTXDI_PTDetectDecorrelationFireflies: the reservoir's target luminance times its weight
-            const float fireflyWeight = RTXDI_IsValidGIReservoir(reservoir)
-                ? RAB_GetGISampleTargetPdfForSurface(reservoir.position, reservoir.radiance, surface) *
-                    reservoir.weightSum
-                : 0.0;
+            const float fireflyWeight =
+                resEval.isValid ? luminance(resEval.totalNdotL * reservoir.radiance) * reservoir.weightSum : 0.0;
             isFirefly = (constants.giFlags & kGiFlagFullTileBoilingFilter) != 0
                 ? fullTileBoilingFilter(localId.xy, decorrelation.fireflyReplacementFilterStrength, fireflyWeight,
                                         isInBounds)
                 : RTXDI_BoilingFilterInternal(localId.xy, decorrelation.fireflyReplacementFilterStrength,
                                               fireflyWeight);
         }
-        // m8 I2 F14: GI's Combine uses <=, so zero-weight reservoirs inherit and increment age (unlike PT's <); keep
-        // stagnancy at 0 when the reservoir carries no sample weight
         const float stagnancy =
             reservoir.weightSum > 0.0 ? min(float(reservoir.age) * kStagnancyAgeScale, 1.0) : 0.0;
         float smoothedStagnancy = 0.0;
         if (isDecorrelated && decorrelation.decorrelationMode == RTXDI_PT_DECORRELATION_MODE_STAGNANCY && isInBounds)
         {
-            // M8.1 BUG-D4: skip 25-tap stagnancy filter on sky/background pixels so sky never bleeds across silhouettes
             smoothedStagnancy = RAB_IsSurfaceValid(surface)
                 ? smoothStagnancy(root, targets, id.xy, stagnancy, decorrelation.decorrelationEmaFactor)
                 : 0.0;
@@ -379,21 +442,20 @@ void rtxdiGiShadeMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupTh
         }
         if (isReplaced)
         {
-            // a fresh final sample won this frame: its swap keeps at most the bound times its weight; never clamp to
-            // 0 when spatial visibility zeroed the final reservoir (m8 I2 F14)
             if (decorrelation.fireflyReplacementBiasReduction != 0 && stagnancy == 0.0 && reservoir.weightSum > 0.0)
             {
                 initial.weightSum =
                     min(decorrelation.fireflyReplacementMultiplyBound * reservoir.weightSum, initial.weightSum);
             }
-            radiance = shadeInitialSample(root, surface, initial);
+            radiance = shadeInitialSample(root, surface, spawnOrigin, initial);
         }
         else
         {
             const bool computeSpecularDistance = targets.specularHitDistanceStorage != kNoneIndex;
             float reconnectionSpecularDistance = 0.0;
-            radiance = shadeFinalReservoir(root, surface, reservoir, initial, constants.giFinalShading,
-                                           computeSpecularDistance, reconnectionSpecularDistance);
+            radiance = shadeFinalReservoir(root, surface, spawnOrigin, reservoir, resEval, initial,
+                                           constants.giFinalShading, computeSpecularDistance,
+                                           reconnectionSpecularDistance);
             if (isInBounds && reconnectionSpecularDistance > 0.0)
             {
                 storageTex2D<float, kImageFormatR16f>(targets.specularHitDistanceStorage)[id.xy] =

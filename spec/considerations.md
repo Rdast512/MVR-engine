@@ -265,6 +265,12 @@ C-I14-2 (plane-distance guard through `RAB_Material`) did not open: Phase 3 kept
   - Reference paths and secondary resampling ignore the path cap.
   - RIS stays unbiased at any count; the cost is variance.
   - **Exit:** P5 decides with café `Lit` stability and 8-bounce `giBias` at both values on `targetRis` (`gi.pathLocalLightSamples=0` vs 8) and SHaRC (`sharc.updateLightSamples=0` vs 4).
+- **C-M85-10 · Open · Power_RIS presample reads the light PDF with zero local lights.**
+  - Found by the 2026-11-28 code audit ([code_cleanup_audit.md](./features/planned/code_cleanup_audit.md) §6); read, not run.
+  - `RtxdiContext` creates the light PDF only when `localLightCount > lightPdfSide²` (`vk_rtxdi.cpp:922-932`). `lightPdfSide` starts at 0, so with no local lights `lightPdfIndex` stays `kNoneIndex`.
+  - The presample dispatch (`vk_rtxdi.cpp:1089-1094`) runs whenever `IsLocalLightPowerRISEnabled()`, which covers the tuned DI and both Engine Target presets, and `isLightPreparationNeeded()` does not test the light count. `rtxdiPresampleMain` then calls `tex2D(kNoneIndex)`.
+  - Every validated scene has local lights, so neither GPU-AV nor the checks have hit it.
+  - **Exit:** skip the dispatch when `localLightCount == 0`, plus a shader early-out on `lightPdf == kNoneIndex`; GPU-AV clean on a sun-only scene under `di=tuned`.
 
 ## M8 · PT present timing ([present_timing.md](./features/planned/present_timing.md))
 

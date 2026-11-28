@@ -20,14 +20,19 @@ public struct LightSample
 };
 
 // khronos window: 1 - (d/range)^4 clamped; range 0 means infinite
-public float rangeWindow(float d, float range)
+public float rangeWindowSq(float d2, float range)
 {
     if (range <= 0.0)
     {
         return 1.0;
     }
-    const float r2 = (d * d) / (range * range);
+    const float r2 = d2 / (range * range);
     return saturate(1.0 - r2 * r2);
+}
+
+public float rangeWindow(float d, float range)
+{
+    return rangeWindowSq(d * d, range);
 }
 
 // cosToAxis = dot(spotDir, -l): +1 on axis
@@ -53,10 +58,11 @@ public LightSample evalLight(GpuLight light, float3 p)
 
     const float3 toLight = light.position - p;
     const float d2 = max(dot(toLight, toLight), 1e-12);
-    s.distance = sqrt(d2);
-    s.l = toLight / s.distance;
+    const float invDist = rsqrt(d2);
+    s.distance = d2 * invDist;
+    s.l = toLight * invDist;
 
-    float attenuation = rangeWindow(s.distance, light.range) / max(d2, kMinDistanceSquared);
+    float attenuation = rangeWindowSq(d2, light.range) / max(d2, kMinDistanceSquared);
     if (light.type == LightType.Spot)
     {
         attenuation *= spotCone(dot(light.direction, -s.l), light.innerCone, light.outerCone);
@@ -74,17 +80,20 @@ public float averageDistanceToVolume(float distanceToCenter, float volumeRadius)
     return distanceToCenter + volumeRadius * volumeRadius * volumeRadius / (spread * spread);
 }
 
-// whether a sphere meets a cone from its apex (TestSphereConeIntersection in the RTXDI sample's LightShaping.hlsli)
+// whether a sphere meets a cone from its apex without acos/asin (outer halfAngle <= pi/2)
 bool sphereMeetsCone(float3 apex, float3 axis, float halfAngle, float3 center, float radius)
 {
     const float3 toCenter = center - apex;
-    const float distance = length(toCenter);
-    if (distance <= radius)
+    const float distSq = dot(toCenter, toCenter);
+    const float radiusSq = radius * radius;
+    if (distSq <= radiusSq)
     {
         return true;
     }
-    const float angleToAxis = acos(clamp(dot(toCenter, axis) / distance, -1.0, 1.0));
-    return angleToAxis <= asin(radius / distance) + halfAngle;
+    float sinHalf;
+    float cosHalf;
+    sincos(halfAngle, sinHalf, cosHalf);
+    return dot(toCenter, axis) >= sqrt(distSq - radiusSq) * cosHalf - radius * sinHalf;
 }
 
 // a punctual light's weight for every surface inside a sphere (PointLight::GetWeightForVolume): I / d^2 at the mean

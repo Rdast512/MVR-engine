@@ -155,15 +155,21 @@ static_assert(offsetof(LightWorldPushData, assetLightCount) == 36);
 static_assert(offsetof(LightWorldPushData, triangleLightRefs) == 40);
 static_assert(offsetof(LightWorldPushData, lightPdf) == 52);
 
-// light_pdf_mips pass, one dispatch per level; must match shaders/types.slang LightPdfMipsPushData
+// matches shaders/passes/light_pdf_mips.slang
+inline constexpr uint32_t kLightPdfMipsPerDispatch = 4;
+
+// light_pdf_mips pass, up to 4 levels per dispatch; must match shaders/types.slang LightPdfMipsPushData
 struct LightPdfMipsPushData {
-    // resource heap: storage views of the read and the written mip
+    // resource heap: storage views of the read mip and written mips (first levelCount valid)
     uint32_t srcImage;
-    uint32_t dstImage;
-    vk::Extent2D dstSize;
+    std::array<uint32_t, kLightPdfMipsPerDispatch> dstImages;
+    uint32_t levelCount;
+    // side length of dstImages[0] (square power of two)
+    uint32_t dstSide;
 };
 
-static_assert(sizeof(LightPdfMipsPushData) == 16);
+static_assert(std::is_trivially_copyable_v<LightPdfMipsPushData>);
+static_assert(sizeof(LightPdfMipsPushData) == 28);
 
 // passes/exposure.slang (both entries); must match shaders/types.slang ExposurePushData
 struct ExposurePushData {
