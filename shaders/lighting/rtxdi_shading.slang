@@ -31,20 +31,45 @@ bool traceDirectLightVisibility(GpuFrameRoot root, float3 origin, RAB_LightSampl
     {
         return false;
     }
-    transmittance = shadowTransmittance(root, origin, dir, tMax);
+    if (kGlassShadowTransmittanceSpec && (root.glassFlags & kGlassFlagShadowTransmittance) != 0)
+    {
+        transmittance = glassTransmittance(root, origin, dir, tMax);
+    }
     return true;
+}
+
+// true when the entire local light lies on or behind surface's geometric tangent plane (M9F SO-4)
+bool isLocalLightBehindSurface(GpuLight light, float3 surfacePos, float3 geoNormal)
+{
+    if (light.type == LightType.Triangle)
+    {
+        const GpuTriangleLight tri = asTriangleLight(light);
+        const float d0 = dot(tri.v0 - surfacePos, geoNormal);
+        const float d1 = d0 + dot(tri.edge1, geoNormal);
+        const float d2 = d0 + dot(tri.edge2, geoNormal);
+        return max(d0, max(d1, d2)) <= 0.0;
+    }
+    return dot(light.position - surfacePos, geoNormal) <= 0.0;
 }
 
 // directional lights are deltas: one shadow ray each shades them exactly, without RIS noise
 float3 shadeInfiniteLightsExactly(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin,
                                   RTXDI_LightBufferRegion region)
 {
+    if (region.numLights == 0u)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    const BrdfView brdfView =
+        ENGINE_HOIST_RIS_BRDF ? gRtxdiBridge.risBrdf
+                              : prepareBrdfView(surface.normal, surface.diffuseAlbedo, surface.specularF0,
+                                                surface.roughness, surface.viewDir);
     float3 radiance = float3(0.0, 0.0, 0.0);
     for (uint i = 0; i < region.numLights; ++i)
     {
         const RAB_LightInfo light = RAB_LoadLightInfo(region.firstLightIndex + i, false);
         const RAB_LightSample sample = sampleDirectionalLight(light);
-        const float3 shade = shadeLightSample(surface, sample);
+        const float3 shade = shadeLightSamplePrepared(surface, brdfView, sample);
         if (any(shade > 0.0))
         {
             float3 transmittance;
@@ -67,22 +92,32 @@ float3 shadeDominantLightsDeterministically(GpuFrameRoot root, RAB_Surface surfa
     {
         return float3(0.0, 0.0, 0.0);
     }
-    const uint4 domLights = loadDominantLightsForWorldPos(root, gRtxdiBridge.camera, surface.position);
+    // M9F SO-4 / SO-10: reuse per-surface dominant cache and hoisted BrdfView
+    const uint4 domLights = getDominantLightsForSurface(surface.position);
+    const BrdfView brdfView =
+        ENGINE_HOIST_RIS_BRDF ? gRtxdiBridge.risBrdf
+                              : prepareBrdfView(surface.normal, surface.diffuseAlbedo, surface.specularF0,
+                                                surface.roughness, surface.viewDir);
     RTXDI_RandomSamplerState domRng = RTXDI_InitRandomSampler(pixel, frameIndex, 53u);
     float3 radiance = float3(0.0, 0.0, 0.0);
     for (uint slot = 0u; slot < domCount; ++slot)
     {
-        const uint lightIdx = slot == 0u ? domLights.x : (slot == 1u ? domLights.y : (slot == 2u ? domLights.z : domLights.w));
+        const uint lightIdx =
+            slot == 0u ? domLights.x : (slot == 1u ? domLights.y : (slot == 2u ? domLights.z : domLights.w));
         if (lightIdx == kNoneIndex || lightIdx >= gRtxdiBridge.localLightCount)
         {
             continue;
         }
         const RAB_LightInfo light = RAB_LoadLightInfo(lightIdx, false);
+        if (isLocalLightBehindSurface(light.light, surface.position, surface.geoNormal))
+        {
+            continue;
+        }
         const float2 uv = (kGameStbnSpec && gRtxdiBridge.stbnTexture != kNoneIndex)
                               ? sampleStbn2(gRtxdiBridge.stbnTexture, pixel, frameIndex, 4u + slot)
                               : float2(RTXDI_GetNextRandom(domRng), RTXDI_GetNextRandom(domRng));
         const RAB_LightSample sample = RAB_SamplePolymorphicLight(light, surface, uv);
-        const float3 shade = shadeLightSample(surface, sample);
+        const float3 shade = shadeLightSamplePrepared(surface, brdfView, sample);
         if (any(shade > 0.0))
         {
             float3 transmittance;

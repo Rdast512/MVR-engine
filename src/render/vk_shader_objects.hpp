@@ -184,7 +184,8 @@ public:
     [[nodiscard]] const vk::raii::ShaderEXT& getNrcUpdateShader(bool hasGlassShadow, uint32_t samplingMode,
                                                                 bool isPathInfiniteExact, bool hasSpotLights) const;
     [[nodiscard]] const vk::raii::ShaderEXT& getSharcUpdateShader(bool hasGlassShadow, uint32_t samplingMode,
-                                                                  bool isPathInfiniteExact, bool hasSpotLights) const;
+                                                                  bool isPathInfiniteExact, bool hasSpotLights,
+                                                                  uint32_t sharcOptions = 0u) const;
     [[nodiscard]] const vk::raii::ShaderEXT& getGiTemporalShader(uint32_t biasCorrectionMode, bool hasBoilingFilter,
                                                                  bool hasDuplicationMap) const;
     [[nodiscard]] const vk::raii::ShaderEXT& getGiShadeShader(bool hasGlassShadow, bool isReuseEnabled,

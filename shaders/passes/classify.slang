@@ -108,6 +108,7 @@ void binArgsMain()
         ++sequenceCount;
     }
     bins.sequenceCount = sequenceCount;
+    bins.psrDispatch = uint3(0u, 1u, 1u);
 }
 
 // no DGC, or GPU-AV (considerations C-E1-3, ENGINE_GPUAV_RESOLVE_PER_BIN): sequence slot = bin, 0 groups when
@@ -124,4 +125,5 @@ void binArgsPerBinMain()
         bins.sequences[bin] = binSequence(bins, renderSize, bin, bins.tileCount[bin]);
     }
     bins.sequenceCount = kMaterialBinCount;
+    bins.psrDispatch = uint3(0u, 1u, 1u);
 }

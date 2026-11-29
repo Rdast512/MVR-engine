@@ -156,6 +156,7 @@ public:
     [[nodiscard]] uint32_t getHiZMipCount() const noexcept { return hiz.mipCount(); }
     [[nodiscard]] RayTracingScene::Stats getRayTracingStats() const noexcept { return rtScene.getStats(); }
     [[nodiscard]] RtxdiContext::LightPrepStats getLightPrepStats() const noexcept { return rtxdi.getLightPrepStats(); }
+    [[nodiscard]] DominantLights::Stats getDominantLightStats() const noexcept { return dominantLights.getStats(); }
     [[nodiscard]] CpuStats getCpuStats() const noexcept;
     // the glass pass's counters of the last completed frame that ran it, zero otherwise (m8 I13 §6)
     [[nodiscard]] const GpuGlassCounters& getGlassCounters() const noexcept { return lastGlassCounters; }

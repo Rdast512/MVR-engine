@@ -53,7 +53,8 @@ struct GpuRtxdiConstants
     uint diFlags;             // kDiFlag* bits
     uint64_t diNeighborOffsets; // float2[neighborOffsetMask + 1], StratifiedLowDiscrepancy for DI (m8 I2 F16)
     uint pathLocalLightSamples; // local light candidates at path vertices (RtxdiContext::pathLocalLightSamples)
-    uint pad0;
+    uint regirCellCount;        // M9.3 ReGIR cell count for cell-aware BRDF MIS
+    uint64_t regirCellWeightSums; // float[regirCellCount] as uint bits: sum of per-slot ReGIR weightSum estimates
 };
 
 // GiFlag in src/render/vk_rtxdi.hpp

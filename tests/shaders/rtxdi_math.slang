@@ -59,10 +59,13 @@ void rtxdiMathMain(uint3 id : SV_DispatchThreadID)
     {
         gRtxdiBridge.risLightData.address = uint64_t(push.compactRows);
         gRtxdiBridge.risLightData.count = push.lightCount;
-        const bool isCompacted = RAB_StoreCompactLightInfo(id.x, push.lightInputs[id.x]);
+        RAB_LightInfo lightIn;
+        lightIn.light = push.lightInputs[id.x];
+        lightIn.lightIndex = id.x;
+        const bool isCompacted = RAB_StoreCompactLightInfo(id.x, lightIn);
         push.compactedFlags[id.x] = isCompacted ? 1u : 0u;
         GpuLight empty = {};
-        push.lightOutputs[id.x] = isCompacted ? RAB_LoadCompactLightInfo(id.x) : empty;
+        push.lightOutputs[id.x] = isCompacted ? RAB_LoadCompactLightInfo(id.x).light : empty;
     }
 
     if (id.x == 0)

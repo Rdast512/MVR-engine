@@ -213,6 +213,7 @@ RtxdiContext::~RtxdiContext()
     destroyReservoirs();
     destroyVmaBuffer(allocator.allocator, risBuffer, risMemory);
     destroyVmaBuffer(allocator.allocator, risLightData, risLightDataMemory);
+    destroyVmaBuffer(allocator.allocator, regirCellWeightSums, regirCellWeightSumsMemory);
     destroyVmaImage(allocator.allocator, lightPdf, lightPdfMemory);
     destroyHostBuffer(allocator.allocator, neighborOffsets, "RtxdiNeighborOffsets");
     destroyHostBuffer(allocator.allocator, diNeighborOffsets, "RtxdiDiNeighborOffsets");
@@ -308,6 +309,7 @@ void RtxdiContext::createRisBuffers()
     }
     destroyVmaBuffer(allocator.allocator, risBuffer, risMemory);
     destroyVmaBuffer(allocator.allocator, risLightData, risLightDataMemory);
+    destroyVmaBuffer(allocator.allocator, regirCellWeightSums, regirCellWeightSumsMemory);
     risEntryCount = entryCount;
     constexpr vk::BufferUsageFlags2 kUsage =
         vk::BufferUsageFlagBits2::eStorageBuffer | vk::BufferUsageFlagBits2::eShaderDeviceAddress;
@@ -322,6 +324,15 @@ void RtxdiContext::createRisBuffers()
     risLightDataAddress = device.vkdevice.getBufferAddress({.buffer = *risLightData});
     const RTXDI_RISBufferSegmentParameters& localTiles = importanceSampling->GetLocalLightRISBufferSegmentParams();
     const rtxdi::ReGIRContext& regir = importanceSampling->GetReGIRContext();
+    regirCellCount = regir.GetReGIROnionCalculatedParameters().regirOnionCells;
+    regirCellWeightSumsAddress = 0;
+    if (regirCellCount > 0) {
+        const vk::DeviceSize cellSumBytes = static_cast<vk::DeviceSize>(regirCellCount) * sizeof(uint32_t);
+        createBuffer(cellSumBytes, kUsage | vk::BufferUsageFlagBits2::eTransferDst,
+                     vk::MemoryPropertyFlagBits::eDeviceLocal, regirCellWeightSums, regirCellWeightSumsMemory,
+                     allocator.allocator, device.vkdevice, device.queueFamilyIndices, "RtxdiRegirCellWeightSums");
+        regirCellWeightSumsAddress = device.vkdevice.getBufferAddress({.buffer = *regirCellWeightSums});
+    }
     logInfo(std::format("RIS buffers: {} entries ({:.1f} + {:.1f} MiB): {} local light tiles of {}, ReGIR {} cells "
                         "of {} at {}",
                         entryCount, static_cast<double>(risBytes) / (1024.0 * 1024.0),
@@ -1027,7 +1038,8 @@ void RtxdiContext::prepareFrame(uint32_t frameSlot, uint32_t frameIndex, bool is
             (settings.areLightTilesPerPixel ? DiFlag::PerPixelLightTiles : 0u),
         .diNeighborOffsets = diNeighborOffsets.address,
         .pathLocalLightSamples = pathLocalLightSamples(),
-        .pad0 = 0,
+        .regirCellCount = regirCellCount,
+        .regirCellWeightSums = regirCellWeightSumsAddress,
     };
     std::memcpy(constants[frameSlot].mapped, &data, sizeof(data));
 }
@@ -1128,6 +1140,16 @@ void RtxdiContext::recordLightPreparation(const vk::raii::CommandBuffer& cmd, ui
         cmd.pipelineBarrier2(passDependency);
     }
     if (importanceSampling->IsReGIREnabled()) {
+        if (regirCellWeightSums != nullptr && regirCellCount > 0) {
+            cmd.fillBuffer(*regirCellWeightSums, 0, static_cast<vk::DeviceSize>(regirCellCount) * sizeof(uint32_t), 0u);
+            const vk::MemoryBarrier2 clearBarrier{
+                .srcStageMask = vk::PipelineStageFlagBits2::eClear,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite,
+            };
+            cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &clearBarrier});
+        }
         ShaderObjects::bindComputeShader(cmd, shaderObjects.frameShaders.rtxdiPresampleRegir);
         cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &push, .size = sizeof(push)}});
         cmd.dispatch(divideRoundUp(importanceSampling->GetReGIRContext().GetReGIRLightSlotCount(),

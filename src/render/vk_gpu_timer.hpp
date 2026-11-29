@@ -51,6 +51,8 @@ enum class GpuTimerScope : uint32_t
     // ReSTIR GI spatial resampling and final shading into indirectRadiance
     GiShade,
     Combine,
+    // tile-indirect mirror Primary Surface Replacement reflection guides (M9.2 / M9F SO-3)
+    Psr,
     // thin-walled glass layers over noisyColor (m8 I13); zero without glass instances
     Glass,
     // zero while a debug view is shown: the DLSS-RR evaluation is skipped
@@ -124,6 +126,8 @@ inline constexpr size_t kGpuTimerScopeCount = std::to_underlying(GpuTimerScope::
         return "ReSTIR GI shade";
     case GpuTimerScope::Combine:
         return "Combine";
+    case GpuTimerScope::Psr:
+        return "Mirror PSR";
     case GpuTimerScope::Glass:
         return "Glass";
     case GpuTimerScope::Dlss:

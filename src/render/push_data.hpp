@@ -66,20 +66,24 @@ static_assert(offsetof(ResolveDgcSequence, pushData) == 8);
 static_assert(offsetof(ResolveDgcSequence, dispatch) == 24);
 static_assert(sizeof(ResolveDgcSequence) == 40);
 
-// head of RenderTargets' material-bin buffer, followed by kMaterialBinCount tile lists of one entry per render tile
-// each; must match shaders/types.slang GpuMaterialBins. Counts are cleared by a fill before classify
+// head of RenderTargets' material-bin buffer, followed by kMaterialBinCount tile lists + 1 PSR tile list of one entry
+// per render tile each; must match shaders/types.slang GpuMaterialBins. Counts are cleared by a fill before classify
 struct GpuMaterialBins
 {
     std::array<uint32_t, kMaterialBinCount> tileCount;
     // DGC sequenceCountAddress: one sequence per non-empty bin
     uint32_t sequenceCount;
     std::array<ResolveDgcSequence, kMaterialBinCount> sequences;
+    // M9F SO-3: VkDispatchIndirectCommand for tile-indirect Mirror PSR (populated by resolveStandardMain)
+    vk::DispatchIndirectCommand psrDispatch;
+    uint32_t pad0;
 };
 
 static_assert(std::is_trivially_copyable_v<GpuMaterialBins>);
 static_assert(offsetof(GpuMaterialBins, sequenceCount) == 12);
 static_assert(offsetof(GpuMaterialBins, sequences) == 16);
-static_assert(sizeof(GpuMaterialBins) == 136);
+static_assert(offsetof(GpuMaterialBins, psrDispatch) == 136);
+static_assert(sizeof(GpuMaterialBins) == 152);
 // the counts the fill clears
 inline constexpr vk::DeviceSize kMaterialBinCountBytes = offsetof(GpuMaterialBins, sequences);
 

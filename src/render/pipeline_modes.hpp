@@ -85,6 +85,12 @@ enum class PipelinePreset : uint8_t
 };
 inline constexpr size_t kPipelinePresetCount = std::to_underlying(PipelinePreset::Count);
 
+[[nodiscard]] constexpr bool isGameModePreset(PipelinePreset preset) noexcept
+{
+    return preset == PipelinePreset::GameBalancedNrc || preset == PipelinePreset::GamePureVulkanSharc ||
+        preset == PipelinePreset::GameRestir || preset == PipelinePreset::GameCleanestUltra;
+}
+
 // Shipped startup toggles until M8.5 selects the 1.0 default between EngineTargetRis and EngineTargetTemporal
 inline constexpr DirectMode kDefaultDirectMode = DirectMode::RestirDi;
 inline constexpr DirectResamplingMode kDefaultDirectResamplingMode = DirectResamplingMode::TemporalAndSpatial;

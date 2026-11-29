@@ -1219,10 +1219,13 @@ void applyPipelinePreset(LabConfig& config, PipelinePreset preset)
     config.radianceCache = target.radianceCache;
     config.denoiser = target.denoiser;
     config.dlss.quality = target.dlss.quality;
-    config.dlssGuides = target.dlssGuides;
-    config.sharc.maxQueryBounces = target.sharc.maxQueryBounces;
-    config.sharc.updateLocalLightSamples = target.sharc.updateLocalLightSamples;
     config.game = target.game;
+    // Only M9 Game Mode presets own dlssGuides and SHaRC overrides; 1.0 presets leave them untouched
+    if (isGameModePreset(preset)) {
+        config.dlssGuides = target.dlssGuides;
+        config.sharc.maxQueryBounces = target.sharc.maxQueryBounces;
+        config.sharc.updateLocalLightSamples = target.sharc.updateLocalLightSamples;
+    }
 }
 
 std::span<const LabSwitch> labSwitches() { return registry(); }

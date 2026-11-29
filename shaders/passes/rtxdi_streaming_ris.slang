@@ -54,6 +54,8 @@ void rtxdiStreamingRisMain(uint3 id : SV_DispatchThreadID)
     if (RAB_IsSurfaceValid(surface) && surface.isLit)
     {
         const float3 spawnOrigin = rasterRayOrigin(surface);
+        // Hoist per-surface BRDF view and dominant-light lookup once across RIS, winning shade, dominant & infinite
+        beginRisBrdf(surface);
         if (hasRisLightCandidates(constants, isInfiniteExact))
         {
             const uint frameIndex = constants.runtime.frameIndex;
@@ -77,12 +79,9 @@ void rtxdiStreamingRisMain(uint3 id : SV_DispatchThreadID)
             // Streaming RIS traces its single final visibility ray below instead of an initial candidate shadow ray
             sampling.enableInitialVisibility = 0;
             // without emissive triangles or an environment light no BRDF ray can hit a light
-            // M9.3 ReGIR bias fix: ReGIR cell weights do not match global power PDF in RAB_EvaluateLocalLightSourcePdf
-            // (C-F1-4), causing +4.7% double-counting near sconces when BRDF candidates are active.
-            const bool isRegirBiasFix =
-                (root.gameFlags & kGameFlagRegirBiasFix) != 0 &&
-                sampling.localLightSamplingMode == ReSTIRDI_LocalLightSamplingMode_REGIR_RIS;
-            if (!kDiBrdfSamplesSpec || isRegirBiasFix ||
+            // M9.3: when kGameFlagRegirBiasFix is set, RAB_EvaluateLocalLightSourcePdf computes the true ReGIR cell
+            // source PDF (C-F1-4) so BRDF candidates stay active and unbiased under ReGIR_RIS.
+            if (!kDiBrdfSamplesSpec ||
                 (gRtxdiBridge.triangleLights.lightCount == 0 &&
                  constants.lightBuffer.environmentLightParams.lightPresent == 0))
             {
@@ -93,7 +92,6 @@ void rtxdiStreamingRisMain(uint3 id : SV_DispatchThreadID)
                 sampling.numInfiniteLightSamples = 0;
             }
             RAB_LightSample lightSample = RAB_EmptyLightSample();
-            beginRisBrdf(surface);
             const RTXDI_DIReservoir reservoir = RTXDI_SampleLightsForSurface(
                 rng, coherentRng, surface, sampling, constants.lightBuffer, constants.localLightRisBuffer,
                 constants.environmentLightRisBuffer, regirParameters(), lightSample);
@@ -102,7 +100,7 @@ void rtxdiStreamingRisMain(uint3 id : SV_DispatchThreadID)
                 const float invPdf = RTXDI_GetDIReservoirInvPdf(reservoir);
                 if (invPdf > 0.0)
                 {
-                    const float3 shade = shadeLightSample(surface, lightSample);
+                    const float3 shade = shadeLightSamplePrepared(surface, gRtxdiBridge.risBrdf, lightSample);
                     if (any(shade > 0.0))
                     {
                         float3 transmittance;

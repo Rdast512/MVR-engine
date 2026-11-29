@@ -97,6 +97,14 @@ public SharcUpdatePath sharcUpdateInit()
     return fromVendorState(state);
 }
 
+// M9.4 thin-wall anti-leak helper: returns local SHaRC voxel edge length at hitPositionWorld
+public float sharcUpdateVoxelSizeAt(SharcUpdateParams p, float3 hitPositionWorld)
+{
+    const SharcParameters vp = toVendorParams(p);
+    const uint gridLevel = HashGridGetLevel(hitPositionWorld, vp.hashGridParameters);
+    return HashGridGetVoxelSize(gridLevel, vp.hashGridParameters);
+}
+
 public void sharcUpdateSetThroughput(inout SharcUpdatePath path, float3 throughput)
 {
     SharcState state = toVendorState(path);

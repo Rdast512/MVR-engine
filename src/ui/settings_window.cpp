@@ -301,13 +301,14 @@ PipelinePreset SettingsWindow::currentPipelinePreset() const
           PipelinePreset::RtxdiAnalog, PipelinePreset::RtxgiAnalog, PipelinePreset::GameBalancedNrc,
           PipelinePreset::GamePureVulkanSharc, PipelinePreset::GameRestir, PipelinePreset::GameCleanestUltra}) {
         const LabConfig target = pipelinePresetConfig(preset);
+        const bool isGamePreset = isGameModePreset(preset);
         if (current.directMode == target.directMode && current.directResampling == target.directResampling &&
             current.di == target.di && current.indirectBounce == target.indirectBounce &&
             current.radianceCache == target.radianceCache && current.denoiser == target.denoiser &&
-            current.dlss.quality == target.dlss.quality && current.dlssGuides == target.dlssGuides &&
-            current.game == target.game &&
-            current.sharc.maxQueryBounces == target.sharc.maxQueryBounces &&
-            current.sharc.updateLocalLightSamples == target.sharc.updateLocalLightSamples &&
+            current.dlss.quality == target.dlss.quality && current.game == target.game &&
+            (!isGamePreset || (current.dlssGuides == target.dlssGuides &&
+                               current.sharc.maxQueryBounces == target.sharc.maxQueryBounces &&
+                               current.sharc.updateLocalLightSamples == target.sharc.updateLocalLightSamples)) &&
             (target.indirectBounce != IndirectBounceMode::RestirGi || current.gi == target.gi)) {
             return preset;
         }

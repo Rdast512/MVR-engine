@@ -266,6 +266,7 @@ void RenderTargets::destroyTargets()
     isReflectionMotionVectorsLayoutPending = false;
     isDisocclusionMaskLayoutPending = false;
     isDiStagnancyLayoutPending = false;
+    isDiStagnancyHistoryValid = false;
     destroyVmaBuffer(vma, materialBins, materialBinsMemory);
     materialBinsDeviceAddress = 0;
     if (depthIndex != kNoneIndex) {
@@ -530,6 +531,7 @@ void RenderTargets::ensureDiStagnancy()
                      std::format("DiStagnancy_{}", set).c_str(), extent);
     }
     isDiStagnancyLayoutPending = true;
+    isDiStagnancyHistoryValid = false;
 }
 
 void RenderTargets::releaseDiStagnancy()
@@ -541,6 +543,7 @@ void RenderTargets::releaseDiStagnancy()
         destroyTarget(stagnancy);
     }
     isDiStagnancyLayoutPending = false;
+    isDiStagnancyHistoryValid = false;
 }
 
 void RenderTargets::recordPendingInit(vk::raii::CommandBuffer& cmd)
@@ -619,7 +622,15 @@ vk::DeviceAddress RenderTargets::materialTileListAddress(MaterialBin bin) const 
         static_cast<vk::DeviceSize>(std::to_underlying(bin)) * tilesX * tilesY * sizeof(uint32_t);
 }
 
-// one list per bin with room for every render tile: a tile is appended at most once per bin, so nothing overflows
+vk::DeviceAddress RenderTargets::psrTileListAddress() const noexcept
+{
+    const vk::DeviceSize tilesX = (extent.width + kMaterialTileSize - 1) / kMaterialTileSize;
+    const vk::DeviceSize tilesY = (extent.height + kMaterialTileSize - 1) / kMaterialTileSize;
+    return materialBinsDeviceAddress + sizeof(GpuMaterialBins) +
+        static_cast<vk::DeviceSize>(kMaterialBinCount) * tilesX * tilesY * sizeof(uint32_t);
+}
+
+// one list per bin (plus 1 PSR tile list) with room for every render tile: each tile is appended at most once per list
 void RenderTargets::createMaterialBins()
 {
     const uint32_t tilesX = (extent.width + kMaterialTileSize - 1) / kMaterialTileSize;
@@ -634,7 +645,7 @@ void RenderTargets::createMaterialBins()
                         tilesX, tilesY, maxGroups));
     }
     const vk::DeviceSize size =
-        sizeof(GpuMaterialBins) + static_cast<vk::DeviceSize>(kMaterialBinCount) * tileCount * sizeof(uint32_t);
+        sizeof(GpuMaterialBins) + static_cast<vk::DeviceSize>(kMaterialBinCount + 1) * tileCount * sizeof(uint32_t);
     // indirect: DGC sequences and sequenceCountAddress; transfer: the per-frame count fill
     createBuffer(size,
                  vk::BufferUsageFlagBits2::eIndirectBuffer | vk::BufferUsageFlagBits2::eShaderDeviceAddress |
@@ -713,6 +724,8 @@ void RenderTargets::prepareFrame(uint32_t frameSlot, uint32_t frameNumber, bool 
             isReflectionMotionVectorsWritten ? reflectionMotionVectorsTarget.storageIndex : kNoneIndex,
         .disocclusionMaskStorage = isDisocclusionMaskWritten ? disocclusionMaskTarget.storageIndex : kNoneIndex,
         .diStagnancyStorage = isDiStagnancyWritten ? diStagnancy[current].storageIndex : kNoneIndex,
-        .diStagnancyPrevious = isDiStagnancyWritten ? diStagnancy[previous].sampledIndex : kNoneIndex,
+        .diStagnancyPrevious =
+            (isDiStagnancyWritten && isDiStagnancyHistoryValid) ? diStagnancy[previous].sampledIndex : kNoneIndex,
     };
+    isDiStagnancyHistoryValid = isDiStagnancyWritten;
 }

@@ -357,7 +357,7 @@ void Renderer::drawFrame()
         !rtxdi.isDirectReference() && gameMode.diDecorrelation == GameDiDecorrelationMode::Stagnancy &&
         willDiReuseTemporally;
     appliedDiStagnancyActive = needsDiStagnancy;
-    dominantLights.prepareFrame(frameNumber,
+    dominantLights.prepareFrame(currentFrame, frameNumber,
                                 rtxdi.directMode != DirectMode::Off ? gameMode.dominantLocalLights : 0u,
                                 worldLights.localLightCount());
     rtxdi.prepareFrame(currentFrame, frameNumber, indirectBounce == IndirectBounceMode::RestirGi,
@@ -963,9 +963,12 @@ void Renderer::submitComputeCommands()
             };
             cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &dominantBarrier});
             dominantLights.recordBuild(cmd, currentFrame, frameData.frameRootAddress(currentFrame));
+        } else {
+            dominantLights.skipBuild(currentFrame);
         }
     } else {
         rtxdi.skipLightPreparation(currentFrame);
+        dominantLights.skipBuild(currentFrame);
     }
     cmd.end();
 
@@ -1186,14 +1189,15 @@ void Renderer::recordClassify(const vk::raii::CommandBuffer& cmd)
 // with the overlap guard
 void Renderer::recordResolve(const vk::raii::CommandBuffer& cmd)
 {
-    // sequences and count -> preprocess and execute; binIds and tile lists -> the bin shaders
+    // sequences and count -> preprocess and execute; binIds, tile lists and psrDispatch -> the bin shaders
     const vk::MemoryBarrier2 sequenceBarrier{
         .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
         .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
         .dstStageMask = vk::PipelineStageFlagBits2::eCommandPreprocessEXT | vk::PipelineStageFlagBits2::eDrawIndirect |
                         vk::PipelineStageFlagBits2::eComputeShader,
         .dstAccessMask = vk::AccessFlagBits2::eCommandPreprocessReadEXT | vk::AccessFlagBits2::eIndirectCommandRead |
-                         vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderSampledRead,
+                         vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite |
+                         vk::AccessFlagBits2::eShaderSampledRead,
     };
     cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &sequenceBarrier});
     if (shaderObjects.isResolvePerBin) {
@@ -1336,9 +1340,10 @@ const vk::raii::CommandBuffer& Renderer::recordIndirect(const vk::raii::CommandB
 #ifdef TRACY_ENABLE
         TracyVkNamedZone(gpuCtx, gpuZoneSharcUpdate, **cmd, "GPU_SharcUpdate", gpuTrace);
 #endif
+        const uint32_t sharcUpdateOptions = appliedGameMode.isSharcAntiLeakEnabled ? 2u : 0u;
         sharc.recordUpdate(*cmd, currentFrame, frameRoot,
                            shaderObjects.getSharcUpdateShader(hasGlassShadow, pathSamplingMode, isPathInfiniteExact,
-                                                              hasSpotLights));
+                                                              hasSpotLights, sharcUpdateOptions));
     }
     gpuTimer.end(*cmd, GpuTimerScope::SharcUpdate);
     if (isSharcRecorded) {
@@ -1490,6 +1495,33 @@ const vk::raii::CommandBuffer& Renderer::recordReconstruction(const vk::raii::Co
     cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &combineBarrier});
     dispatchFullscreen(cmd, shaderObjects.frameShaders.combine);
     gpuTimer.end(cmd, GpuTimerScope::Combine);
+    // M9.2 / M9F SO-3: tile-indirect mirror Primary Surface Replacement runs before glass so glass-refined specular
+    // hit distances are preserved (A12); dispatches 0 groups on mirror-free scenes
+    if (isDlssEvaluated() && appliedGameMode.isPsrEnabled &&
+        (appliedReflectionMotionVectorsWritten || appliedSpecularHitDistanceWritten)) {
+        ZoneScopedN("MirrorPsr");
+#ifdef TRACY_ENABLE
+        const bool gpuTrace = tracyContext != nullptr && tracyContext->isActive();
+        TracyVkCtx const gpuCtx = gpuTrace ? tracyContext->getHandle() : nullptr;
+        TracyVkNamedZone(gpuCtx, gpuZonePsr, *cmd, "GPU_Psr", gpuTrace);
+#endif
+        const vk::MemoryBarrier2 psrBarrier{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect | vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead | vk::AccessFlagBits2::eShaderSampledRead |
+                vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite,
+        };
+        cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &psrBarrier});
+        const ResolvePushData psrPush{
+            .frameRoot = frameData.frameRootAddress(currentFrame),
+            .tileList = targets.psrTileListAddress(),
+        };
+        ShaderObjects::bindComputeShader(cmd, shaderObjects.frameShaders.psr);
+        cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &psrPush, .size = sizeof(psrPush)}});
+        dispatchIndirectAt(cmd, targets.materialBinsAddress() + offsetof(GpuMaterialBins, psrDispatch), kBoundAddress);
+    }
+    gpuTimer.end(cmd, GpuTimerScope::Psr);
     recordGlass(cmd);
     gpuTimer.end(cmd, GpuTimerScope::Glass);
 
@@ -1515,20 +1547,6 @@ const vk::raii::CommandBuffer& Renderer::recordReconstruction(const vk::raii::Co
                     frameDeltaMs * 1e-3f);
         gpuTimer.end(cmd, GpuTimerScope::Post);
         return cmd;
-    }
-    // M9.2: tile-masked mirror Primary Surface Replacement (wave-early-out over smooth specular pixels) refines
-    // reflection MVs and specular hit distance before DLSS-RR reads its guide images
-    if (appliedGameMode.isPsrEnabled &&
-        (appliedReflectionMotionVectorsWritten || appliedSpecularHitDistanceWritten)) {
-        const vk::MemoryBarrier2 psrBarrier{
-            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead |
-                vk::AccessFlagBits2::eShaderStorageWrite,
-        };
-        cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &psrBarrier});
-        dispatchFullscreen(cmd, shaderObjects.frameShaders.psr);
     }
     // noisyColor and guide writes -> NGX's reads. NGX opens each evaluation with clears and fills of its own resources
     // without a barrier against the previous evaluation's writes (SYNC-HAZARD-WRITE-AFTER-WRITE), so this orders those

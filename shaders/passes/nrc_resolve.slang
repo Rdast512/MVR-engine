@@ -59,6 +59,13 @@ void countNrcHealth(GpuNrcConstants constants, bool isCounted, bool isFinite, fl
 void nrcResolveMain(uint3 id : SV_DispatchThreadID)
 {
     const GpuFrameRoot root = bdaPtr<GpuFrameRoot>(push.frameRoot)[0];
+    const GpuTargets targets = loadTargets(root);
+    // uniform exposure read for exposure-relative soft-knee firefly guard (M9F G2)
+    const float rawExposure =
+        WaveIsFirstLane() ? storageTex2D<float, kImageFormatR32f>(targets.exposureStorage)[uint2(0, 0)] : 0.0;
+    const float exposureVal = WaveReadLaneFirst(rawExposure);
+    const float maxIndirectRadiance =
+        kMaxIndirectRadiance / ((isfinite(exposureVal) && exposureVal > 1.0e-4) ? exposureVal : 1.0);
     rtxdiBridgeInit(root);
     const bool isInBounds = all(id.xy < gRtxdiBridge.renderSize);
     const GpuNrcConstants nrcConstants = loadNrcConstants(root);
@@ -73,7 +80,6 @@ void nrcResolveMain(uint3 id : SV_DispatchThreadID)
     // M8.3 PERF-D1: Raw 1-Bounce PT fast path writes indirectRadiance directly without GI reservoir round-trip
     if ((root.frameFlags & kFrameFlagRawIndirect) != 0)
     {
-        const GpuTargets targets = loadTargets(root);
         const float4 weightAndLum = (isInBounds && targets.rawIndirectWeightStorage != kNoneIndex)
             ? storageTex2D<float4, kImageFormatRgba16f>(targets.rawIndirectWeightStorage)[id.xy]
             : float4(0.0, 0.0, 0.0, 0.0);
@@ -86,20 +92,27 @@ void nrcResolveMain(uint3 id : SV_DispatchThreadID)
         }
         // Material AO applies to the NRC cache term only (engine spec §11.6, M8.1 BUG-E2)
         const float ao = tex2D(gRtxdiBridge.current.sampled[kGuideDiffuseAlbedo]).Load(int3(int2(id.xy), 0)).a;
-        const float3 added = cached * ao;
+        float3 added = cached * ao;
         if (any(added > 0.0) && isFiniteFloat3(added))
         {
-            const float3 tracedOut = storageTex2D<float4, kImageFormatRgba16f>(targets.indirectRadianceStorage)[id.xy].rgb;
-            float3 total = tracedOut + added * weightAndLum.rgb;
-            // M8.1 BUG-E6: firefly clamp on X2 radiance (traced + ao * cached) before multiplying by primary weight
+            // M8.1 BUG-E6 / M9F G2: clamp only the added NRC contribution in X2 radiance space using the same
+            // exposure-relative soft-knee threshold as indirect.slang
             if ((constants.giFlags & kGiFlagFireflyClamp) != 0)
             {
-                const float totalX2Lum = weightAndLum.a + luminance(added);
-                if (totalX2Lum > kMaxIndirectRadiance)
+                const float addedLum = luminance(added);
+                const float totalLum = weightAndLum.a + addedLum;
+                if (totalLum > maxIndirectRadiance)
                 {
-                    total *= kMaxIndirectRadiance / totalX2Lum;
+                    const float allowedAdded =
+                        max(softKneeLuminance(totalLum, maxIndirectRadiance) - weightAndLum.a, 0.0);
+                    if (addedLum > allowedAdded)
+                    {
+                        added *= allowedAdded / max(addedLum, 1.0e-6);
+                    }
                 }
             }
+            const float3 tracedOut = storageTex2D<float4, kImageFormatRgba16f>(targets.indirectRadianceStorage)[id.xy].rgb;
+            const float3 total = tracedOut + added * weightAndLum.rgb;
             if (isFiniteFloat3(total))
             {
                 storageTex2D<float4, kImageFormatRgba16f>(targets.indirectRadianceStorage)[id.xy] = float4(total, 1.0);
@@ -135,14 +148,10 @@ void nrcResolveMain(uint3 id : SV_DispatchThreadID)
         if (any(added > 0.0) && isFiniteFloat3(added) && isFiniteFloat3(reservoir.radiance + added))
         {
             reservoir.radiance += added;
-            // M8.1 BUG-E6: enforce kGiFlagFireflyClamp after adding cached multi-bounce radiance
+            // M8.1 BUG-E6 / M9F G2: exposure-relative soft-knee firefly guard after adding cached radiance
             if ((constants.giFlags & kGiFlagFireflyClamp) != 0)
             {
-                const float totalLuminance = luminance(reservoir.radiance);
-                if (totalLuminance > kMaxIndirectRadiance)
-                {
-                    reservoir.radiance *= kMaxIndirectRadiance / totalLuminance;
-                }
+                reservoir.radiance = softKneeClampRadiance(reservoir.radiance, maxIndirectRadiance);
             }
             shouldStore = true;
         }

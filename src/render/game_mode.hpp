@@ -81,7 +81,7 @@ inline constexpr uint32_t kDominantGridY = 9;
 inline constexpr uint32_t kDominantGridZ = 16;
 inline constexpr uint32_t kDominantClusterCount = kDominantGridX * kDominantGridY * kDominantGridZ;
 inline constexpr uint32_t kDominantMaxLights = 4;
-inline constexpr uint32_t kDominantCandidateCount = 256;
+inline constexpr uint32_t kDominantCandidateCount = 512;
 inline constexpr float kDominantMinDepth = 0.25f;
 inline constexpr float kDominantMaxDepth = 256.0f;
 

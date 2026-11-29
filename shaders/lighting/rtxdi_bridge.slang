@@ -91,6 +91,7 @@ struct RegirParametersView
 
 // every RTXDI header after this point; ReGIRParameters.h, already included, keeps the real struct for the constants
 #define ReGIR_Parameters RegirParametersView
+#include "Rtxdi/ReGIR/ReGIRSampling.hlsli"
 
 // RTXDI reads its buffers as structured buffers under robust buffer access, where out-of-range reads return zeros.
 // 3.1's fused pass relied on it: it loaded the reservoir of an off-screen back-projected pixel and light 0 of an empty
@@ -140,11 +141,18 @@ struct RtxdiBridgeState
     uint stbnTexture;
     // GpuRtxdiConstants, for regirParameters
     uint64_t rtxdiConstants;
-    // M9.3 frame root + dominant light count & last loaded light index (DCE'd when !kGameDominantLightsSpec)
+    // M9.3 frame root + dominant light count (DCE'd when !kGameDominantLightsSpec)
     GpuFrameRoot frameRoot;
     GpuCameraData camera;
     uint dominantLightCount;
-    uint lastLoadedLightIndex;
+    // M9F SO-1 / SO-10: per-surface dominant-light cache (DCE'd when !kGameDominantLightsSpec)
+    float3 cachedDomPos;
+    uint4 cachedDomLights;
+    bool hasCachedDomLights;
+    // M9.3 ReGIR cell-aware BRDF MIS state (C-F1-4): -1 = unset, -2 = Power_RIS fallback, >= 0 = exact ReGIR cell
+    uint gameFlags;
+    int activeRegirCell;
+    float3 brdfSurfacePos;
     // offset origin stashed by RAB_SurfaceImportanceSampleBrdf for RAB_TraceRayForLocalLight (m8 I14 F24, C-I14-1)
     float3 brdfRayOrigin;
     // hoisted per-surface BRDF invariants used only inside single-surface RIS loops (0 VGPR cost on RAB_Surface)
@@ -211,8 +219,26 @@ void rtxdiBridgeInit(GpuFrameRoot root)
     {
         gRtxdiBridge.dominantLightCount = 0u;
     }
-    gRtxdiBridge.lastLoadedLightIndex = kNoneIndex;
+    gRtxdiBridge.cachedDomPos = float3(0.0, 0.0, 0.0);
+    gRtxdiBridge.cachedDomLights = uint4(kNoneIndex, kNoneIndex, kNoneIndex, kNoneIndex);
+    gRtxdiBridge.hasCachedDomLights = false;
+    gRtxdiBridge.gameFlags = root.gameFlags;
+    gRtxdiBridge.activeRegirCell = -1;
+    gRtxdiBridge.brdfSurfacePos = float3(0.0, 0.0, 0.0);
     gRtxdiBridge.brdfRayOrigin = float3(0.0, 0.0, 0.0);
+}
+
+// M9F SO-1 / SO-10: cached per-surface dominant-light lookup (refills only on position mismatch)
+uint4 getDominantLightsForSurface(float3 worldPos)
+{
+    if (!gRtxdiBridge.hasCachedDomLights || any(worldPos != gRtxdiBridge.cachedDomPos))
+    {
+        gRtxdiBridge.cachedDomPos = worldPos;
+        gRtxdiBridge.cachedDomLights =
+            loadDominantLightsForWorldPos(gRtxdiBridge.frameRoot, gRtxdiBridge.camera, worldPos);
+        gRtxdiBridge.hasCachedDomLights = true;
+    }
+    return gRtxdiBridge.cachedDomLights;
 }
 
 // ReGIR's parameters for RTXDI's sampling functions, read in place
@@ -254,13 +280,18 @@ struct RAB_Surface
 #endif
 
 // Call immediately before RTXDI_SampleLightsForSurface in single-surface RIS passes to hoist view/GGX/Fresnel
-// invariants across 8-32 candidates without adding VGPRs to RAB_Surface
+// invariants and dominant-light lookup across 8-32 candidates without adding VGPRs to RAB_Surface
 void beginRisBrdf(RAB_Surface surface)
 {
+    gRtxdiBridge.activeRegirCell = -1;
     if (ENGINE_HOIST_RIS_BRDF)
     {
         gRtxdiBridge.risBrdf = prepareBrdfView(surface.normal, surface.diffuseAlbedo, surface.specularF0,
                                                surface.roughness, surface.viewDir);
+    }
+    if (kGameDominantLightsSpec && gRtxdiBridge.dominantLightCount > 0u)
+    {
+        getDominantLightsForSurface(surface.position);
     }
 }
 
@@ -418,6 +449,7 @@ bool RAB_SurfaceImportanceSampleBrdf(RAB_Surface surface, inout RTXDI_RandomSamp
         return false;
     }
     // RTXDI_SampleBrdf passes raw surface position into RAB_TraceRayForLocalLight immediately after this call (C-I14-1)
+    gRtxdiBridge.brdfSurfacePos = surface.position;
     gRtxdiBridge.brdfRayOrigin = rasterRayOrigin(surface);
     return true;
 }
@@ -426,7 +458,13 @@ bool RAB_SurfaceImportanceSampleBrdf(RAB_Surface surface, inout RTXDI_RandomSamp
 // lights: E2's world rows; point, spot and directional through evalLight, triangles through lighting.triangle_lights
 //
 
-typealias RAB_LightInfo = GpuLight;
+struct RAB_LightInfo
+{
+    GpuLight light;
+    // M9.3 world light index travels with the loaded light (fixes SpatialResampling.hlsli:301-304 bias-correction loop
+    // where selectedLight is resampled after loop 1 loaded other neighbors)
+    uint lightIndex;
+};
 
 // a light at the surface it was sampled for; RTXDI always scores a sample against that same surface
 struct RAB_LightSample
@@ -448,23 +486,25 @@ static const float kMaxEndOffset = 2.0e-3;
 
 RAB_LightInfo RAB_EmptyLightInfo()
 {
-    RAB_LightInfo light = {};
-    return light;
+    RAB_LightInfo info = {};
+    info.lightIndex = kNoneIndex;
+    return info;
 }
 
 RAB_LightSample RAB_EmptyLightSample()
 {
     RAB_LightSample sample = {};
+    sample.lightIndex = kNoneIndex;
     return sample;
 }
 
 // direct evaluation for infiniteLightBufferRegion entries (strictly LightType.Directional); avoids polymorphic dispatch
-RAB_LightSample sampleDirectionalLight(RAB_LightInfo light)
+RAB_LightSample sampleDirectionalLight(RAB_LightInfo info)
 {
     RAB_LightSample sample = RAB_EmptyLightSample();
-    sample.l = -light.direction;
+    sample.l = -info.light.direction;
     sample.distance = kInfiniteDistance;
-    sample.radiance = light.color * light.intensity;
+    sample.radiance = info.light.color * info.light.intensity;
     return sample;
 }
 
@@ -472,35 +512,49 @@ RAB_LightSample sampleDirectionalLight(RAB_LightInfo light)
 // to 0 (see CheckedBuffer)
 RAB_LightInfo RAB_LoadLightInfo(uint index, bool previousFrame)
 {
-    if (kGameDominantLightsSpec)
-    {
-        gRtxdiBridge.lastLoadedLightIndex = index;
-    }
     if (index >= gRtxdiBridge.lightCount)
     {
         return RAB_EmptyLightInfo();
     }
     const uint64_t rows =
         previousFrame && gRtxdiBridge.prevWorldLights != 0 ? gRtxdiBridge.prevWorldLights : gRtxdiBridge.worldLights;
-    return bdaPtr<GpuLight>(rows)[index];
+    RAB_LightInfo info;
+    info.light = bdaPtr<GpuLight>(rows)[index];
+    info.lightIndex = index;
+    return info;
 }
 
 // a presampled RIS entry's light (lighting.compact_lights); single 32-byte bounds-checked row load
 RAB_LightInfo RAB_LoadCompactLightInfo(uint linearIndex)
 {
-    if (kGameDominantLightsSpec)
-    {
-        gRtxdiBridge.lastLoadedLightIndex = gRtxdiBridge.risBuffer[linearIndex].x & 0x7fffffffu;
-    }
     const CompactLightRow row = gRtxdiBridge.risLightData[linearIndex];
-    return unpackCompactLight(row.first, row.second);
+    RAB_LightInfo info;
+    info.light = unpackCompactLight(row.first, row.second);
+    info.lightIndex = kGameDominantLightsSpec ? (gRtxdiBridge.risBuffer[linearIndex].x & 0x7fffffffu) : kNoneIndex;
+    // M9.3 C-F1-4: capture the exact jittered ReGIR cell (or Power_RIS fallback = -2) drawn by RTXDI_SampleLocalLights
+    if ((gRtxdiBridge.gameFlags & kGameFlagRegirBiasFix) != 0 &&
+        gRtxdiBridge.localLightSamplingMode == ReSTIRDI_LocalLightSamplingMode_REGIR_RIS &&
+        gRtxdiBridge.activeRegirCell == -1)
+    {
+        const ReGIR_CommonParameters regirCommon =
+            bdaPtr<GpuRtxdiConstants>(gRtxdiBridge.rtxdiConstants)->regir.commonParams;
+        if (linearIndex >= regirCommon.risBufferOffset && regirCommon.lightsPerCell > 0u)
+        {
+            gRtxdiBridge.activeRegirCell = int((linearIndex - regirCommon.risBufferOffset) / regirCommon.lightsPerCell);
+        }
+        else
+        {
+            gRtxdiBridge.activeRegirCell = -2;
+        }
+    }
+    return info;
 }
 
 // false: the light keeps no compact form (spot), RTXDI loads its world row instead
-bool RAB_StoreCompactLightInfo(uint linearIndex, RAB_LightInfo light)
+bool RAB_StoreCompactLightInfo(uint linearIndex, RAB_LightInfo info)
 {
     CompactLightRow row;
-    if (!packCompactLight(light, row.first, row.second))
+    if (!packCompactLight(info.light, row.first, row.second))
     {
         return false;
     }
@@ -509,17 +563,17 @@ bool RAB_StoreCompactLightInfo(uint linearIndex, RAB_LightInfo light)
 }
 
 // ReGIR's cell weight of a light for every surface in the sphere; infinite lights take no part in it
-float RAB_GetLightTargetPdfForVolume(RAB_LightInfo light, float3 volumeCenter, float volumeRadius)
+float RAB_GetLightTargetPdfForVolume(RAB_LightInfo info, float3 volumeCenter, float volumeRadius)
 {
-    if (light.type == LightType.Triangle)
+    if (info.light.type == LightType.Triangle)
     {
-        return triangleLightWeightForVolume(asTriangleLight(light), volumeCenter, volumeRadius);
+        return triangleLightWeightForVolume(asTriangleLight(info.light), volumeCenter, volumeRadius);
     }
-    if (light.type == LightType.Directional)
+    if (info.light.type == LightType.Directional)
     {
         return 0.0;
     }
-    return punctualLightWeightForVolume(light, volumeCenter, volumeRadius);
+    return punctualLightWeightForVolume(info.light, volumeCenter, volumeRadius);
 }
 
 // light rows keep their index across frames until a load or unload, which resets history
@@ -529,13 +583,13 @@ int RAB_TranslateLightIndex(uint lightIndex, bool currentToPrevious)
 }
 
 // triangles: the uniform area sample uv maps to; punctual lights are deltas, uv is unused
-RAB_LightSample RAB_SamplePolymorphicLight(RAB_LightInfo light, RAB_Surface surface, float2 uv)
+RAB_LightSample RAB_SamplePolymorphicLight(RAB_LightInfo info, RAB_Surface surface, float2 uv)
 {
     RAB_LightSample sample;
-    sample.lightIndex = kGameDominantLightsSpec ? gRtxdiBridge.lastLoadedLightIndex : kNoneIndex;
-    if (light.type == LightType.Triangle)
+    sample.lightIndex = kGameDominantLightsSpec ? info.lightIndex : kNoneIndex;
+    if (info.light.type == LightType.Triangle)
     {
-        const TriangleLightSample area = sampleTriangleLight(asTriangleLight(light), surface.position, uv);
+        const TriangleLightSample area = sampleTriangleLight(asTriangleLight(info.light), surface.position, uv);
         sample.l = area.l;
         sample.distance = area.distance;
         sample.radiance = area.radiance * area.invSolidAnglePdf;
@@ -543,17 +597,17 @@ RAB_LightSample RAB_SamplePolymorphicLight(RAB_LightInfo light, RAB_Surface surf
         sample.invSolidAnglePdf = area.invSolidAnglePdf;
         return sample;
     }
-    if (light.type == LightType.Directional)
+    if (info.light.type == LightType.Directional)
     {
-        sample = sampleDirectionalLight(light);
+        sample = sampleDirectionalLight(info);
         sample.lightIndex = kNoneIndex;
         return sample;
     }
-    const LightSample evaluated = evalLocalLight(light, surface.position, kHasSpotLightsSpec);
+    const LightSample evaluated = evalLocalLight(info.light, surface.position, kHasSpotLightsSpec);
     sample.l = evaluated.l;
     sample.distance = evaluated.distance;
     sample.radiance = evaluated.radiance;
-    sample.position = light.position;
+    sample.position = info.light.position;
     sample.invSolidAnglePdf = 0.0;
     return sample;
 }
@@ -578,7 +632,9 @@ void RAB_GetLightDirDistance(RAB_Surface surface, RAB_LightSample sample, out fl
 
 // selection pdf of a local light hit by a BRDF ray, the light candidates' MIS weight against it. Presampled modes: its
 // power over the total, as the RTXDI sample (the PDF texel over the top mip's mean times the texel count). Uniform:
-// 1 / count, which the sample would take from the PDF too, biasing the MIS weights of a uniform light candidate
+// 1 / count, which the sample would take from the PDF too, biasing the MIS weights of a uniform light candidate.
+// M9.3 C-F1-4: with kGameFlagRegirBiasFix under ReGIR_RIS, evaluates the exact active ReGIR cell's selection PDF
+// (targetPdf(light, cell) / meanCellWeightSum) so BRDF/light MIS stays active and unbiased on nearby sconces.
 float RAB_EvaluateLocalLightSourcePdf(uint lightIndex)
 {
     if (lightIndex >= gRtxdiBridge.localLightCount)
@@ -588,6 +644,39 @@ float RAB_EvaluateLocalLightSourcePdf(uint lightIndex)
     if (gRtxdiBridge.localLightSamplingMode == ReSTIRDI_LocalLightSamplingMode_UNIFORM)
     {
         return 1.0 / float(gRtxdiBridge.localLightCount);
+    }
+    if ((gRtxdiBridge.gameFlags & kGameFlagRegirBiasFix) != 0 &&
+        gRtxdiBridge.localLightSamplingMode == ReSTIRDI_LocalLightSamplingMode_REGIR_RIS)
+    {
+        GpuRtxdiConstants* constants = bdaPtr<GpuRtxdiConstants>(gRtxdiBridge.rtxdiConstants);
+        int cellIndex = gRtxdiBridge.activeRegirCell;
+        if (cellIndex == -1)
+        {
+            cellIndex = RTXDI_ReGIR_WorldPosToCellIndex(regirParameters(), gRtxdiBridge.brdfSurfacePos);
+        }
+        if (cellIndex >= 0 && uint(cellIndex) < constants->regirCellCount && constants->regirCellWeightSums != 0)
+        {
+            float3 cellCenter;
+            float cellRadius;
+            if (RTXDI_ReGIR_CellIndexToWorldPos(regirParameters(), cellIndex, cellCenter, cellRadius))
+            {
+                cellRadius *= (constants->regir.commonParams.samplingJitter + 1.0);
+                const float cellSum = asfloat(bdaPtr<uint>(constants->regirCellWeightSums)[cellIndex]);
+                const float meanWeightSum = cellSum / max(float(constants->regir.commonParams.lightsPerCell), 1.0);
+                if (meanWeightSum > 0.0)
+                {
+                    const RAB_LightInfo light = RAB_LoadLightInfo(lightIndex, false);
+                    return RAB_GetLightTargetPdfForVolume(light, cellCenter, cellRadius) / meanWeightSum;
+                }
+                return 0.0;
+            }
+        }
+        else if (cellIndex != -2 &&
+                 constants->regir.commonParams.localLightSamplingFallbackMode ==
+                     ReSTIRDI_LocalLightSamplingMode_UNIFORM)
+        {
+            return 1.0 / float(gRtxdiBridge.localLightCount);
+        }
     }
     const Texture2D pdf = lightPdfTexture();
     const float power = pdf.Load(int3(RTXDI_LinearIndexToZCurve(lightIndex), 0)).r;
@@ -624,12 +713,38 @@ float3 shadeLightSample(RAB_Surface surface, RAB_LightSample sample)
            sample.radiance * nDotL;
 }
 
+// Reuses a precomputed per-surface BrdfView across dominant / infinite / winning-RIS shading (M9F SO-4)
+float3 shadeLightSamplePrepared(RAB_Surface surface, BrdfView brdfView, RAB_LightSample sample)
+{
+    if (!RAB_IsSurfaceValid(surface) || !surface.isLit)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    const float nDotL = dot(surface.normal, sample.l);
+    if (nDotL <= 0.0 || dot(surface.geoNormal, sample.l) <= 0.0)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    return evalBrdfPrepared(surface.normal, surface.specularF0, brdfView, sample.l, nDotL) * sample.radiance * nDotL;
+}
+
 float RAB_GetLightSampleTargetPdfForSurface(RAB_LightSample sample, RAB_Surface surface)
 {
+    // M9F SO-9: run cheap surface/hemisphere rejections before dominant-set lookup
+    if (!RAB_IsSurfaceValid(surface) || !surface.isLit)
+    {
+        return 0.0;
+    }
+    const float nDotL = dot(surface.normal, sample.l);
+    if (nDotL <= 0.0 || dot(surface.geoNormal, sample.l) <= 0.0)
+    {
+        return 0.0;
+    }
+    // M9F SO-1 / SO-10: single-surface RIS uses hoisted cachedDomLights; multi-surface passes cache by worldPos
     if (kGameDominantLightsSpec && gRtxdiBridge.dominantLightCount > 0u && sample.lightIndex != kNoneIndex)
     {
         const uint4 domLights =
-            loadDominantLightsForWorldPos(gRtxdiBridge.frameRoot, gRtxdiBridge.camera, surface.position);
+            ENGINE_HOIST_RIS_BRDF ? gRtxdiBridge.cachedDomLights : getDominantLightsForSurface(surface.position);
         if (isLightInDominantSet(domLights, gRtxdiBridge.dominantLightCount, sample.lightIndex))
         {
             return 0.0;
@@ -637,19 +752,12 @@ float RAB_GetLightSampleTargetPdfForSurface(RAB_LightSample sample, RAB_Surface 
     }
     if (ENGINE_HOIST_RIS_BRDF)
     {
-        if (!RAB_IsSurfaceValid(surface) || !surface.isLit)
-        {
-            return 0.0;
-        }
-        const float nDotL = dot(surface.normal, sample.l);
-        if (nDotL <= 0.0 || dot(surface.geoNormal, sample.l) <= 0.0)
-        {
-            return 0.0;
-        }
         return luminance(evalBrdfPrepared(surface.normal, surface.specularF0, gRtxdiBridge.risBrdf, sample.l, nDotL) *
                          sample.radiance * nDotL);
     }
-    return luminance(shadeLightSample(surface, sample));
+    return luminance(evalBrdf(surface.normal, surface.diffuseAlbedo, surface.specularF0, surface.roughness,
+                              surface.viewDir, sample.l) *
+                     sample.radiance * nDotL);
 }
 
 //

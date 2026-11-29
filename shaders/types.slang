@@ -538,12 +538,14 @@ public struct ResolveDgcSequence
     public uint pad1;
 };
 
-// head of the material-bin buffer, followed by kMaterialBinCount tile lists of one entry per render tile each
+// head of the material-bin buffer, followed by kMaterialBinCount tile lists + 1 PSR tile list
 public struct GpuMaterialBins
 {
     public uint tileCount[kMaterialBinCount];
     public uint sequenceCount; // DGC sequenceCountAddress
     public ResolveDgcSequence sequences[kMaterialBinCount];
+    public uint3 psrDispatch; // VkDispatchIndirectCommand for tile-indirect Mirror PSR (M9F SO-3)
+    public uint pad0;
 };
 
 // 16 B, matches src/render/push_data.hpp
@@ -611,7 +613,7 @@ public static const uint kDominantGridX = 16u;
 public static const uint kDominantGridY = 9u;
 public static const uint kDominantGridZ = 16u;
 public static const uint kDominantClusterCount = 2304u;
-public static const uint kDominantCandidateCount = 256u;
+public static const uint kDominantCandidateCount = 512u;
 public static const float kDominantMinDepth = 0.25;
 public static const float kDominantMaxDepth = 256.0;
 

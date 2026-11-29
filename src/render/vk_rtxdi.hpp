@@ -95,7 +95,9 @@ struct GpuRtxdiConstants {
     vk::DeviceAddress diNeighborOffsets;
     // local light candidates at path vertices (RtxdiContext::pathLocalLightSamples)
     uint32_t pathLocalLightSamples;
-    uint32_t pad0;
+    // M9.3 ReGIR cell-aware BRDF source PDF: float[regirCellCount] stored as uint bits (sum of per-slot weightSum)
+    uint32_t regirCellCount;
+    vk::DeviceAddress regirCellWeightSums;
 };
 // GpuRtxdiConstants::giFlags; mirrored in shaders/lighting/rtxdi_constants.slang
 namespace GiFlag
@@ -125,10 +127,12 @@ namespace DiFlag
 } // namespace DiFlag
 static_assert(sizeof(ReGIR_Parameters) == 1296);
 static_assert(sizeof(RTXDI_PTDecorrelationParameters) == 32);
-static_assert(sizeof(GpuRtxdiConstants) == 1912);
+static_assert(sizeof(GpuRtxdiConstants) == 1920);
 static_assert(offsetof(GpuRtxdiConstants, giDecorrelation) == 1856);
 static_assert(offsetof(GpuRtxdiConstants, diNeighborOffsets) == 1896);
 static_assert(offsetof(GpuRtxdiConstants, pathLocalLightSamples) == 1904);
+static_assert(offsetof(GpuRtxdiConstants, regirCellCount) == 1908);
+static_assert(offsetof(GpuRtxdiConstants, regirCellWeightSums) == 1912);
 static_assert(offsetof(GpuRtxdiConstants, reservoirs) == 304);
 static_assert(offsetof(GpuRtxdiConstants, giReservoirBuffer) == 328);
 static_assert(offsetof(GpuRtxdiConstants, giReservoirs) == 376);
@@ -568,6 +572,11 @@ private:
     VmaAllocation risLightDataMemory = nullptr;
     vk::DeviceAddress risLightDataAddress = 0;
     uint32_t risEntryCount = 0;
+    // M9.3 per-cell sum of ReGIR slot weightSums for unbiased cell-aware BRDF MIS (C-F1-4)
+    vk::raii::Buffer regirCellWeightSums = nullptr;
+    VmaAllocation regirCellWeightSumsMemory = nullptr;
+    vk::DeviceAddress regirCellWeightSumsAddress = 0;
+    uint32_t regirCellCount = 0;
     // ReGIR's cells as the shaders read them; only the center changes per frame
     ReGIR_Parameters regirConstants{};
 

@@ -63,10 +63,9 @@ void rtxdiInitialMain(uint3 id : SV_DispatchThreadID)
             sampling.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode_REGIR_RIS;
         }
         // without emissive triangles or an environment light no BRDF ray can hit a light
-        const bool isRegirBiasFix =
-            (root.gameFlags & kGameFlagRegirBiasFix) != 0 &&
-            sampling.localLightSamplingMode == ReSTIRDI_LocalLightSamplingMode_REGIR_RIS;
-        if (!kDiBrdfSamplesSpec || isRegirBiasFix ||
+        // M9.3: when kGameFlagRegirBiasFix is set, RAB_EvaluateLocalLightSourcePdf computes the true ReGIR cell source
+        // PDF (C-F1-4) so BRDF candidates stay active and unbiased under ReGIR_RIS.
+        if (!kDiBrdfSamplesSpec ||
             (gRtxdiBridge.triangleLights.lightCount == 0 &&
              constants.lightBuffer.environmentLightParams.lightPresent == 0))
         {

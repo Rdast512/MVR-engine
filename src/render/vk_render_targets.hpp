@@ -178,6 +178,8 @@ public:
     [[nodiscard]] vk::DeviceAddress materialBinsAddress() const noexcept { return materialBinsDeviceAddress; }
     // TEMPORARY (considerations C-E1-3): a bin's tile list, as passes/classify.slang tileList() places it
     [[nodiscard]] vk::DeviceAddress materialTileListAddress(MaterialBin bin) const noexcept;
+    // M9F SO-3: Mirror PSR tile list appended by passes/resolve.slang resolveStandardMain
+    [[nodiscard]] vk::DeviceAddress psrTileListAddress() const noexcept;
 
 private:
     struct Target
@@ -270,6 +272,7 @@ private:
     bool isReflectionMotionVectorsLayoutPending = false;
     bool isDisocclusionMaskLayoutPending = false;
     bool isDiStagnancyLayoutPending = false;
+    bool isDiStagnancyHistoryValid = false;
     bool isDlssInputAccumulationInitialized = false;
     bool isDlssInputAccumulationClearPending = false;
     // sampled depth for the resolve and debug views

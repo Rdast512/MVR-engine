@@ -92,8 +92,9 @@ void EngineBench::stepField(ObjectStorage& storage)
 
 bool EngineBench::onFrame(const GpuTimer& timer, const MeshletCullStats& cullStats,
                           const RayTracingScene::Stats& rtStats, const RtxdiContext::LightPrepStats& lightPrep,
-                          const Renderer::CpuStats& cpuStats, const GpuGlassCounters& glassCounters,
-                          uint32_t sharcCapacity, const GpuSharcCounters& sharcCounters)
+                          const DominantLights::Stats& dominantStats, const Renderer::CpuStats& cpuStats,
+                          const GpuGlassCounters& glassCounters, uint32_t sharcCapacity,
+                          const GpuSharcCounters& sharcCounters)
 {
     // windows count collected timer frames: a frame whose results were lost leaves no stale sample in a window
     const uint64_t collected = timer.collectedFrameCount();
@@ -111,14 +112,16 @@ bool EngineBench::onFrame(const GpuTimer& timer, const MeshletCullStats& cullSta
     if (windowCount * GpuTimer::kHistorySize < config.measuredFrames) {
         return false;
     }
-    logResults(timer, cullStats, rtStats, lightPrep, cpuStats, glassCounters, sharcCapacity, sharcCounters);
+    logResults(timer, cullStats, rtStats, lightPrep, dominantStats, cpuStats, glassCounters, sharcCapacity,
+               sharcCounters);
     return true;
 }
 
 void EngineBench::logResults(const GpuTimer& timer, const MeshletCullStats& cullStats,
                              const RayTracingScene::Stats& rtStats, const RtxdiContext::LightPrepStats& lightPrep,
-                             const Renderer::CpuStats& cpuStats, const GpuGlassCounters& glassCounters,
-                             uint32_t sharcCapacity, const GpuSharcCounters& sharcCounters) const
+                             const DominantLights::Stats& dominantStats, const Renderer::CpuStats& cpuStats,
+                             const GpuGlassCounters& glassCounters, uint32_t sharcCapacity,
+                             const GpuSharcCounters& sharcCounters) const
 {
     logInfo(std::format("Bench: field side {}{}, {} windows of {} frames after {} warm-up frames", config.fieldSide,
                         config.isFieldMoving ? " (moving)" : "", windowCount, GpuTimer::kHistorySize, kWarmupFrames),
@@ -151,10 +154,11 @@ void EngineBench::logResults(const GpuTimer& timer, const MeshletCullStats& cull
             "Bench");
     // async compute overlaps the frame: last rolling window, not in the total
     logInfo(std::format("  async compute: light prep {:.4f} ms (world {:.4f}, mips {:.4f}, presample {:.4f}), "
+                        "dominant {:.4f} ms (select {:.4f}, assign {:.4f}), "
                         "RT instances {:.4f} ms, PTLAS build {:.4f} ms, {} instances, {} partitions, {} written",
                         lightPrep.totalMs, lightPrep.worldLightsMs, lightPrep.pdfMipsMs, lightPrep.presampleMs,
-                        rtStats.instanceWriteMs, rtStats.tlasBuildMs, rtStats.instances, rtStats.partitions,
-                        rtStats.writtenInstances),
+                        dominantStats.totalMs, dominantStats.selectMs, dominantStats.assignMs, rtStats.instanceWriteMs,
+                        rtStats.tlasBuildMs, rtStats.instances, rtStats.partitions, rtStats.writtenInstances),
             "Bench");
     logInfo(std::format("  CPU frame: drawFrame {:.4f} ms (waits {:.4f}, record {:.4f}, FrameData::write {:.4f}, "
                         "submit {:.4f})",
@@ -166,7 +170,7 @@ void EngineBench::logResults(const GpuTimer& timer, const MeshletCullStats& cull
         const uint64_t gfxStart = timer.lastBeginTick();
         const uint64_t gfxResolveEnd = timer.lastEndTick(GpuTimerScope::Resolve);
         const uint64_t cmpStart = std::min(lightPrep.lastStartTick, rtStats.lastStartTick);
-        const uint64_t cmpEnd = std::max(lightPrep.lastEndTick, rtStats.lastEndTick);
+        const uint64_t cmpEnd = std::max({lightPrep.lastEndTick, dominantStats.lastEndTick, rtStats.lastEndTick});
         const double cmpDurationMs = cmpEnd > cmpStart ? static_cast<double>(cmpEnd - cmpStart) * tickMs : 0.0;
         const double preRayMs = static_cast<double>(gfxResolveEnd - gfxStart) * tickMs;
         const double startOffsetMs = static_cast<double>(static_cast<int64_t>(cmpStart - gfxStart)) * tickMs;

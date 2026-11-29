@@ -175,12 +175,16 @@ int main()
             customBase.glass.maxLayers = 8;
             customBase.nrc.trainingIterations = 3;
             customBase.isJitterEnabled = false;
+            customBase.dlssGuides.isSpecularHitDistanceUsed = true;
+            customBase.sharc.maxQueryBounces = 1;
             const LabConfigParse preserved = parseLabConfig("pipeline=rtxpt", customBase);
             test::check(preserved.config && preserved.config->directMode == DirectMode::StreamingRis &&
                             preserved.config->radianceCache == RadianceCacheMode::Sharc &&
                             preserved.config->glass.maxLayers == 8 &&
-                            preserved.config->nrc.trainingIterations == 3 && !preserved.config->isJitterEnabled,
-                        "pipeline= preserves non-preset base fields (matches SettingsWindow::applyPipelinePreset)");
+                            preserved.config->nrc.trainingIterations == 3 && !preserved.config->isJitterEnabled &&
+                            preserved.config->dlssGuides.isSpecularHitDistanceUsed &&
+                            preserved.config->sharc.maxQueryBounces == 1,
+                        "1.0 pipeline= preserves non-preset base fields, dlssGuides, and sharc settings");
         }
         test::check(std::string_view(kLegacyIndirectModes[0].id) == "nrc-restir-gi" &&
                         std::string_view(kLegacyIndirectModes[1].id) == "nrc" &&

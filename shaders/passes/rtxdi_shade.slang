@@ -48,8 +48,12 @@ float smoothDiStagnancy(GpuFrameRoot root, GpuTargets targets, uint2 pixel, floa
                 const int2 p = center + int2(dx * 2, dy * 2);
                 if (all(p >= 0) && all(p < int2(targets.renderSize)))
                 {
-                    sum += tex2D(targets.diStagnancyPrevious).Load(int3(p, 0)).r;
-                    weight += 1.0;
+                    const float prevVal = tex2D(targets.diStagnancyPrevious).Load(int3(p, 0)).r;
+                    if (isfinite(prevVal))
+                    {
+                        sum += prevVal;
+                        weight += 1.0;
+                    }
                 }
             }
         }
@@ -69,14 +73,19 @@ void rtxdiShadeMain(uint3 id : SV_DispatchThreadID)
     const GpuFrameRoot root = bdaPtr<GpuFrameRoot>(push.frameRoot)[0];
     rtxdiBridgeInit(root);
     const uint2 pixel = id.xy;
+    const GpuTargets targets = loadTargets(root);
     // RenderTargets::kDirectRadianceFormat
-    const uint output = bdaPtr<GpuTargets>(root.targets)[0].directRadianceStorage;
+    const uint output = targets.directRadianceStorage;
     // uniform: with no lights the host skips rtxdi_initial, and this pass only clears
     if (gRtxdiBridge.lightCount == 0)
     {
         if (all(pixel < gRtxdiBridge.renderSize))
         {
             storageTex2D<float4, kImageFormatRgba16f>(output)[pixel] = float4(0.0, 0.0, 0.0, 1.0);
+            if (kGameDiDecorrelationSpec && targets.diStagnancyStorage != kNoneIndex)
+            {
+                storageTex2D<float, kImageFormatR16f>(targets.diStagnancyStorage)[pixel] = 0.0;
+            }
         }
         return;
     }
@@ -137,30 +146,37 @@ void rtxdiShadeMain(uint3 id : SV_DispatchThreadID)
     RTXDI_DIReservoir shadedReservoir = reservoir;
     RAB_LightSample shadedSelectedSample = selectedSample;
     bool isDecorrSwapped = false;
-    if (kGameDiDecorrelationSpec && isLitSurface && hasRisLightCandidates(constants, isInfiniteExact))
+    if (kGameDiDecorrelationSpec)
     {
-        const GpuTargets targets = loadTargets(root);
-        const float maxHist = max(float(constants.temporalResampling.maxHistoryLength), 1.0);
-        const float rawStag = RTXDI_IsValidDIReservoir(reservoir) ? saturate(float(reservoir.M) / maxHist) : 0.0;
-        const float smoothedStag = smoothDiStagnancy(root, targets, pixel, rawStag);
-        const float swapProb = clamp(gameDiDecorrelationFactor(root) * smoothedStag * smoothedStag, 0.0, 0.75);
-        float swapU;
-        if (kGameStbnSpec && gRtxdiBridge.stbnTexture != kNoneIndex)
+        if (isLitSurface && hasRisLightCandidates(constants, isInfiniteExact))
         {
-            swapU = sampleStbn1(gRtxdiBridge.stbnTexture, pixel, constants.runtime.frameIndex, 9u);
+            const float maxHist = max(float(constants.temporalResampling.maxHistoryLength), 1.0);
+            const float rawStag = RTXDI_IsValidDIReservoir(reservoir) ? saturate(float(reservoir.M) / maxHist) : 0.0;
+            const float smoothedStag = smoothDiStagnancy(root, targets, pixel, rawStag);
+            const float swapProb = clamp(gameDiDecorrelationFactor(root) * smoothedStag * smoothedStag, 0.0, 0.75);
+            float swapU;
+            if (kGameStbnSpec && gRtxdiBridge.stbnTexture != kNoneIndex)
+            {
+                swapU = sampleStbn1(gRtxdiBridge.stbnTexture, pixel, constants.runtime.frameIndex, 9u);
+            }
+            else
+            {
+                RTXDI_RandomSamplerState decRng =
+                    RTXDI_InitRandomSampler(pixel, constants.runtime.frameIndex, 55u);
+                swapU = RTXDI_GetNextRandom(decRng);
+            }
+            if (swapU < swapProb)
+            {
+                shadedReservoir = RTXDI_LoadDIReservoir(constants.reservoirBuffer, reservoirPosition,
+                                                        kDiInitialCopyBufferIndex);
+                shadedSelectedSample = RAB_EmptyLightSample();
+                isDecorrSwapped = true;
+            }
         }
-        else
+        else if (targets.diStagnancyStorage != kNoneIndex)
         {
-            RTXDI_RandomSamplerState decRng =
-                RTXDI_InitRandomSampler(pixel, constants.runtime.frameIndex, 55u);
-            swapU = RTXDI_GetNextRandom(decRng);
-        }
-        if (swapU < swapProb)
-        {
-            shadedReservoir = RTXDI_LoadDIReservoir(constants.reservoirBuffer, reservoirPosition,
-                                                    kDiInitialCopyBufferIndex);
-            shadedSelectedSample = RAB_EmptyLightSample();
-            isDecorrSwapped = true;
+            // Initialize every in-bounds pixel (sky / unlit / no-RIS) so 3x3 neighbor taps never read uninitialized R16F
+            storageTex2D<float, kImageFormatR16f>(targets.diStagnancyStorage)[pixel] = 0.0;
         }
     }
     if (RTXDI_IsValidDIReservoir(shadedReservoir))

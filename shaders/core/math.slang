@@ -10,6 +10,35 @@ public float luminance(float3 color)
     return dot(color, float3(0.2126, 0.7152, 0.0722));
 }
 
+// exposure-relative soft-knee luminance roll-off: identity below threshold, C1 at threshold, bounded by 2 * threshold
+public float softKneeLuminance(float lum, float threshold)
+{
+    if (!(lum > threshold))
+    {
+        return lum;
+    }
+    if (!isfinite(lum))
+    {
+        return 2.0 * threshold;
+    }
+    const float delta = lum - threshold;
+    return threshold + delta / (1.0 + delta / threshold);
+}
+
+public float3 softKneeClampRadiance(float3 radiance, float threshold)
+{
+    const float lum = luminance(radiance);
+    if (!(lum > threshold))
+    {
+        return radiance;
+    }
+    if (!isfinite(lum))
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    return radiance * (softKneeLuminance(lum, threshold) / lum);
+}
+
 // duff et al. 2017: continuous except at n.z = 0, no singular pole
 public void buildOrthonormalBasis(float3 n, out float3 t, out float3 b)
 {

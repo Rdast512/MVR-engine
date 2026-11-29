@@ -354,10 +354,41 @@ const vk::raii::ShaderEXT& ShaderObjects::getNrcUpdateShader(bool hasGlassShadow
 }
 
 const vk::raii::ShaderEXT& ShaderObjects::getSharcUpdateShader(bool hasGlassShadow, uint32_t samplingMode,
-                                                               bool isPathInfiniteExact, bool hasSpotLights) const
+                                                               bool isPathInfiniteExact, bool hasSpotLights,
+                                                               uint32_t sharcOptions) const
 {
-    return getPathSpecialized(device, frameShaders.sharcUpdate, hasGlassShadow, samplingMode, isPathInfiniteExact,
-                              hasSpotLights);
+    struct SharcUpdateSpecData
+    {
+        vk::Bool32 debugRays = kDebugRays ? vk::True : vk::False;
+        vk::Bool32 glassShadow = vk::True;
+        uint32_t samplingMode = 3u;
+        uint32_t pathInfiniteExact = 2u;
+        vk::Bool32 hasSpotLights = vk::True;
+        uint32_t gameSharcOptions = 0u;
+    };
+    constexpr std::array<vk::SpecializationMapEntry, 6> kEntries = {{
+        {.constantID = 1, .offset = offsetof(SharcUpdateSpecData, debugRays), .size = sizeof(vk::Bool32)},
+        {.constantID = 7, .offset = offsetof(SharcUpdateSpecData, glassShadow), .size = sizeof(vk::Bool32)},
+        {.constantID = 8, .offset = offsetof(SharcUpdateSpecData, samplingMode), .size = sizeof(uint32_t)},
+        {.constantID = 14, .offset = offsetof(SharcUpdateSpecData, pathInfiniteExact), .size = sizeof(uint32_t)},
+        {.constantID = 21, .offset = offsetof(SharcUpdateSpecData, hasSpotLights), .size = sizeof(vk::Bool32)},
+        {.constantID = 28, .offset = offsetof(SharcUpdateSpecData, gameSharcOptions), .size = sizeof(uint32_t)},
+    }};
+    const SharcUpdateSpecData data{
+        .debugRays = kDebugRays ? vk::True : vk::False,
+        .glassShadow = hasGlassShadow ? vk::True : vk::False,
+        .samplingMode = samplingMode,
+        .pathInfiniteExact = isPathInfiniteExact ? 1u : 0u,
+        .hasSpotLights = hasSpotLights ? vk::True : vk::False,
+        .gameSharcOptions = sharcOptions,
+    };
+    const uint64_t key = (hasGlassShadow ? 1ull : 0ull) | ((static_cast<uint64_t>(samplingMode) & 0x3ull) << 1) |
+        (isPathInfiniteExact ? 1ull << 3 : 0ull) | (hasSpotLights ? 1ull << 4 : 0ull) |
+        ((static_cast<uint64_t>(sharcOptions) & 0x3ull) << 5);
+    return getOrCreateSpecialized(device, frameShaders.sharcUpdate, key,
+                                  std::format("G{}_M{}_I{}_Sp{}_So{}", hasGlassShadow ? 1 : 0, samplingMode,
+                                              isPathInfiniteExact ? 1 : 0, hasSpotLights ? 1 : 0, sharcOptions),
+                                  kEntries, &data, sizeof(data));
 }
 
 const vk::raii::ShaderEXT& ShaderObjects::getGiTemporalShader(uint32_t biasCorrectionMode, bool hasBoilingFilter,

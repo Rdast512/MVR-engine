@@ -1,5 +1,6 @@
 import types;
 import core.binding;
+import core.dominant_lights;
 import core.frame;
 import core.math;
 import geometry.surface;
@@ -109,8 +110,8 @@ float computeDisocclusion(GpuFrameRoot root, GpuTargets targets, uint2 pixel, fl
     return 1.0;
 }
 
-// covered pixel; isUnlit is a constant per entry
-void resolveSurface(GpuFrameRoot root, GpuTargets targets, uint2 pixel, bool isUnlit)
+// covered pixel; isUnlit is a constant per entry. Returns true when pixel qualifies for Mirror PSR (M9F SO-3)
+bool resolveSurface(GpuFrameRoot root, GpuTargets targets, uint2 pixel, bool isUnlit)
 {
     const GpuCameraData camera = loadCamera(root);
     const float2 targetSize = float2(targets.renderSize);
@@ -151,6 +152,20 @@ void resolveSurface(GpuFrameRoot root, GpuTargets targets, uint2 pixel, bool isU
         storageTex2D<float, kImageFormatR16f>(targets.disocclusionMaskStorage)[pixel] =
             computeDisocclusion(root, targets, pixel, currentClip.w, surface.geoNormal, motion);
     }
+    if (!isUnlit && (root.gameFlags & kGameFlagPsr) != 0)
+    {
+        // Match psr.slang's quantized surfaceGuide test bit-for-bit so no mirror tile is missed
+        const uint matCode = surfaceGuide.w >> 24u;
+        if (matCode != 0u)
+        {
+            const float qRough = float(matCode - 1u) * (1.0 / 254.0);
+            const float3 qF0 = float3(float(surfaceGuide.w & 0xffu), float((surfaceGuide.w >> 8u) & 0xffu),
+                                      float((surfaceGuide.w >> 16u) & 0xffu)) *
+                               (1.0 / 255.0);
+            return qRough <= gamePsrRoughnessThreshold(root) && max(qF0.r, max(qF0.g, qF0.b)) > 0.04;
+        }
+    }
+    return false;
 }
 
 // the pixel of this thread in its group's tile; false outside the target or on another bin's pixel, so every pixel is
@@ -162,6 +177,8 @@ bool binPixel(GpuTargets targets, uint bin, uint3 groupId, uint3 threadId, out u
     return all(pixel < targets.renderSize) &&
            uintTex2D(targets.binIdsSampled).Load(int3(pixel, 0)) == bin;
 }
+
+groupshared uint tileHasPsr;
 
 [shader("compute")]
 [numthreads(kMaterialTileSize, kMaterialTileSize, 1)]
@@ -178,14 +195,42 @@ void resolveBackgroundMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_Group
 
 [shader("compute")]
 [numthreads(kMaterialTileSize, kMaterialTileSize, 1)]
-void resolveStandardMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
+void resolveStandardMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID, uint index : SV_GroupIndex)
 {
     const GpuFrameRoot root = bdaPtr<GpuFrameRoot>(push.frameRoot)[0];
     const GpuTargets targets = loadTargets(root);
+    const bool trackPsr = (root.gameFlags & kGameFlagPsr) != 0;
+    if (trackPsr)
+    {
+        if (index == 0u)
+        {
+            tileHasPsr = 0u;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
     uint2 pixel;
+    bool isMirror = false;
     if (binPixel(targets, kMaterialBinStandard, groupId, threadId, pixel))
     {
-        resolveSurface(root, targets, pixel, false);
+        isMirror = resolveSurface(root, targets, pixel, false);
+    }
+    if (trackPsr)
+    {
+        if (WaveActiveAnyTrue(isMirror) && WaveIsFirstLane())
+        {
+            InterlockedOr(tileHasPsr, 1u);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (index == 0u && tileHasPsr != 0u)
+        {
+            GpuMaterialBins* bins = bdaPtr<GpuMaterialBins>(root.materialBins);
+            const uint2 tiles = (targets.renderSize + kMaterialTileSize - 1u) / kMaterialTileSize;
+            const uint tileCap = tiles.x * tiles.y;
+            uint* psrTileList = (uint*)(bins + 1) + kMaterialBinCount * tileCap;
+            uint slot;
+            InterlockedAdd(bins.psrDispatch.x, 1u, slot);
+            psrTileList[slot] = bdaPtr<uint>(push.tileList)[groupId.x];
+        }
     }
 }
 

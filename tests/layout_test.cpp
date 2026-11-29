@@ -446,6 +446,8 @@ namespace
             LAYOUT_FIELD(GpuMaterialBins, tileCount),
             LAYOUT_FIELD(GpuMaterialBins, sequenceCount),
             LAYOUT_FIELD(GpuMaterialBins, sequences),
+            LAYOUT_FIELD(GpuMaterialBins, psrDispatch),
+            LAYOUT_FIELD(GpuMaterialBins, pad0),
         }},
         {"ExposurePushData", sizeof(ExposurePushData), {
             LAYOUT_FIELD(ExposurePushData, frameRoot),
@@ -683,7 +685,8 @@ namespace
         LAYOUT_FIELD(GpuRtxdiConstants, diFlags),
         LAYOUT_FIELD(GpuRtxdiConstants, diNeighborOffsets),
         LAYOUT_FIELD(GpuRtxdiConstants, pathLocalLightSamples),
-        LAYOUT_FIELD(GpuRtxdiConstants, pad0),
+        LAYOUT_FIELD(GpuRtxdiConstants, regirCellCount),
+        LAYOUT_FIELD(GpuRtxdiConstants, regirCellWeightSums),
     }};
 
     // textual mirror next to the NRC SDK's NrcConstants

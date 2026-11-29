@@ -42,16 +42,17 @@ public:
     // once per frame; true once the results are logged. The cull, glass and SHaRC counters logged are the last frame's
     [[nodiscard]] bool onFrame(const GpuTimer& timer, const MeshletCullStats& cullStats,
                                const RayTracingScene::Stats& rtStats, const RtxdiContext::LightPrepStats& lightPrep,
-                               const Renderer::CpuStats& cpuStats, const GpuGlassCounters& glassCounters,
-                               uint32_t sharcCapacity = 0, const GpuSharcCounters& sharcCounters = {});
+                               const DominantLights::Stats& dominantStats, const Renderer::CpuStats& cpuStats,
+                               const GpuGlassCounters& glassCounters, uint32_t sharcCapacity = 0,
+                               const GpuSharcCounters& sharcCounters = {});
 
 private:
     // shader object warm-up and GPU clock ramp
     static constexpr uint32_t kWarmupFrames = 2 * GpuTimer::kHistorySize;
 
     void logResults(const GpuTimer& timer, const MeshletCullStats& cullStats, const RayTracingScene::Stats& rtStats,
-                    const RtxdiContext::LightPrepStats& lightPrep, const Renderer::CpuStats& cpuStats,
-                    const GpuGlassCounters& glassCounters, uint32_t sharcCapacity,
+                    const RtxdiContext::LightPrepStats& lightPrep, const DominantLights::Stats& dominantStats,
+                    const Renderer::CpuStats& cpuStats, const GpuGlassCounters& glassCounters, uint32_t sharcCapacity,
                     const GpuSharcCounters& sharcCounters) const;
 
     Config config;

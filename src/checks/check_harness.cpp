@@ -342,7 +342,8 @@ bool CheckHarness::endFrame()
     if (r.bench) {
         const SharcCache& sharc = renderer.getSharc();
         quit = r.bench->onFrame(renderer.getGpuTimer(), renderer.getCulling().getStats(), renderer.getRayTracingStats(),
-                                renderer.getLightPrepStats(), renderer.getCpuStats(), renderer.getGlassCounters(),
+                                renderer.getLightPrepStats(), renderer.getDominantLightStats(), renderer.getCpuStats(),
+                                renderer.getGlassCounters(),
                                 sharc.isActiveThisFrame() ? sharc.getAllocatedCapacity() : 0u,
                                 sharc.getLastCounters()) ||
             quit;

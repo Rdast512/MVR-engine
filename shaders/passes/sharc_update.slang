@@ -15,6 +15,21 @@ import raytracing.trace;
 // SHARC_UPDATE=1 (CMakeLists.txt)
 #include "gi/sharc_bridge.slang"
 
+// M9.4 SHaRC options specialization (bit 1: symmetric thin-wall normal offset matching indirect.slang)
+[vk::constant_id(28)] const uint kGameSharcOptionsSpec = 0u;
+
+static const float kSharcAntiLeakMaxOffset = 0.05;
+
+float3 applySharcUpdateAntiLeak(SharcUpdateParams sharcParams, float3 worldPos, float3 geoNormal)
+{
+    if ((kGameSharcOptionsSpec & 2u) != 0u)
+    {
+        const float vox = sharcUpdateVoxelSizeAt(sharcParams, worldPos);
+        return worldPos + geoNormal * min(vox * 0.25, kSharcAntiLeakMaxOffset);
+    }
+    return worldPos;
+}
+
 // SHaRC sparse update pass (M8.4, spec/m8/m8_4_sharc_cache.md §4.1): 1/(downscale^2) jittered G-buffer pixels trace
 // inline compute rayQueryEXT paths keeping SharcUpdatePath in registers (0 B path-state buffer vs RTXPT's 33-133 MiB).
 // Emissive is always kept separate from cached radiance so vertex 0 never double-counts sampled light triangles.
@@ -98,8 +113,9 @@ void sharcUpdateMain(uint3 id : SV_DispatchThreadID)
             sharc.fireflyClamp);
 
         // Vertex 0 has no predecessor in sharcState, so separate emissive has nothing to back-propagate to
+        const float3 updatePos0 = applySharcUpdateAntiLeak(sharcParams, primary.position, primary.geoNormal);
         const SharcUpdateHitData hitData0 = sharcMakeUpdateHitData(
-            sharc, primary.position, primary.geoNormal, primary.diffuseAlbedo, primary.specularF0,
+            sharc, updatePos0, primary.geoNormal, primary.diffuseAlbedo, primary.specularF0,
             float3(0.0, 0.0, 0.0));
         bool hitOverflow = false;
         const bool trackOverflow = sharc.counters != 0;
@@ -146,8 +162,9 @@ void sharcUpdateMain(uint3 id : SV_DispatchThreadID)
                           sharc.updateLocalLightSamples),
             sharc.fireflyClamp);
 
+        const float3 updatePos = applySharcUpdateAntiLeak(sharcParams, vertex.surface.position, vertex.surface.geoNormal);
         const SharcUpdateHitData hitData = sharcMakeUpdateHitData(
-            sharc, vertex.surface.position, vertex.surface.geoNormal, vertex.surface.diffuseAlbedo,
+            sharc, updatePos, vertex.surface.geoNormal, vertex.surface.diffuseAlbedo,
             vertex.surface.specularF0, vertex.emissive);
         bool hitOverflow = false;
         if (!sharcUpdateHit(sharcParams, sharcState, hitData, direct, RTXDI_GetNextRandom(pathRng), trackOverflow,

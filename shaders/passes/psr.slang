@@ -8,24 +8,22 @@ import geometry.surface;
 import material.pbr;
 import raytracing.trace;
 
-// M9.2 Wave-early-out Primary Surface Replacement (PSR) reflection guide pass (spec/m9/README.md §4 M9.2).
-// Runs after indirect/glass on smooth mirror-like surfaces (roughness <= psrRoughnessThreshold and F0 > 0.04).
-// Traces up to 2 pure reflection bounces along reflect(-V, N) and writes exact virtual-image reflection motion
-// vectors (pInMotionVectorsReflections) and specular hit distance (pInSpecularHitDistance) so DLSS-RR tracks
-// reflected geometry cleanly under camera motion without smearing or edge boiling.
-// Non-mirror waves exit immediately after 1 uint4 surface-guide load (< 0.02 ms overhead on diffuse tiles).
+// M9.2 / M9F SO-3: Tile-indirect Primary Surface Replacement (PSR) reflection guide pass.
+// Runs before glass on smooth mirror-like surfaces (roughness <= psrRoughnessThreshold and F0 > 0.04).
+// Dispatched via vkCmdDispatchIndirect over exact mirror tiles populated by resolveStandardMain (0.00 ms on
+// mirror-free scenes). Traces up to 2 pure reflection bounces along reflect(-V, N) and writes exact virtual-image
+// reflection motion vectors (pInMotionVectorsReflections) and specular hit distance (pInSpecularHitDistance).
 
-static const uint kPsrTile = 8;
-
-[[vk::push_constant]] ConstantBuffer<FramePushData> push;
+[[vk::push_constant]] ConstantBuffer<ResolvePushData> push;
 
 [shader("compute")]
-[numthreads(kPsrTile, kPsrTile, 1)]
-void psrMain(uint3 id : SV_DispatchThreadID)
+[numthreads(kMaterialTileSize, kMaterialTileSize, 1)]
+void psrMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
 {
     const GpuFrameRoot root = bdaPtr<GpuFrameRoot>(push.frameRoot)[0];
     const GpuTargets targets = loadTargets(root);
-    const uint2 pixel = id.xy;
+    const uint tile = bdaPtr<uint>(push.tileList)[groupId.x];
+    const uint2 pixel = uint2(tile & 0xffffu, tile >> 16) * kMaterialTileSize + threadId.xy;
     const bool inBounds = all(pixel < targets.renderSize);
     const bool hasOutputs = targets.reflectionMotionVectorsStorage != kNoneIndex ||
                             targets.specularHitDistanceStorage != kNoneIndex;
@@ -152,9 +150,9 @@ void psrMain(uint3 id : SV_DispatchThreadID)
             }
             else
             {
-                // Sky reflection: infinite direction motion
-                const float4 curClip = mul(camera.viewProj, float4(curDir, 0.0));
-                const float4 prevClip = mul(camera.prevViewProj, float4(curDir, 0.0));
+                // Sky reflection: virtual image of a point at infinity lies along -viewDir (w = 0)
+                const float4 curClip = mul(camera.viewProj, float4(-viewDir, 0.0));
+                const float4 prevClip = mul(camera.prevViewProj, float4(-viewDir, 0.0));
                 if (curClip.w > 0.0 && prevClip.w > 0.0)
                 {
                     reflMv = (prevClip.xy / prevClip.w - curClip.xy / curClip.w) * 0.5 * targetSize;
