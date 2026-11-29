@@ -231,19 +231,30 @@ void RtxdiContext::destroyReservoirs()
     releaseGiReservoirs();
 }
 
-void RtxdiContext::ensureDiReservoirs()
+void RtxdiContext::ensureDiReservoirs(bool needsInitialCopy, uint64_t lastSubmittedFrame)
 {
-    if (reservoirs != nullptr) {
+    const uint32_t neededBuffers = rtxdi::c_NumReSTIRDIReservoirBuffers + (needsInitialCopy ? 1u : 0u);
+    if (reservoirs != nullptr && allocatedDiBufferCount == neededBuffers) {
         return;
     }
+    if (reservoirs != nullptr) {
+        if (lastSubmittedFrame > 0) {
+            const vk::SemaphoreWaitInfo waitInfo{
+                .semaphoreCount = 1, .pSemaphores = &*frameSync.rayTimeline, .pValues = &lastSubmittedFrame};
+            while (vk::Result::eTimeout == device.vkdevice.waitSemaphores(waitInfo, UINT64_MAX))
+                ;
+        }
+        releaseDiReservoirs();
+    }
     const RTXDI_ReservoirBufferParameters params = restirDi().GetReservoirBufferParameters();
-    reservoirCount = params.reservoirArrayPitch * rtxdi::c_NumReSTIRDIReservoirBuffers;
+    reservoirCount = params.reservoirArrayPitch * neededBuffers;
+    allocatedDiBufferCount = neededBuffers;
     const vk::DeviceSize bytes = static_cast<vk::DeviceSize>(reservoirCount) * sizeof(RTXDI_PackedDIReservoir);
     createBuffer(bytes, vk::BufferUsageFlagBits2::eStorageBuffer | vk::BufferUsageFlagBits2::eShaderDeviceAddress,
                  vk::MemoryPropertyFlagBits::eDeviceLocal, reservoirs, reservoirMemory, allocator.allocator,
                  device.vkdevice, device.queueFamilyIndices, "RtxdiReservoirs");
     reservoirAddress = device.vkdevice.getBufferAddress({.buffer = *reservoirs});
-    logInfo(std::format("ReSTIR DI reservoirs: {} buffers of {} ({:.1f} MiB)", rtxdi::c_NumReSTIRDIReservoirBuffers,
+    logInfo(std::format("ReSTIR DI reservoirs: {} buffers of {} ({:.1f} MiB)", neededBuffers,
                         params.reservoirArrayPitch, static_cast<double>(bytes) / (1024.0 * 1024.0)),
             "Rtxdi");
 }
@@ -256,6 +267,7 @@ void RtxdiContext::releaseDiReservoirs()
     destroyVmaBuffer(allocator.allocator, reservoirs, reservoirMemory);
     reservoirAddress = 0;
     reservoirCount = 0;
+    allocatedDiBufferCount = 0;
     logInfo("ReSTIR DI reservoirs retired", "Rtxdi");
 }
 
@@ -873,7 +885,8 @@ void RtxdiContext::configureGi(bool isGiReuse)
 }
 
 void RtxdiContext::prepareFrame(uint32_t frameSlot, uint32_t frameIndex, bool isGiActive,
-                                const glm::vec3& cameraPosition, uint64_t lastSubmittedFrame)
+                                const glm::vec3& cameraPosition, uint64_t lastSubmittedFrame,
+                                bool needsDiInitialCopy)
 {
     collectLightPrepResults(frameSlot);
     rtxdi::ReSTIRDIContext& context = restirDi();
@@ -901,7 +914,7 @@ void RtxdiContext::prepareFrame(uint32_t frameSlot, uint32_t frameIndex, bool is
     // frame can reference them (zero waitIdle)
     const bool needsDiReservoirs = directMode == DirectMode::RestirDi;
     if (needsDiReservoirs) {
-        ensureDiReservoirs();
+        ensureDiReservoirs(needsDiInitialCopy, lastSubmittedFrame);
         lastDiReservoirsFrame = frameIndex;
     } else if (reservoirs != nullptr && frameIndex >= lastDiReservoirsFrame + MAX_FRAMES_IN_FLIGHT) {
         releaseDiReservoirs();

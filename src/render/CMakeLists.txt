@@ -1,6 +1,8 @@
 set(RENDER_SOURCES
+    vk_blue_noise.cpp
     vk_dgc.cpp
     vk_dlss.cpp
+    vk_dominant_lights.cpp
     vk_driver_heap.cpp
         vk_post.cpp
     vk_gpu_timer.cpp

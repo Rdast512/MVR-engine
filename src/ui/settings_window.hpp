@@ -37,6 +37,10 @@ private:
         RtxptAnalog,
         RtxdiAnalog,
         RtxgiAnalog,
+        GameBalancedNrc,
+        GamePureVulkanSharc,
+        GameRestir,
+        GameCleanestUltra,
         NvidiaFast,
         NvidiaMedium,
         NvidiaUnbiased,
@@ -62,6 +66,7 @@ private:
 
     void drawCompareWith();
     void drawPipeline();
+    void drawGameMode();
     void drawScene();
     void drawGeneralRendering();
     void drawStaticContext();

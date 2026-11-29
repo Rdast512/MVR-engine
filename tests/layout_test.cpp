@@ -391,6 +391,13 @@ namespace
             LAYOUT_FIELD(LightPdfMipsPushData, levelCount),
             LAYOUT_FIELD(LightPdfMipsPushData, dstSide),
         }},
+        {"DominantLightsPushData", sizeof(DominantLightsPushData), {
+            LAYOUT_FIELD(DominantLightsPushData, frameRoot),
+            LAYOUT_FIELD(DominantLightsPushData, candidates),
+            LAYOUT_FIELD(DominantLightsPushData, grid),
+            LAYOUT_FIELD(DominantLightsPushData, dominantCount),
+            LAYOUT_FIELD(DominantLightsPushData, pad0),
+        }},
         {"RtInstancesPushData", sizeof(RtInstancesPushData), {
             LAYOUT_FIELD(RtInstancesPushData, frameRoot),
             LAYOUT_FIELD(RtInstancesPushData, buildRows),
@@ -563,6 +570,12 @@ namespace
             LAYOUT_FIELD(GpuTargets, specularHitDistanceStorage),
             LAYOUT_FIELD(GpuTargets, dlssInputAccumulationStorage),
             LAYOUT_FIELD(GpuTargets, rawIndirectWeightStorage),
+            LAYOUT_FIELD(GpuTargets, stbnTexture),
+            LAYOUT_FIELD(GpuTargets, diffuseHitDistanceStorage),
+            LAYOUT_FIELD(GpuTargets, reflectionMotionVectorsStorage),
+            LAYOUT_FIELD(GpuTargets, disocclusionMaskStorage),
+            LAYOUT_FIELD(GpuTargets, diStagnancyStorage),
+            LAYOUT_FIELD(GpuTargets, diStagnancyPrevious),
         }},
         {"GpuExposureReadback", sizeof(GpuExposureReadback), {
             LAYOUT_FIELD(GpuExposureReadback, exposure),
@@ -625,6 +638,9 @@ namespace
             LAYOUT_FIELD(GpuFrameRoot, preDenoiserClamp),
             LAYOUT_FIELD(GpuFrameRoot, inputHistoryWeight),
             LAYOUT_FIELD(GpuFrameRoot, sharcConstants),
+            LAYOUT_FIELD(GpuFrameRoot, gameFlags),
+            LAYOUT_FIELD(GpuFrameRoot, gameParams),
+            LAYOUT_FIELD(GpuFrameRoot, dominantLightGrid),
         }},
     };
 

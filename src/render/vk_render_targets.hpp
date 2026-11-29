@@ -46,6 +46,11 @@ public:
     static constexpr vk::Format kAccumulatedFormat = vk::Format::eR32G32B32A32Sfloat;
     // M8.3 Raw 1-Bounce PT + NRC primary-weight + x2 traced luminance scratch (8 B/px, lazy)
     static constexpr vk::Format kRawIndirectWeightFormat = vk::Format::eR16G16B16A16Sfloat;
+    // M9.1 / M9.2 lazy Game Mode & DLSS-RR guide formats
+    static constexpr vk::Format kDiffuseHitDistanceFormat = vk::Format::eR16Sfloat;
+    static constexpr vk::Format kReflectionMotionVectorsFormat = vk::Format::eR16G16Sfloat;
+    static constexpr vk::Format kDisocclusionMaskFormat = vk::Format::eR16Sfloat;
+    static constexpr vk::Format kDiStagnancyFormat = vk::Format::eR16Sfloat;
 
     // an image with the view NGX needs; the descriptor heap does not keep views
     struct ImageRef
@@ -75,7 +80,9 @@ public:
     // DLSS-RR output instead of the display image; optional lab/guide storage views stay kNoneIndex when unused
     void prepareFrame(uint32_t frameSlot, uint32_t frameNumber, bool isUpscaledPresented,
                       bool isSpecularHitDistanceWritten = false, bool isDlssInputAccumulated = false,
-                      bool isRawIndirectWeightWritten = false);
+                      bool isRawIndirectWeightWritten = false, uint32_t stbnTextureIndex = kNoneIndex,
+                      bool isDiffuseHitDistanceWritten = false, bool isReflectionMotionVectorsWritten = false,
+                      bool isDisocclusionMaskWritten = false, bool isDiStagnancyWritten = false);
 
     // depth, vis buffer, guides and every culling size: the DLSS render resolution
     [[nodiscard]] vk::Extent2D getExtent() const noexcept { return extent; }
@@ -86,6 +93,18 @@ public:
     [[nodiscard]] ImageRef specularHitDistance() const
     {
         return imageRef(specularHitDistanceTarget, kSpecularHitDistanceFormat);
+    }
+    [[nodiscard]] ImageRef diffuseHitDistance() const
+    {
+        return imageRef(diffuseHitDistanceTarget, kDiffuseHitDistanceFormat);
+    }
+    [[nodiscard]] ImageRef reflectionMotionVectors() const
+    {
+        return imageRef(reflectionMotionVectorsTarget, kReflectionMotionVectorsFormat);
+    }
+    [[nodiscard]] ImageRef disocclusionMask() const
+    {
+        return imageRef(disocclusionMaskTarget, kDisocclusionMaskFormat);
     }
     // DLSS-RR's albedo guide blended with the glass layers (m8 I13 §4 variant b): DiffuseAlbedo or SpecAlbedo, written
     // by passes/glass.slang; the shared guides stay the surface's, since RTXDI reads them again next frame
@@ -124,6 +143,22 @@ public:
     void ensureRawIndirectWeight();
     void releaseRawIndirectWeight();
     [[nodiscard]] bool hasRawIndirectWeight() const noexcept { return rawIndirectWeight.image != nullptr; }
+    // M9.1 / M9.2 lazy Game Mode & DLSS-RR guide targets
+    void ensureDiffuseHitDistance();
+    void releaseDiffuseHitDistance();
+    [[nodiscard]] bool hasDiffuseHitDistance() const noexcept { return diffuseHitDistanceTarget.image != nullptr; }
+    void ensureReflectionMotionVectors();
+    void releaseReflectionMotionVectors();
+    [[nodiscard]] bool hasReflectionMotionVectors() const noexcept
+    {
+        return reflectionMotionVectorsTarget.image != nullptr;
+    }
+    void ensureDisocclusionMask();
+    void releaseDisocclusionMask();
+    [[nodiscard]] bool hasDisocclusionMask() const noexcept { return disocclusionMaskTarget.image != nullptr; }
+    void ensureDiStagnancy();
+    void releaseDiStagnancy();
+    [[nodiscard]] bool hasDiStagnancy() const noexcept { return diStagnancy[0].image != nullptr; }
     // display resolution, eGeneral: tonemapped, what Lit presents
     [[nodiscard]] ImageRef post() const { return imageRef(postTarget, kPostFormat); }
     // the slot's GpuTargets, for the frame root
@@ -223,10 +258,18 @@ private:
     Target dlssInputAccumulation;
     Target accumulatedTarget;
     Target rawIndirectWeight;
+    Target diffuseHitDistanceTarget;
+    Target reflectionMotionVectorsTarget;
+    Target disocclusionMaskTarget;
+    std::array<Target, kGuideSetCount> diStagnancy;
     bool isAccumulatedLayoutPending = false;
     bool isGiStagnancyLayoutPending = false;
     bool isGiDuplicationLayoutPending = false;
     bool isRawIndirectWeightLayoutPending = false;
+    bool isDiffuseHitDistanceLayoutPending = false;
+    bool isReflectionMotionVectorsLayoutPending = false;
+    bool isDisocclusionMaskLayoutPending = false;
+    bool isDiStagnancyLayoutPending = false;
     bool isDlssInputAccumulationInitialized = false;
     bool isDlssInputAccumulationClearPending = false;
     // sampled depth for the resolve and debug views

@@ -180,6 +180,10 @@ void RenderTargets::checkFormatSupport() const
     check(kExposureFormat, kStorageFeatures);
     check(kBinIdsFormat, kStorageFeatures);
     check(kSpecularHitDistanceFormat, kStorageFeatures);
+    check(kDiffuseHitDistanceFormat, kStorageFeatures);
+    check(kReflectionMotionVectorsFormat, kStorageFeatures);
+    check(kDisocclusionMaskFormat, kStorageFeatures);
+    check(kDiStagnancyFormat, kStorageFeatures);
     check(kAccumulatedFormat, kStorageFeatures);
     check(kRawIndirectWeightFormat, kStorageFeatures);
     check(kDlssInputAccumulationFormat,
@@ -246,12 +250,22 @@ void RenderTargets::destroyTargets()
     destroyTarget(dlssInputAccumulation);
     destroyTarget(accumulatedTarget);
     destroyTarget(rawIndirectWeight);
+    destroyTarget(diffuseHitDistanceTarget);
+    destroyTarget(reflectionMotionVectorsTarget);
+    destroyTarget(disocclusionMaskTarget);
+    for (Target& stagnancy : diStagnancy) {
+        destroyTarget(stagnancy);
+    }
     isDlssInputAccumulationInitialized = false;
     isDlssInputAccumulationClearPending = false;
     isAccumulatedLayoutPending = false;
     isGiStagnancyLayoutPending = false;
     isGiDuplicationLayoutPending = false;
     isRawIndirectWeightLayoutPending = false;
+    isDiffuseHitDistanceLayoutPending = false;
+    isReflectionMotionVectorsLayoutPending = false;
+    isDisocclusionMaskLayoutPending = false;
+    isDiStagnancyLayoutPending = false;
     destroyVmaBuffer(vma, materialBins, materialBinsMemory);
     materialBinsDeviceAddress = 0;
     if (depthIndex != kNoneIndex) {
@@ -449,6 +463,86 @@ void RenderTargets::releaseRawIndirectWeight()
     isRawIndirectWeightLayoutPending = false;
 }
 
+void RenderTargets::ensureDiffuseHitDistance()
+{
+    if (hasDiffuseHitDistance()) {
+        return;
+    }
+    createTarget(diffuseHitDistanceTarget, kDiffuseHitDistanceFormat, kStorageUsage, vk::ImageLayout::eGeneral,
+                 "DiffuseHitDistance", extent, false);
+    isDiffuseHitDistanceLayoutPending = true;
+}
+
+void RenderTargets::releaseDiffuseHitDistance()
+{
+    if (!hasDiffuseHitDistance()) {
+        return;
+    }
+    destroyTarget(diffuseHitDistanceTarget);
+    isDiffuseHitDistanceLayoutPending = false;
+}
+
+void RenderTargets::ensureReflectionMotionVectors()
+{
+    if (hasReflectionMotionVectors()) {
+        return;
+    }
+    createTarget(reflectionMotionVectorsTarget, kReflectionMotionVectorsFormat, kStorageUsage,
+                 vk::ImageLayout::eGeneral, "ReflectionMotionVectors", extent, false);
+    isReflectionMotionVectorsLayoutPending = true;
+}
+
+void RenderTargets::releaseReflectionMotionVectors()
+{
+    if (!hasReflectionMotionVectors()) {
+        return;
+    }
+    destroyTarget(reflectionMotionVectorsTarget);
+    isReflectionMotionVectorsLayoutPending = false;
+}
+
+void RenderTargets::ensureDisocclusionMask()
+{
+    if (hasDisocclusionMask()) {
+        return;
+    }
+    createTarget(disocclusionMaskTarget, kDisocclusionMaskFormat, kStorageUsage, vk::ImageLayout::eGeneral,
+                 "DisocclusionMask", extent, true);
+    isDisocclusionMaskLayoutPending = true;
+}
+
+void RenderTargets::releaseDisocclusionMask()
+{
+    if (!hasDisocclusionMask()) {
+        return;
+    }
+    destroyTarget(disocclusionMaskTarget);
+    isDisocclusionMaskLayoutPending = false;
+}
+
+void RenderTargets::ensureDiStagnancy()
+{
+    if (hasDiStagnancy()) {
+        return;
+    }
+    for (uint32_t set = 0; set < kGuideSetCount; ++set) {
+        createTarget(diStagnancy[set], kDiStagnancyFormat, kStorageUsage, vk::ImageLayout::eGeneral,
+                     std::format("DiStagnancy_{}", set).c_str(), extent);
+    }
+    isDiStagnancyLayoutPending = true;
+}
+
+void RenderTargets::releaseDiStagnancy()
+{
+    if (!hasDiStagnancy()) {
+        return;
+    }
+    for (Target& stagnancy : diStagnancy) {
+        destroyTarget(stagnancy);
+    }
+    isDiStagnancyLayoutPending = false;
+}
+
 void RenderTargets::recordPendingInit(vk::raii::CommandBuffer& cmd)
 {
     static constexpr vk::ImageSubresourceRange kColorRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
@@ -474,6 +568,24 @@ void RenderTargets::recordPendingInit(vk::raii::CommandBuffer& cmd)
     if (isRawIndirectWeightLayoutPending && hasRawIndirectWeight()) {
         transitionLazy(*rawIndirectWeight.image);
         isRawIndirectWeightLayoutPending = false;
+    }
+    if (isDiffuseHitDistanceLayoutPending && hasDiffuseHitDistance()) {
+        transitionLazy(*diffuseHitDistanceTarget.image);
+        isDiffuseHitDistanceLayoutPending = false;
+    }
+    if (isReflectionMotionVectorsLayoutPending && hasReflectionMotionVectors()) {
+        transitionLazy(*reflectionMotionVectorsTarget.image);
+        isReflectionMotionVectorsLayoutPending = false;
+    }
+    if (isDisocclusionMaskLayoutPending && hasDisocclusionMask()) {
+        transitionLazy(*disocclusionMaskTarget.image);
+        isDisocclusionMaskLayoutPending = false;
+    }
+    if (isDiStagnancyLayoutPending && hasDiStagnancy()) {
+        for (const Target& stagnancy : diStagnancy) {
+            transitionLazy(*stagnancy.image);
+        }
+        isDiStagnancyLayoutPending = false;
     }
     if (!isDlssInputAccumulationClearPending || dlssInputAccumulation.image == nullptr) {
         return;
@@ -546,7 +658,9 @@ RenderTargets::ImageRef RenderTargets::glassAlbedo(GuideImage image) const
 
 void RenderTargets::prepareFrame(uint32_t frameSlot, uint32_t frameNumber, bool isPostPresented,
                                  bool isSpecularHitDistanceWritten, bool isDlssInputAccumulated,
-                                 bool isRawIndirectWeightWritten)
+                                 bool isRawIndirectWeightWritten, uint32_t stbnTextureIndex,
+                                 bool isDiffuseHitDistanceWritten, bool isReflectionMotionVectorsWritten,
+                                 bool isDisocclusionMaskWritten, bool isDiStagnancyWritten)
 {
     const auto guideSet = [this](uint32_t set)
     {
@@ -558,6 +672,7 @@ void RenderTargets::prepareFrame(uint32_t frameSlot, uint32_t frameNumber, bool 
         return result;
     };
     const uint32_t current = frameNumber % kGuideSetCount;
+    const uint32_t previous = (current + 1) % kGuideSetCount;
     // write-combined memory: one whole-struct store
     *static_cast<GpuTargets*>(frameTargets[frameSlot].mapped) = GpuTargets{
         .visBuffer = visBuffer.sampledIndex,
@@ -568,7 +683,7 @@ void RenderTargets::prepareFrame(uint32_t frameSlot, uint32_t frameNumber, bool 
         .pad0 = 0,
         .renderSize = {extent.width, extent.height},
         .current = guideSet(current),
-        .previous = guideSet((current + 1) % kGuideSetCount),
+        .previous = guideSet(previous),
         .directRadianceStorage = directRadiance.storageIndex,
         .directRadianceSampled = directRadiance.sampledIndex,
         .indirectRadianceStorage = indirectRadiance.storageIndex,
@@ -583,7 +698,7 @@ void RenderTargets::prepareFrame(uint32_t frameSlot, uint32_t frameNumber, bool 
         .binIdsStorage = binIds.storageIndex,
         .binIdsSampled = binIds.sampledIndex,
         .giStagnancyStorage = giStagnancy[current].storageIndex,
-        .giStagnancyPrevious = giStagnancy[(current + 1) % kGuideSetCount].sampledIndex,
+        .giStagnancyPrevious = giStagnancy[previous].sampledIndex,
         .giSampleIdsStorage = giSampleIds.storageIndex,
         .giDuplicationStorage = giDuplication.storageIndex,
         .glassDiffuseAlbedoStorage = glassDiffuseAlbedo.storageIndex,
@@ -592,5 +707,12 @@ void RenderTargets::prepareFrame(uint32_t frameSlot, uint32_t frameNumber, bool 
             isSpecularHitDistanceWritten ? specularHitDistanceTarget.storageIndex : kNoneIndex,
         .dlssInputAccumulationStorage = isDlssInputAccumulated ? dlssInputAccumulation.storageIndex : kNoneIndex,
         .rawIndirectWeightStorage = isRawIndirectWeightWritten ? rawIndirectWeight.storageIndex : kNoneIndex,
+        .stbnTexture = stbnTextureIndex,
+        .diffuseHitDistanceStorage = isDiffuseHitDistanceWritten ? diffuseHitDistanceTarget.storageIndex : kNoneIndex,
+        .reflectionMotionVectorsStorage =
+            isReflectionMotionVectorsWritten ? reflectionMotionVectorsTarget.storageIndex : kNoneIndex,
+        .disocclusionMaskStorage = isDisocclusionMaskWritten ? disocclusionMaskTarget.storageIndex : kNoneIndex,
+        .diStagnancyStorage = isDiStagnancyWritten ? diStagnancy[current].storageIndex : kNoneIndex,
+        .diStagnancyPrevious = isDiStagnancyWritten ? diStagnancy[previous].sampledIndex : kNoneIndex,
     };
 }

@@ -19,6 +19,11 @@ static const uint kRtxdiTile = 8; // matches src/render/vk_renderer.cpp
 [vk::constant_id(8)] const uint kDiSamplingModeSpec = 3u;   // 0 = Uniform, 1 = PowerRis, 2 = RegirRis, 3 = Dynamic
 [vk::constant_id(9)] const bool kDiBrdfSamplesSpec = true;
 [vk::constant_id(10)] const uint kDiInfiniteExactSpec = 2u; // 0 = false, 1 = true, 2 = Dynamic
+[vk::constant_id(23)] const bool kGameDiDecorrelationSpec = false;
+
+// 4th DI reservoir slot (after rtxdi::c_NumReSTIRDIReservoirBuffers == 3) preserving fresh initial samples
+// for unbiased stagnancy decorrelation in rtxdi_shade.slang (M9.1)
+static const uint kDiInitialCopyBufferIndex = 3u;
 
 [shader("compute")]
 [numthreads(kRtxdiTile, kRtxdiTile, 1)]
@@ -58,7 +63,10 @@ void rtxdiInitialMain(uint3 id : SV_DispatchThreadID)
             sampling.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode_REGIR_RIS;
         }
         // without emissive triangles or an environment light no BRDF ray can hit a light
-        if (!kDiBrdfSamplesSpec ||
+        const bool isRegirBiasFix =
+            (root.gameFlags & kGameFlagRegirBiasFix) != 0 &&
+            sampling.localLightSamplingMode == ReSTIRDI_LocalLightSamplingMode_REGIR_RIS;
+        if (!kDiBrdfSamplesSpec || isRegirBiasFix ||
             (gRtxdiBridge.triangleLights.lightCount == 0 &&
              constants.lightBuffer.environmentLightParams.lightPresent == 0))
         {
@@ -77,8 +85,12 @@ void rtxdiInitialMain(uint3 id : SV_DispatchThreadID)
                                                  constants.localLightRisBuffer, constants.environmentLightRisBuffer,
                                                  regirParameters(), lightSample);
     }
+    const uint2 reservoirPos = RTXDI_PixelPosToReservoirPos(pixel, constants.runtime.activeCheckerboardField);
     // empty pixels too: rtxdi_shade loads every pixel's reservoir
-    RTXDI_StoreDIReservoir(reservoir, constants.reservoirBuffer,
-                           RTXDI_PixelPosToReservoirPos(pixel, constants.runtime.activeCheckerboardField),
+    RTXDI_StoreDIReservoir(reservoir, constants.reservoirBuffer, reservoirPos,
                            constants.bufferIndices.initialSamplingOutputBufferIndex);
+    if (kGameDiDecorrelationSpec)
+    {
+        RTXDI_StoreDIReservoir(reservoir, constants.reservoirBuffer, reservoirPos, kDiInitialCopyBufferIndex);
+    }
 }

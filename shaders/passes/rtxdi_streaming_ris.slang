@@ -77,7 +77,12 @@ void rtxdiStreamingRisMain(uint3 id : SV_DispatchThreadID)
             // Streaming RIS traces its single final visibility ray below instead of an initial candidate shadow ray
             sampling.enableInitialVisibility = 0;
             // without emissive triangles or an environment light no BRDF ray can hit a light
-            if (!kDiBrdfSamplesSpec ||
+            // M9.3 ReGIR bias fix: ReGIR cell weights do not match global power PDF in RAB_EvaluateLocalLightSourcePdf
+            // (C-F1-4), causing +4.7% double-counting near sconces when BRDF candidates are active.
+            const bool isRegirBiasFix =
+                (root.gameFlags & kGameFlagRegirBiasFix) != 0 &&
+                sampling.localLightSamplingMode == ReSTIRDI_LocalLightSamplingMode_REGIR_RIS;
+            if (!kDiBrdfSamplesSpec || isRegirBiasFix ||
                 (gRtxdiBridge.triangleLights.lightCount == 0 &&
                  constants.lightBuffer.environmentLightParams.lightPresent == 0))
             {
@@ -108,6 +113,11 @@ void rtxdiStreamingRisMain(uint3 id : SV_DispatchThreadID)
                     }
                 }
             }
+        }
+        if (kGameDominantLightsSpec && gRtxdiBridge.dominantLightCount > 0u)
+        {
+            radiance += shadeDominantLightsDeterministically(root, surface, spawnOrigin, pixel,
+                                                             constants.runtime.frameIndex);
         }
         if (isInfiniteExact)
         {

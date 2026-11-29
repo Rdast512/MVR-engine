@@ -112,6 +112,11 @@ public:
         vk::raii::ShaderEXT debugView = nullptr;
         // passes/light_world.slang; async compute, before the TLAS build
         vk::raii::ShaderEXT lightWorld = nullptr;
+        // passes/light_dominant.slang (M9.3): async compute 3D cluster top-K dominant local lights
+        vk::raii::ShaderEXT dominantSelect = nullptr;
+        vk::raii::ShaderEXT dominantAssign = nullptr;
+        // passes/psr.slang (M9.2): wave-early-out mirror Primary Surface Replacement reflection guides
+        vk::raii::ShaderEXT psr = nullptr;
         // passes/light_pdf_mips.slang (LightPdfMipsPushData) and passes/rtxdi_presample.slang: the local light PDF's
         // mips, Power_RIS tiles and ReGIR cells, async compute after light_world
         vk::raii::ShaderEXT lightPdfMips = nullptr;
@@ -171,7 +176,11 @@ public:
 
     [[nodiscard]] const vk::raii::ShaderEXT& getIndirectShader(FrameShaders::IndirectVariant variant,
                                                                bool hasGlassShadow, uint32_t samplingMode,
-                                                               bool isPathInfiniteExact, bool hasSpotLights) const;
+                                                               bool isPathInfiniteExact, bool hasSpotLights,
+                                                               bool useStbn = false, uint32_t indirectSplitMode = 0u,
+                                                               bool isMultiBounce = false,
+                                                               bool isPathRoughnessReg = false,
+                                                               uint32_t sharcOptions = 0u) const;
     [[nodiscard]] const vk::raii::ShaderEXT& getNrcUpdateShader(bool hasGlassShadow, uint32_t samplingMode,
                                                                 bool isPathInfiniteExact, bool hasSpotLights) const;
     [[nodiscard]] const vk::raii::ShaderEXT& getSharcUpdateShader(bool hasGlassShadow, uint32_t samplingMode,
@@ -187,14 +196,20 @@ public:
                                                             bool hasSpotLights) const;
     [[nodiscard]] const vk::raii::ShaderEXT& getRtxdiStreamingRisShader(uint32_t samplingMode, bool hasBrdfSamples,
                                                                         bool isInfiniteExact, bool hasGlassShadow,
-                                                                        bool hasSpotLights) const;
+                                                                        bool hasSpotLights, bool useStbn = false,
+                                                                        bool hasDominantLights = false) const;
     [[nodiscard]] const vk::raii::ShaderEXT& getRtxdiInitialShader(uint32_t samplingMode, bool hasBrdfSamples,
-                                                                   bool isInfiniteExact, bool hasSpotLights) const;
+                                                                   bool isInfiniteExact, bool hasSpotLights,
+                                                                   bool hasDiDecorrelation = false,
+                                                                   bool hasDominantLights = false) const;
     [[nodiscard]] const vk::raii::ShaderEXT& getRtxdiTemporalShader(uint32_t biasCorrectionMode,
-                                                                    bool hasBoilingFilter, bool hasSpotLights) const;
+                                                                    bool hasBoilingFilter, bool hasSpotLights,
+                                                                    bool hasDominantLights = false) const;
     [[nodiscard]] const vk::raii::ShaderEXT& getRtxdiShadeShader(bool isSpatialEnabled, uint32_t spatialBiasMode,
                                                                  bool reuseFinalVisibility, bool isInfiniteExact,
-                                                                 bool hasGlassShadow, bool hasSpotLights) const;
+                                                                 bool hasGlassShadow, bool hasSpotLights,
+                                                                 bool useStbn = false, bool hasDiDecorrelation = false,
+                                                                 bool hasDominantLights = false) const;
 
     // passes/resolve.slang, one per MaterialBin: the resolve's DGC execution set (ResolvePushData)
     std::array<vk::raii::ShaderEXT, kMaterialBinCount> resolveShaders = {nullptr, nullptr, nullptr};

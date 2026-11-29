@@ -82,7 +82,8 @@ namespace
                                     "i16_val_tiles",
                                     "i16_val_tiles32",
                                     "i16_val_tiles16",
-                                    "i16_tiles_cost"};
+                                    "i16_tiles_cost",
+                                    "m9_game_mode"};
 
     bool roundTrips(const LabConfig& config)
     {
@@ -122,7 +123,8 @@ int main()
           "gi=nvidia frame.indirectMode=nrc", "di=fast", "di=medium", "di=unbiased", "di=ultra",
           "frame.denoiser=off frame.aa=accumulation frame.accumulationFrames=64", "di.temporalOnly=1", "di=tuned gi=tuned",
           "pipeline=targetRis", "pipeline=targetTemporal", "pipeline=target", "pipeline=rtxpt", "pipeline=rtxdi",
-          "pipeline=rtxgi", "frame.directMode=off frame.indirectBounce=off frame.radianceCache=off",
+          "pipeline=rtxgi", "pipeline=gameBalanced", "pipeline=game", "pipeline=gameSharc", "pipeline=gameRestir",
+          "pipeline=gameUltra", "frame.directMode=off frame.indirectBounce=off frame.radianceCache=off",
           "frame.radianceCache=sharc", "frame.radianceCache=sharc sharc.capacityShift=20 sharc.debugMode=occupancy"}) {
         const LabConfigParse parse = parseLabConfig(text);
         test::check(parse.config.has_value() && roundTrips(*parse.config),
@@ -153,6 +155,10 @@ int main()
             std::pair{"rtxpt", PipelinePreset::RtxptAnalog},
             std::pair{"rtxdi", PipelinePreset::RtxdiAnalog},
             std::pair{"rtxgi", PipelinePreset::RtxgiAnalog},
+            std::pair{"gameBalanced", PipelinePreset::GameBalancedNrc},
+            std::pair{"gameSharc", PipelinePreset::GamePureVulkanSharc},
+            std::pair{"gameRestir", PipelinePreset::GameRestir},
+            std::pair{"gameUltra", PipelinePreset::GameCleanestUltra},
         };
         for (size_t i = 0; i < kPresets.size(); ++i) {
             const auto& [name, preset] = kPresets[i];
@@ -265,9 +271,10 @@ int main()
         config.dlss.quality = Dlss::Quality::Dlaa;
         comparisons.push_back(config);
     }
-    for (const PipelinePreset preset : {PipelinePreset::EngineTargetRis, PipelinePreset::EngineTargetTemporal,
-                                        PipelinePreset::RtxptAnalog, PipelinePreset::RtxdiAnalog,
-                                        PipelinePreset::RtxgiAnalog}) {
+    for (const PipelinePreset preset :
+         {PipelinePreset::EngineTargetRis, PipelinePreset::EngineTargetTemporal, PipelinePreset::RtxptAnalog,
+          PipelinePreset::RtxdiAnalog, PipelinePreset::RtxgiAnalog, PipelinePreset::GameBalancedNrc,
+          PipelinePreset::GamePureVulkanSharc, PipelinePreset::GameRestir, PipelinePreset::GameCleanestUltra}) {
         comparisons.push_back(pipelinePresetConfig(preset));
     }
     comparisons.emplace_back();

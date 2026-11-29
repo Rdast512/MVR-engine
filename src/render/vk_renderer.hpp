@@ -19,8 +19,11 @@
 #include "debug_view.hpp"
 #include "frame_hook.hpp"
 #include "denoiser_mode.hpp"
+#include "game_mode.hpp"
 #include "glass_settings.hpp"
 #include "pipeline_modes.hpp"
+#include "vk_blue_noise.hpp"
+#include "vk_dominant_lights.hpp"
 #include "vk_meshlet_culling.hpp"
 #include "vk_render_targets.hpp"
 #include "vk_rt_scene.hpp"
@@ -67,6 +70,8 @@ public:
     DebugViewSettings debugView;
     // thin-walled glass (m8 I13); read once per recorded frame
     GlassSettings glass;
+    // M9 Game Mode quality/stability controls (spec/m9/README.md); read once per recorded frame
+    GameModeSettings gameMode;
     // read once per recorded frame; changes reset indirect & DLSS-RR history for one frame
     IndirectBounceMode indirectBounce = kDefaultIndirectBounceMode;
     RadianceCacheMode radianceCache = kDefaultRadianceCacheMode;
@@ -239,6 +244,10 @@ private:
     HiZPyramid hiz;
     // owns the depth attachment hiz is built from; recreated before it
     RenderTargets targets;
+    // M9.1 spatiotemporal blue-noise atlas (64x64x64 RGBA8)
+    BlueNoiseTexture blueNoise;
+    // M9.3 per-cluster deterministic top-K dominant local lights
+    DominantLights dominantLights;
     RayTracingScene rtScene;
     WorldLights worldLights;
     RtxdiContext rtxdi;
@@ -266,11 +275,22 @@ private:
     };
     IndirectState appliedIndirect;
     bool isIndirectHistoryReset = false;
-    // M8.3 PERF-D2: last frame each lazy lighting target was recorded; retired after MAX_FRAMES_IN_FLIGHT
+    // M8.3 PERF-D2 / M9: last frame each lazy lighting target was recorded; retired after MAX_FRAMES_IN_FLIGHT
     uint32_t lastGiStagnancyFrame = 0;
     uint32_t lastGiDuplicationFrame = 0;
     uint32_t lastRawIndirectWeightFrame = 0;
+    uint32_t lastDiffuseHitDistanceFrame = 0;
+    uint32_t lastReflectionMotionVectorsFrame = 0;
+    uint32_t lastDisocclusionMaskFrame = 0;
+    uint32_t lastDiStagnancyFrame = 0;
     bool appliedSpecularHitDistanceWritten = false;
+    bool appliedDiffuseHitDistanceWritten = false;
+    bool appliedReflectionMotionVectorsWritten = false;
+    bool appliedDisocclusionMaskWritten = false;
+    bool appliedDiStagnancyActive = false;
+    GameModeSettings appliedGameMode{};
+    float framePreExposure = 1.0f;
+    bool isFramePreExposureActive = false;
     // this frame's ray command buffers; the first raySegmentCount are recorded, in submission order
     std::span<vk::raii::CommandBuffer> raySegments;
     uint32_t raySegmentCount = 0;
@@ -310,7 +330,7 @@ private:
     // false after a resize or a frame without the Lit view: the next evaluation resets DLSS history
     bool isDlssHistoryValid = false;
     Dlss::Guides appliedDlssGuides{};
-    NrcResolveMode appliedNrcResolveMode = NrcResolveMode::AddQueryResultToOutput;
+    NrcCache::Settings appliedNrcSettings{};
     bool appliedJitterEnabled = true;
     enum class DlssInputAccumulationMode : uint8_t
     {

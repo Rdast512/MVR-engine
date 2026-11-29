@@ -1,0 +1,12 @@
+# M9 Game Mode stability, boiling/pops, DI bias, and GI bias evaluation vs 1.0 baselines
+base    pipeline=targetRis
+seeds   2
+cases   cafe.tables sponza.gallery
+views   Lit
+kinds   stability diBias giBias
+sets    pipeline=rtxpt
+sets    pipeline=rtxdi
+sets    pipeline=gameBalanced
+sets    pipeline=gameSharc
+sets    pipeline=gameRestir
+sets    pipeline=gameUltra

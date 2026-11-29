@@ -66,11 +66,22 @@ static_assert(offsetof(GpuNrcHealth, queried) == 0 && offsetof(GpuNrcHealth, div
 class NrcCache
 {
 public:
+    // the RTXGI IndirectDiffuse sample's Training Bounces slider
+    static constexpr uint32_t kMinTrainingBounces = 1;
+    static constexpr uint32_t kMaxTrainingBounces = 8;
+    // the sample's Max Average Radiance Value slider; 0 would zero the packing scale
+    static constexpr float kMinAverageRadianceLimit = 0.001f;
+    static constexpr float kMaxAverageRadianceLimit = 1000.0f;
+    // the sample's Heuristic Threshold slider
+    static constexpr float kMaxTerminationHeuristicThreshold = 0.25f;
+
     // read when a frame is recorded; the UI changes it between frames
     struct Settings
     {
         // FrameSettings::trainTheCache: off freezes the cache and skips the update paths
         bool isTrainingEnabled = true;
+        // FrameSettings::skipDeltaVertices; the SDK skips them anyway while its termination heuristic runs (training)
+        bool areDeltaVerticesSkipped = true;
         // NP2: train for this many frames after a camera, light, scene or mode change (annealing Adam LR over the
         // final <= 128 frames), then freeze until the next change. 0 trains every frame (continuous, NVIDIA's default)
         uint32_t idleTrainingFrames = 512;
@@ -79,6 +90,13 @@ public:
         // AddQueryResultToOutput uses the custom GI reservoir resolve (passes/nrc_resolve.slang); any other mode runs
         // the SDK's debug Resolve into indirectRadiance (ND5)
         NrcResolveMode resolveMode = NrcResolveMode::AddQueryResultToOutput;
+        // ContextSettings::maxPathVertices: a change reconfigures the context (device idle, C-G3-3 leaks)
+        uint32_t trainingBounces = kMaxTrainingBounces;
+        // FrameSettings::terminationHeuristicThreshold and its training twin, one value as in the RTXGI sample. The
+        // query pass runs without the heuristic, so only the training paths read it
+        float terminationHeuristicThreshold = 0.01f;
+        // FrameSettings::maxExpectedAverageRadianceValue: the SDK's radiance packing scale
+        float maxAverageRadiance = 1.0f;
     };
 
     NrcCache(const Device& device, const VkAllocator& allocator, const NrcLibrary& library);
@@ -96,8 +114,10 @@ public:
     // paused (no NRC work this frame), the slot's constants are zero: the query pass then makes no queries. A pause
     // keeps context, buffers and weights, and defers new bounds to the resume (one Configure).
     // isSceneChanged: true when camera, sun, light set, dynamic entities or layout changed (restarts NP2 countdown); an
-    // indirect-mode switch does not, since NRC's training target is the same in both NRC modes
-    void prepareFrame(uint32_t frameSlot, const BoundingBox& sceneBounds, bool isPaused, bool isSceneChanged);
+    // indirect-mode switch does not, since NRC's training target is the same in both NRC modes.
+    // maxIdleTrainingFrames: optional cap (>0) used by Game Mode steady-quiet without mutating settings.
+    void prepareFrame(uint32_t frameSlot, const BoundingBox& sceneBounds, bool isPaused, bool isSceneChanged,
+                      uint32_t maxIdleTrainingFrames = 0);
     [[nodiscard]] bool hasNewBounds(const BoundingBox& sceneBounds) const noexcept;
     // the slot is not in flight: counts the frames whose resolve saw a diverged cache, then clears the slot's counts
     [[nodiscard]] bool isNetworkDiverged(uint32_t frameSlot);
@@ -135,7 +155,7 @@ public:
         return constants[frameSlot].address;
     }
     [[nodiscard]] vk::Extent2D getTrainingExtent() const noexcept { return usedTrainingExtent; }
-    // the SDK settings the engine fixes, for the settings window's disabled RTXGI rows
+    // the configured SDK context, for the settings window's RTXGI rows
     [[nodiscard]] const nrc::ContextSettings& getContextSettings() const noexcept { return contextSettings; }
     [[nodiscard]] nrc::FrameSettings frameSettings() const;
 

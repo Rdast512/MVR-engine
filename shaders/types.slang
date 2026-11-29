@@ -597,6 +597,36 @@ public struct LightWorldPushData
     public uint pad0;
 };
 
+public struct DominantLightsPushData
+{
+    public uint64_t frameRoot;
+    public uint64_t candidates; // uint[256] brightest local light indices
+    public uint64_t grid;       // uint4[16*9*16] top-4 dominant local light indices per frustum cluster
+    public uint dominantCount;  // 1..4
+    public uint pad0;
+};
+
+// M9.3 frustum cluster grid constants (matches src/render/game_mode.hpp)
+public static const uint kDominantGridX = 16u;
+public static const uint kDominantGridY = 9u;
+public static const uint kDominantGridZ = 16u;
+public static const uint kDominantClusterCount = 2304u;
+public static const uint kDominantCandidateCount = 256u;
+public static const float kDominantMinDepth = 0.25;
+public static const float kDominantMaxDepth = 256.0;
+
+// M9 GameFlag bits (matches GameFlag in src/render/game_mode.hpp)
+public static const uint kGameFlagStbn = 1u << 0;
+public static const uint kGameFlagDiStagnancy = 1u << 1;
+public static const uint kGameFlagRegirBiasFix = 1u << 2;
+public static const uint kGameFlagDominantLights = 1u << 3;
+public static const uint kGameFlagSplitDiffSpec = 1u << 4;
+public static const uint kGameFlagAdaptiveTwoSpp = 1u << 5;
+public static const uint kGameFlagPathRoughnessReg = 1u << 6;
+public static const uint kGameFlagSharcGlossyBounce2 = 1u << 7;
+public static const uint kGameFlagSharcAntiLeak = 1u << 8;
+public static const uint kGameFlagPsr = 1u << 9;
+
 // 28 B, matches src/render/push_data.hpp: reduces up to 4 square power-of-two mips per dispatch
 public struct LightPdfMipsPushData
 {
@@ -744,6 +774,12 @@ public struct GpuTargets
     public uint specularHitDistanceStorage; // R16F DLSS-RR specular hit distance (kNoneIndex when unused, m8 I16)
     public uint dlssInputAccumulationStorage; // RGBA32F DLSS-RR input sum and count, combine (settings lab, m8 I16)
     public uint rawIndirectWeightStorage;     // RGBA16F primary weight + x2 traced luminance (m8.3 RawPt + NRC)
+    public uint stbnTexture;                  // M9.1 sampled 64x4096 RGBA8_UNORM STBN atlas
+    public uint diffuseHitDistanceStorage;    // M9.2 R16F DLSS-RR diffuse hit distance (kNoneIndex when unused)
+    public uint reflectionMotionVectorsStorage; // M9.2 RG16F DLSS-RR reflection motion vectors (kNoneIndex when unused)
+    public uint disocclusionMaskStorage;      // M9.2 R8_UNORM DLSS-RR disocclusion mask (kNoneIndex when unused)
+    public uint diStagnancyStorage;           // M9.1 R16F ReSTIR DI smoothed stagnancy, this frame
+    public uint diStagnancyPrevious;          // M9.1 R16F ReSTIR DI smoothed stagnancy, previous frame (sampled)
 };
 
 // exposure histogram: bin 0 includes black, bin 255 is the ceiling
@@ -855,6 +891,9 @@ public struct GpuFrameRoot
     public float preDenoiserClamp;     // > 0: combine clamps the DLSS-RR input to this multiple of a reference (T11)
     public float inputHistoryWeight;   // > 0: combine blends the DLSS-RR input into its running average (lab, m8 I16)
     public uint64_t sharcConstants;    // GpuSharcConstants of this frame slot (M8.4); 0 when SHaRC is inactive
+    public uint gameFlags;             // kGameFlag* (M9 Game Mode)
+    public uint gameParams;            // packed M9 scalar params (domCount|bounces|roughFloor|diDecorr|psrThresh)
+    public uint64_t dominantLightGrid; // uint4[kDominantClusterCount] 3D frustum cluster top-4 dominant local lights
 };
 
 // GpuFrameRoot.glassFlags, matches GlassFlag in src/core/types.hpp

@@ -71,6 +71,14 @@ public bool sharcQueryCachedRadiance(SharcSdkParams p, SharcSdkHit h, out float3
     return SharcGetCachedRadiance(toVendorParams(p), toVendorHit(h), radiance, false);
 }
 
+// M9.4 thin-wall anti-leak helper: returns local SHaRC voxel edge length at hitPositionWorld
+public float sharcVoxelSizeAt(SharcSdkParams p, float3 hitPositionWorld)
+{
+    const SharcParameters vp = toVendorParams(p);
+    const uint gridLevel = HashGridGetLevel(hitPositionWorld, vp.hashGridParameters);
+    return HashGridGetVoxelSize(gridLevel, vp.hashGridParameters);
+}
+
 // RTXGI SharcIndirectDiffuse.hlsli:65-90 & SHaRC Integration.md:145 query eligibility test
 public bool sharcCanQueryVoxel(SharcSdkParams p, float3 hitPositionWorld, float segmentLength, bool isSpecularLobe,
                                float launchRoughness)

@@ -20,6 +20,22 @@ namespace settingsRows
     // Pipeline toggles (spec/m8/m8_3_pipeline_toggles.md §6.2)
     inline constexpr std::array<SettingsRow, 3> kPipeline{
         {{"frame.directMode"}, {"frame.indirectBounce"}, {"frame.radianceCache"}}};
+    // M9 Game Mode quality & stability controls (spec/m9/README.md §4 M9.6)
+    inline constexpr std::array<SettingsRow, 15> kGameMode{{{"game.stbn"},
+                                                            {"game.diDecorrelation"},
+                                                            {"game.diDecorrelationFactor"},
+                                                            {"game.preExposure"},
+                                                            {"game.psr"},
+                                                            {"game.psrRoughnessThreshold"},
+                                                            {"game.dominantLights"},
+                                                            {"game.regirBiasFix"},
+                                                            {"game.indirectSplit"},
+                                                            {"game.indirectBounces"},
+                                                            {"game.pathRoughnessReg"},
+                                                            {"game.pathRoughnessFloor"},
+                                                            {"game.sharcGlossyBounce2"},
+                                                            {"game.sharcAntiLeak"},
+                                                            {"game.nrcSteadyQuiet"}}};
     // Scene
     inline constexpr std::array<SettingsRow, 1> kScene{{{"glass.pass"}}};
     inline constexpr std::array<SettingsRow, 6> kSceneEngine{{{"glass.maxLayers"},
@@ -56,7 +72,12 @@ namespace settingsRows
     inline constexpr std::array<SettingsRow, 4> kIndirect{
         {{"gi.roughnessFloor"}, {"gi.finalVisibility"}, {"gi.finalMis"}, {"gi.pathLocalLightSamples"}}};
     inline constexpr std::array<SettingsRow, 1> kIndirectReuse{{{"gi.secondaryResampling"}}};
-    inline constexpr std::array<SettingsRow, 2> kIndirectNrc{{{"nrc.training"}, {"nrc.resolveMode"}}};
+    inline constexpr std::array<SettingsRow, 6> kIndirectNrc{{{"nrc.training"},
+                                                              {"nrc.trainingBounces"},
+                                                              {"nrc.skipDeltaVertices"},
+                                                              {"nrc.heuristicThreshold"},
+                                                              {"nrc.maxAverageRadiance"},
+                                                              {"nrc.resolveMode"}}};
     inline constexpr std::array<SettingsRow, 15> kIndirectSharc{{{"sharc.update"},
                                                                  {"sharc.resolve"},
                                                                  {"sharc.updateCamera"},
@@ -101,16 +122,20 @@ namespace settingsRows
                                                                      {"gi.historyReductionStrength"}}};
     // Denoising
     inline constexpr std::array<SettingsRow, 1> kDenoising{{{"frame.denoiser"}}};
-    inline constexpr std::array<SettingsRow, 3> kDenoisingDlss{
-        {{"frame.dlssQuality"}, {"frame.dlssPreset"}, {"frame.dlssSpecularHitDistance"}}};
+    inline constexpr std::array<SettingsRow, 6> kDenoisingDlss{{{"frame.dlssQuality"},
+                                                                {"frame.dlssPreset"},
+                                                                {"frame.dlssSpecularHitDistance"},
+                                                                {"frame.dlssDiffuseHitDistance"},
+                                                                {"frame.dlssReflectionMVs"},
+                                                                {"frame.dlssDisocclusionMask"}}};
     // Post-Processing
     inline constexpr std::array<SettingsRow, 2> kPost{{{"frame.aa"}, {"frame.accumulationFrames"}}};
 
-    inline constexpr std::array<SettingsRows, 22> kAll{
-        kPipeline,       kScene,             kSceneEngine,   kGeneral,          kDirect,        kDirectLocalLights,
-        kDirectInitial,  kDirectTemporal,    kDirectSpatial, kDirectFinal,      kDirectEngine,  kIndirect,
-        kIndirectReuse,  kIndirectNrc,       kIndirectSharc, kIndirectTemporal, kIndirectSpatial, kIndirectEngine,
-        kIndirectPtProfile, kDenoising,      kDenoisingDlss, kPost};
+    inline constexpr std::array<SettingsRows, 23> kAll{
+        kPipeline,       kGameMode,          kScene,         kSceneEngine,      kGeneral,       kDirect,
+        kDirectLocalLights, kDirectInitial,  kDirectTemporal, kDirectSpatial,   kDirectFinal,   kDirectEngine,
+        kIndirect,       kIndirectReuse,     kIndirectNrc,   kIndirectSharc,    kIndirectTemporal, kIndirectSpatial,
+        kIndirectEngine, kIndirectPtProfile, kDenoising,     kDenoisingDlss,    kPost};
 
     // the switch has a row in the window
     [[nodiscard]] inline bool hasRow(std::string_view switchName)

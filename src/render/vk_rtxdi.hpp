@@ -360,8 +360,10 @@ public:
     // grows the light PDF to the local light count and writes the slot's constants. isGiActive: true only when
     // IndirectBounceMode::RestirGi runs (RawPt and Off retire GI reservoirs). lastSubmittedFrame: the frame number
     // submitted last, whose ray passes read the PDF; growing waits for them
+    // writes the slot's constants and prepares DI/GI reservoirs; needsDiInitialCopy allocates a 4th DI reservoir slot
+    // for M9.1 unbiased DI stagnancy decorrelation
     void prepareFrame(uint32_t frameSlot, uint32_t frameIndex, bool isGiActive, const glm::vec3& cameraPosition,
-                      uint64_t lastSubmittedFrame);
+                      uint64_t lastSubmittedFrame, bool needsDiInitialCopy = false);
     // async compute, heaps bound, the slot's frame root written: light_world (world rows, PDF mip 0), then the PDF
     // mips and the presampling passes the applied local light sampling mode reads. The ray passes see every write
     // through the compute timeline
@@ -519,7 +521,7 @@ private:
     // resampling mode and every parameter block of giSettings
     void configureGi(bool isGiReuse);
     void destroyReservoirs();
-    void ensureDiReservoirs();
+    void ensureDiReservoirs(bool needsInitialCopy, uint64_t lastSubmittedFrame);
     void releaseDiReservoirs();
     void ensureGiReservoirs();
     void releaseGiReservoirs();
@@ -547,6 +549,7 @@ private:
     VmaAllocation reservoirMemory = nullptr;
     vk::DeviceAddress reservoirAddress = 0;
     uint32_t reservoirCount = 0;
+    uint32_t allocatedDiBufferCount = 0;
     uint32_t lastDiReservoirsFrame = 0;
     vk::raii::Buffer giReservoirs = nullptr;
     VmaAllocation giReservoirMemory = nullptr;

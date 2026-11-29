@@ -16,11 +16,12 @@
 // until it does
 static_assert(sizeof(RtxdiContext::Settings) == 84, "a new RtxdiContext::Settings field needs a lab switch");
 static_assert(sizeof(RtxdiContext::GiSettings) == 96, "a new RtxdiContext::GiSettings field needs a lab switch");
-static_assert(sizeof(NrcCache::Settings) == 16, "a new NrcCache::Settings field needs a lab switch");
+static_assert(sizeof(NrcCache::Settings) == 28,"a new NrcCache::Settings field needs a lab switch");
 // SharcCache::Settings::isContinuousClearEnabled is a debug-only continuous-clear flag not registered in labSwitches
 static_assert(sizeof(SharcCache::Settings) == 52, "a new SharcCache::Settings field needs a lab switch");
 static_assert(sizeof(Dlss::Settings) == 2, "a new Dlss::Settings field needs a lab switch");
-static_assert(sizeof(Dlss::Guides) == 1, "a new Dlss::Guides field needs a lab switch");
+static_assert(sizeof(Dlss::Guides) == 4, "a new Dlss::Guides field needs a lab switch");
+static_assert(sizeof(GameModeSettings) == 40, "a new GameModeSettings field needs a lab switch");
 
 namespace
 {
@@ -98,12 +99,39 @@ namespace
         config.sharc.*Field = fromDouble<T>(value);
     }
 
+    template <auto Field>
+    double getNrc(const LabConfig& config)
+    {
+        return toDouble(config.nrc.*Field);
+    }
+    template <auto Field>
+    void setNrc(LabConfig& config, double value)
+    {
+        using T = std::remove_cvref_t<decltype(config.nrc.*Field)>;
+        config.nrc.*Field = fromDouble<T>(value);
+    }
+
+    template <auto Field>
+    double getGame(const LabConfig& config)
+    {
+        return toDouble(config.game.*Field);
+    }
+    template <auto Field>
+    void setGame(LabConfig& config, double value)
+    {
+        using T = std::remove_cvref_t<decltype(config.game.*Field)>;
+        config.game.*Field = fromDouble<T>(value);
+    }
+
     constexpr std::array<const char* const, 3> kDiSamplingNames{"uniform", "power_ris", "regir"};
     // RTXDI_BIAS_CORRECTION_* values: off 0, basic 1, pairwise 2, raytraced 3; empty slots are never valid input
     constexpr std::array<const char* const, 4> kDiTemporalCorrectionNames{"off", "basic", "", "raytraced"};
     constexpr std::array<const char* const, 4> kDiSpatialCorrectionNames{"off", "basic", "pairwise", "raytraced"};
     constexpr std::array<const char* const, 4> kGiCorrectionNames{"off", "basic", "", "raytraced"};
     constexpr std::array<const char* const, 3> kDecorrelationNames{"none", "uniform", "stagnancy"};
+    constexpr std::array<const char* const, kGameDiDecorrelationModeCount> kGameDiDecorrelationNames{"off", "stagnancy"};
+    constexpr std::array<const char* const, kGameIndirectSplitModeCount> kGameIndirectSplitNames{
+        "singleLobe", "splitDiffSpec", "adaptive2spp"};
     constexpr std::array<const char* const, kDirectModeCount> kDirectModeNames{"off", "streamingRis", "restirDi"};
     constexpr std::array<const char* const, kDirectResamplingModeCount> kDirectResamplingNames{
         "temporalAndSpatial", "temporal", "spatial", "reference"};
@@ -486,6 +514,24 @@ namespace
              [](const LabConfig& config) { return toDouble(config.dlssGuides.isSpecularHitDistanceUsed); },
              [](LabConfig& config, double value) { config.dlssGuides.isSpecularHitDistanceUsed = value != 0.0; },
              "vk_gltf_renderer / vk_denoise_dlssrr feed it; RTXDI FullSample does not"},
+            {"frame.dlssDiffuseHitDistance",
+             LabSwitchType::Bool,
+             {},
+             [](const LabConfig& config) { return toDouble(config.dlssGuides.isDiffuseHitDistanceUsed); },
+             [](LabConfig& config, double value) { config.dlssGuides.isDiffuseHitDistanceUsed = value != 0.0; },
+             "DLSS-RR pInDiffuseHitDistance (M9.2)"},
+            {"frame.dlssReflectionMVs",
+             LabSwitchType::Bool,
+             {},
+             [](const LabConfig& config) { return toDouble(config.dlssGuides.isReflectionMotionVectorsUsed); },
+             [](LabConfig& config, double value) { config.dlssGuides.isReflectionMotionVectorsUsed = value != 0.0; },
+             "DLSS-RR pInMotionVectorsReflections (M9.2)"},
+            {"frame.dlssDisocclusionMask",
+             LabSwitchType::Bool,
+             {},
+             [](const LabConfig& config) { return toDouble(config.dlssGuides.isDisocclusionMaskUsed); },
+             [](LabConfig& config, double value) { config.dlssGuides.isDisocclusionMaskUsed = value != 0.0; },
+             "DLSS-RR pInDisocclusionMask (M9.2)"},
             {"frame.denoiser", LabSwitchType::Enum, kDenoiserNames,
              [](const LabConfig& config) { return toDouble(config.denoiser); }, [](LabConfig& config, double value)
              { config.denoiser = fromDouble<DenoiserMode>(value); }, "RTXDI FullSample DenoiserMode (NONE, DLSS_RR)"},
@@ -522,6 +568,30 @@ namespace
             {"nrc.resolveMode", LabSwitchType::Enum, kNrcResolveNames, [](const LabConfig& config)
              { return toDouble(config.nrc.resolveMode); }, [](LabConfig& config, double value)
              { config.nrc.resolveMode = fromDouble<NrcResolveMode>(value); }, "NrcGuide.md §Debugging"},
+            {"nrc.trainingBounces",
+             LabSwitchType::Uint,
+             {},
+             getNrc<&NrcCache::Settings::trainingBounces>,
+             setNrc<&NrcCache::Settings::trainingBounces>,
+             "RTXGI IndirectDiffuse nrcMaxTrainingBounces"},
+            {"nrc.skipDeltaVertices",
+             LabSwitchType::Bool,
+             {},
+             getNrc<&NrcCache::Settings::areDeltaVerticesSkipped>,
+             setNrc<&NrcCache::Settings::areDeltaVerticesSkipped>,
+             "RTXGI IndirectDiffuse nrcSkipDeltaVertices"},
+            {"nrc.heuristicThreshold",
+             LabSwitchType::Float,
+             {},
+             getNrc<&NrcCache::Settings::terminationHeuristicThreshold>,
+             setNrc<&NrcCache::Settings::terminationHeuristicThreshold>,
+             "RTXGI IndirectDiffuse nrcTerminationHeuristicThreshold"},
+            {"nrc.maxAverageRadiance",
+             LabSwitchType::Float,
+             {},
+             getNrc<&NrcCache::Settings::maxAverageRadiance>,
+             setNrc<&NrcCache::Settings::maxAverageRadiance>,
+             "RTXGI IndirectDiffuse nrcMaxAverageRadiance"},
 
             // SHaRC v1.8.3 pure Vulkan BDA radiance cache (spec/m8/m8_4_sharc_cache.md §6.2)
             {"sharc.update",
@@ -655,6 +725,92 @@ namespace
              setGlass<&GlassSettings::isGuideBlendEnabled>,
              kEngineOnly},
 
+            // M9 Game Mode quality & stability controls (spec/m9/README.md)
+            {"game.stbn",
+             LabSwitchType::Bool,
+             {},
+             getGame<&GameModeSettings::isStbnEnabled>,
+             setGame<&GameModeSettings::isStbnEnabled>,
+             "M9.1 Spatiotemporal Blue Noise (64x64x64 RGBA8)"},
+            {"game.diDecorrelation", LabSwitchType::Enum, kGameDiDecorrelationNames,
+             getGame<&GameModeSettings::diDecorrelation>, setGame<&GameModeSettings::diDecorrelation>,
+             "M9.1 Unbiased ReSTIR DI stagnancy decorrelation"},
+            {"game.diDecorrelationFactor",
+             LabSwitchType::Float,
+             {},
+             getGame<&GameModeSettings::diDecorrelationFactor>,
+             setGame<&GameModeSettings::diDecorrelationFactor>,
+             "M9.1 Max DI stagnancy swap probability"},
+            {"game.preExposure",
+             LabSwitchType::Bool,
+             {},
+             getGame<&GameModeSettings::isPreExposureEnabled>,
+             setGame<&GameModeSettings::isPreExposureEnabled>,
+             "M9.2 1-frame-lagged auto-exposure into DLSS-RR InPreExposure (C-H2-1)"},
+            {"game.psr",
+             LabSwitchType::Bool,
+             {},
+             getGame<&GameModeSettings::isPsrEnabled>,
+             setGame<&GameModeSettings::isPsrEnabled>,
+             "M9.2 Wave-early-out mirror Primary Surface Replacement"},
+            {"game.psrRoughnessThreshold",
+             LabSwitchType::Float,
+             {},
+             getGame<&GameModeSettings::psrRoughnessThreshold>,
+             setGame<&GameModeSettings::psrRoughnessThreshold>,
+             "M9.2 Mirror PSR roughness cutoff"},
+            {"game.dominantLights",
+             LabSwitchType::Uint,
+             {},
+             getGame<&GameModeSettings::dominantLocalLights>,
+             setGame<&GameModeSettings::dominantLocalLights>,
+             "M9.3 Per-cluster deterministic top-K local lights (0..4)"},
+            {"game.regirBiasFix",
+             LabSwitchType::Bool,
+             {},
+             getGame<&GameModeSettings::isRegirBiasFixEnabled>,
+             setGame<&GameModeSettings::isRegirBiasFixEnabled>,
+             "M9.3 Fix ReGIR BRDF MIS double-counting bias (C-F1-4)"},
+            {"game.indirectSplit", LabSwitchType::Enum, kGameIndirectSplitNames,
+             getGame<&GameModeSettings::indirectSplit>, setGame<&GameModeSettings::indirectSplit>,
+             "M9.4 Indirect GI lobe splitting / adaptive 2-SPP"},
+            {"game.indirectBounces",
+             LabSwitchType::Uint,
+             {},
+             getGame<&GameModeSettings::indirectBounces>,
+             setGame<&GameModeSettings::indirectBounces>,
+             "M9.4 Raw PT bounce count before cache termination (1..4)"},
+            {"game.pathRoughnessReg",
+             LabSwitchType::Bool,
+             {},
+             getGame<&GameModeSettings::isPathRoughnessRegEnabled>,
+             setGame<&GameModeSettings::isPathRoughnessRegEnabled>,
+             "M9.4 Monotonic path-space roughness floor on bounce >= 1"},
+            {"game.pathRoughnessFloor",
+             LabSwitchType::Float,
+             {},
+             getGame<&GameModeSettings::pathRoughnessFloor>,
+             setGame<&GameModeSettings::pathRoughnessFloor>,
+             "M9.4 Minimum roughness on secondary path vertices"},
+            {"game.sharcGlossyBounce2",
+             LabSwitchType::Bool,
+             {},
+             getGame<&GameModeSettings::isSharcGlossyBounce2Enabled>,
+             setGame<&GameModeSettings::isSharcGlossyBounce2Enabled>,
+             "M9.4 SHaRC glossy-only bounce-2 continuation"},
+            {"game.sharcAntiLeak",
+             LabSwitchType::Bool,
+             {},
+             getGame<&GameModeSettings::isSharcAntiLeakEnabled>,
+             setGame<&GameModeSettings::isSharcAntiLeakEnabled>,
+             "M9.4 SHaRC thin-wall normal-offset anti-leak query"},
+            {"game.nrcSteadyQuiet",
+             LabSwitchType::Bool,
+             {},
+             getGame<&GameModeSettings::isNrcSteadyQuietEnabled>,
+             setGame<&GameModeSettings::isNrcSteadyQuietEnabled>,
+             "M9.4 NRC annealed steady-quiet training cap (128 frames)"},
+
             // planned: their engine features are not built (spec §7)
             {"frame.historyConfidence", LabSwitchType::Bool, {}, planned, plannedSet, "RTXDI Confidence.md", "T8"},
             {"frame.specularGuides", LabSwitchType::Bool, {}, planned, plannedSet, "DLSS-RR integration guide", "T10"},
@@ -764,6 +920,22 @@ namespace
             applyPipelinePreset(config, PipelinePreset::RtxgiAnalog);
             return true;
         }
+        if (equalsIgnoreCase(name, "gameBalanced") || equalsIgnoreCase(name, "game")) {
+            applyPipelinePreset(config, PipelinePreset::GameBalancedNrc);
+            return true;
+        }
+        if (equalsIgnoreCase(name, "gameSharc")) {
+            applyPipelinePreset(config, PipelinePreset::GamePureVulkanSharc);
+            return true;
+        }
+        if (equalsIgnoreCase(name, "gameRestir")) {
+            applyPipelinePreset(config, PipelinePreset::GameRestir);
+            return true;
+        }
+        if (equalsIgnoreCase(name, "gameUltra")) {
+            applyPipelinePreset(config, PipelinePreset::GameCleanestUltra);
+            return true;
+        }
         return false;
     }
 
@@ -820,6 +992,7 @@ namespace
             config.denoiser = shipped.denoiser;
             config.aaMode = shipped.aaMode;
             config.accumulationFrameLimit = shipped.accumulationFrameLimit;
+            config.game = shipped.game;
             return true;
         }
         return false;
@@ -949,6 +1122,85 @@ LabConfig pipelinePresetConfig(PipelinePreset preset)
         config.indirectBounce = IndirectBounceMode::RawPt;
         config.radianceCache = RadianceCacheMode::Nrc;
         break;
+    case PipelinePreset::GameBalancedNrc:
+    case PipelinePreset::GamePureVulkanSharc:
+    case PipelinePreset::GameRestir:
+    case PipelinePreset::GameCleanestUltra: {
+        // Common M9 Game Mode foundation: STBN, full DLSS-RR guides, 1-frame pre-exposure, mirror PSR, ReGIR bias fix
+        config.dlssGuides = Dlss::Guides{
+            .isSpecularHitDistanceUsed = true,
+            .isDiffuseHitDistanceUsed = true,
+            .isReflectionMotionVectorsUsed = true,
+            .isDisocclusionMaskUsed = true,
+        };
+        config.game.isStbnEnabled = true;
+        config.game.isPreExposureEnabled = true;
+        config.game.isPsrEnabled = true;
+        config.game.isRegirBiasFixEnabled = true;
+        config.game.isPathRoughnessRegEnabled = true;
+        config.game.pathRoughnessFloor = 0.25f;
+        if (preset == PipelinePreset::GameBalancedNrc) {
+            config.directMode = DirectMode::StreamingRis;
+            config.directResampling = DirectResamplingMode::TemporalAndSpatial;
+            config.di = RtxdiContext::targetRisSettings();
+            config.di.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode::ReGIR_RIS;
+            config.di.localLightSamples.fill(16);
+            config.gi.pathLocalLightSamples = kTargetPathLocalLightSamples;
+            config.indirectBounce = IndirectBounceMode::RawPt;
+            config.radianceCache = RadianceCacheMode::Nrc;
+            config.game.dominantLocalLights = 2;
+            config.game.indirectSplit = GameIndirectSplitMode::SplitDiffuseSpecular;
+            config.game.indirectBounces = 1;
+            config.game.isNrcSteadyQuietEnabled = true;
+        } else if (preset == PipelinePreset::GamePureVulkanSharc) {
+            config.directMode = DirectMode::StreamingRis;
+            config.directResampling = DirectResamplingMode::TemporalAndSpatial;
+            config.di = RtxdiContext::targetRisSettings();
+            config.di.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode::ReGIR_RIS;
+            config.di.localLightSamples.fill(16);
+            config.gi.pathLocalLightSamples = kTargetPathLocalLightSamples;
+            config.indirectBounce = IndirectBounceMode::RawPt;
+            config.radianceCache = RadianceCacheMode::Sharc;
+            config.sharc.maxQueryBounces = 2;
+            config.sharc.updateLocalLightSamples = 4;
+            config.game.dominantLocalLights = 2;
+            config.game.indirectSplit = GameIndirectSplitMode::SplitDiffuseSpecular;
+            config.game.indirectBounces = 1;
+            config.game.isSharcGlossyBounce2Enabled = true;
+            config.game.isSharcAntiLeakEnabled = true;
+        } else if (preset == PipelinePreset::GameRestir) {
+            config.directMode = DirectMode::RestirDi;
+            config.directResampling = DirectResamplingMode::TemporalAndSpatial;
+            config.di = RtxdiContext::tunedSettings();
+            config.di.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode::ReGIR_RIS;
+            config.di.localLightSamples.fill(16);
+            config.di.temporalBiasCorrection = ReSTIRDI_TemporalBiasCorrectionMode::Raytraced;
+            config.di.spatialBiasCorrection = ReSTIRDI_SpatialBiasCorrectionMode::Raytraced;
+            config.di.isVisibilityShortcutEnabled = false;
+            config.di.isFinalVisibilityReused = false;
+            config.gi = RtxdiContext::tunedGiSettings();
+            config.indirectBounce = IndirectBounceMode::RestirGi;
+            config.radianceCache = RadianceCacheMode::Nrc;
+            config.game.diDecorrelation = GameDiDecorrelationMode::Stagnancy;
+            config.game.diDecorrelationFactor = 0.5f;
+            config.game.dominantLocalLights = 2;
+            config.game.isNrcSteadyQuietEnabled = true;
+        } else {
+            config.directMode = DirectMode::StreamingRis;
+            config.directResampling = DirectResamplingMode::TemporalAndSpatial;
+            config.di = RtxdiContext::targetRisSettings();
+            config.di.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode::ReGIR_RIS;
+            config.di.localLightSamples.fill(32);
+            config.gi.pathLocalLightSamples = kTargetPathLocalLightSamples;
+            config.indirectBounce = IndirectBounceMode::RawPt;
+            config.radianceCache = RadianceCacheMode::Nrc;
+            config.game.dominantLocalLights = 4;
+            config.game.indirectSplit = GameIndirectSplitMode::AdaptiveTwoSpp;
+            config.game.indirectBounces = 2;
+            config.game.isNrcSteadyQuietEnabled = true;
+        }
+        break;
+    }
     }
     return config;
 }
@@ -967,6 +1219,10 @@ void applyPipelinePreset(LabConfig& config, PipelinePreset preset)
     config.radianceCache = target.radianceCache;
     config.denoiser = target.denoiser;
     config.dlss.quality = target.dlss.quality;
+    config.dlssGuides = target.dlssGuides;
+    config.sharc.maxQueryBounces = target.sharc.maxQueryBounces;
+    config.sharc.updateLocalLightSamples = target.sharc.updateLocalLightSamples;
+    config.game = target.game;
 }
 
 std::span<const LabSwitch> labSwitches() { return registry(); }
@@ -1059,7 +1315,8 @@ LabConfigParse parseLabConfig(std::string_view text, const LabConfig& base)
             if (isSet) {
                 if (!applySet(config, key, value)) {
                     return {std::nullopt,
-                            std::format("'{}' is not a set (pipeline=targetRis|targetTemporal|target|rtxpt|rtxdi|rtxgi, "
+                            std::format("'{}' is not a set (pipeline=targetRis|targetTemporal|target|rtxpt|rtxdi|rtxgi|"
+                                        "gameBalanced|game|gameSharc|gameRestir|gameUltra, "
                                         "di=shipped|nvidia|converged|reference|fast|medium|unbiased|ultra|tuned, "
                                         "gi=shipped|nvidia|converged|tuned, frame=shipped)",
                                         item)};
@@ -1173,6 +1430,7 @@ void applyLabConfig(const LabConfig& config, Renderer& renderer, Camera& camera)
     renderer.getSharc().settings = config.sharc;
     camera.isJitterEnabled = config.isJitterEnabled;
     renderer.glass = config.glass;
+    renderer.gameMode = config.game;
     renderer.dlssInputScale = config.dlssInputScale;
     constexpr std::array<uint32_t, std::to_underlying(DlssInputTerms::Count)> kTermFlags{
         0u, FrameFlag::DlssInputDirectOnly, FrameFlag::DlssInputIndirectOnly};
@@ -1201,6 +1459,7 @@ LabConfig captureLabConfig(Renderer& renderer, const Camera& camera)
     config.sharc = renderer.getSharc().settings;
     config.isJitterEnabled = camera.isJitterEnabled;
     config.glass = renderer.glass;
+    config.game = renderer.gameMode;
     config.dlssInputScale = renderer.dlssInputScale;
     config.dlssInputTerms = (renderer.extraFrameFlags & FrameFlag::DlssInputDirectOnly) != 0 ? DlssInputTerms::Direct
         : (renderer.extraFrameFlags & FrameFlag::DlssInputIndirectOnly) != 0                ? DlssInputTerms::Indirect

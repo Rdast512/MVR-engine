@@ -21,6 +21,8 @@
 
 import types;
 import core.binding;
+import core.blue_noise;
+import core.dominant_lights;
 import core.frame;
 import core.math;
 import lighting.compact_lights;
@@ -98,6 +100,8 @@ struct RegirParametersView
 
 // Specialized false on spot-free scenes (e.g. Sponza, Bistro) to strip 2x Cos + cone ALU from local RIS loops
 [vk::constant_id(21)] const bool kHasSpotLightsSpec = true;
+// M9.3 specialized false outside primary DI passes with dominantLocalLights > 0 (0 overhead on 1.0 presets)
+[vk::constant_id(24)] const bool kGameDominantLightsSpec = false;
 
 // uniform per dispatch; filled by rtxdiBridgeInit
 struct RtxdiBridgeState
@@ -132,8 +136,15 @@ struct RtxdiBridgeState
     uint lightPdfSide;
     // R16F DLSS-RR specular hit distance; kNoneIndex when neither DLSS-RR nor its debug view reads it
     uint specularHitDistanceStorage;
+    // M9.1 sampled 64x4096 STBN atlas
+    uint stbnTexture;
     // GpuRtxdiConstants, for regirParameters
     uint64_t rtxdiConstants;
+    // M9.3 frame root + dominant light count & last loaded light index (DCE'd when !kGameDominantLightsSpec)
+    GpuFrameRoot frameRoot;
+    GpuCameraData camera;
+    uint dominantLightCount;
+    uint lastLoadedLightIndex;
     // offset origin stashed by RAB_SurfaceImportanceSampleBrdf for RAB_TraceRayForLocalLight (m8 I14 F24, C-I14-1)
     float3 brdfRayOrigin;
     // hoisted per-surface BRDF invariants used only inside single-surface RIS loops (0 VGPR cost on RAB_Surface)
@@ -187,7 +198,20 @@ void rtxdiBridgeInit(GpuFrameRoot root)
     gRtxdiBridge.lightPdf = constants[0].lightPdf;
     gRtxdiBridge.lightPdfSide = constants[0].lightPdfSize.x;
     gRtxdiBridge.specularHitDistanceStorage = targets.specularHitDistanceStorage;
+    gRtxdiBridge.stbnTexture = targets.stbnTexture;
     gRtxdiBridge.rtxdiConstants = root.rtxdiConstants;
+    if (kGameDominantLightsSpec)
+    {
+        gRtxdiBridge.frameRoot = root;
+        gRtxdiBridge.camera = camera[0];
+        gRtxdiBridge.dominantLightCount =
+            root.dominantLightGrid != 0 ? min(gameDominantLightCount(root), 4u) : 0u;
+    }
+    else
+    {
+        gRtxdiBridge.dominantLightCount = 0u;
+    }
+    gRtxdiBridge.lastLoadedLightIndex = kNoneIndex;
     gRtxdiBridge.brdfRayOrigin = float3(0.0, 0.0, 0.0);
 }
 
@@ -414,6 +438,7 @@ struct RAB_LightSample
     float3 radiance;
     float3 position; // world position for local lights; unused when distance >= kInfiniteDistance
     float invSolidAnglePdf; // area samples (cos * area / d^2); 0 for deltas and zero-radiance area samples
+    uint lightIndex;        // M9.3 world light index for dominant-light target-PDF exclusion (DCE'd when !kGameDominantLightsSpec)
 };
 
 // bounded endpoint margin for area targets (triangle lights and GI X2, m8 I14 F24): avoids close-range overshoot
@@ -447,6 +472,10 @@ RAB_LightSample sampleDirectionalLight(RAB_LightInfo light)
 // to 0 (see CheckedBuffer)
 RAB_LightInfo RAB_LoadLightInfo(uint index, bool previousFrame)
 {
+    if (kGameDominantLightsSpec)
+    {
+        gRtxdiBridge.lastLoadedLightIndex = index;
+    }
     if (index >= gRtxdiBridge.lightCount)
     {
         return RAB_EmptyLightInfo();
@@ -459,6 +488,10 @@ RAB_LightInfo RAB_LoadLightInfo(uint index, bool previousFrame)
 // a presampled RIS entry's light (lighting.compact_lights); single 32-byte bounds-checked row load
 RAB_LightInfo RAB_LoadCompactLightInfo(uint linearIndex)
 {
+    if (kGameDominantLightsSpec)
+    {
+        gRtxdiBridge.lastLoadedLightIndex = gRtxdiBridge.risBuffer[linearIndex].x & 0x7fffffffu;
+    }
     const CompactLightRow row = gRtxdiBridge.risLightData[linearIndex];
     return unpackCompactLight(row.first, row.second);
 }
@@ -499,6 +532,7 @@ int RAB_TranslateLightIndex(uint lightIndex, bool currentToPrevious)
 RAB_LightSample RAB_SamplePolymorphicLight(RAB_LightInfo light, RAB_Surface surface, float2 uv)
 {
     RAB_LightSample sample;
+    sample.lightIndex = kGameDominantLightsSpec ? gRtxdiBridge.lastLoadedLightIndex : kNoneIndex;
     if (light.type == LightType.Triangle)
     {
         const TriangleLightSample area = sampleTriangleLight(asTriangleLight(light), surface.position, uv);
@@ -511,7 +545,9 @@ RAB_LightSample RAB_SamplePolymorphicLight(RAB_LightInfo light, RAB_Surface surf
     }
     if (light.type == LightType.Directional)
     {
-        return sampleDirectionalLight(light);
+        sample = sampleDirectionalLight(light);
+        sample.lightIndex = kNoneIndex;
+        return sample;
     }
     const LightSample evaluated = evalLocalLight(light, surface.position, kHasSpotLightsSpec);
     sample.l = evaluated.l;
@@ -590,6 +626,15 @@ float3 shadeLightSample(RAB_Surface surface, RAB_LightSample sample)
 
 float RAB_GetLightSampleTargetPdfForSurface(RAB_LightSample sample, RAB_Surface surface)
 {
+    if (kGameDominantLightsSpec && gRtxdiBridge.dominantLightCount > 0u && sample.lightIndex != kNoneIndex)
+    {
+        const uint4 domLights =
+            loadDominantLightsForWorldPos(gRtxdiBridge.frameRoot, gRtxdiBridge.camera, surface.position);
+        if (isLightInDominantSet(domLights, gRtxdiBridge.dominantLightCount, sample.lightIndex))
+        {
+            return 0.0;
+        }
+    }
     if (ENGINE_HOIST_RIS_BRDF)
     {
         if (!RAB_IsSurfaceValid(surface) || !surface.isLit)

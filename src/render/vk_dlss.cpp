@@ -284,6 +284,22 @@ void Dlss::evaluate(const vk::raii::CommandBuffer& cmd, const Frame& frame) cons
     if (useSpecularHitDistance) {
         specularHitDistance = ngxResource(frame.specularHitDistance, renderExtent, false);
     }
+    const bool useDiffuseHitDistance = guides.isDiffuseHitDistanceUsed && frame.diffuseHitDistance.image != nullptr;
+    NVSDK_NGX_Resource_VK diffuseHitDistance{};
+    if (useDiffuseHitDistance) {
+        diffuseHitDistance = ngxResource(frame.diffuseHitDistance, renderExtent, false);
+    }
+    const bool useReflectionMvs =
+        guides.isReflectionMotionVectorsUsed && frame.reflectionMotionVectors.image != nullptr;
+    NVSDK_NGX_Resource_VK reflectionMvs{};
+    if (useReflectionMvs) {
+        reflectionMvs = ngxResource(frame.reflectionMotionVectors, renderExtent, false);
+    }
+    const bool useDisocclusionMask = guides.isDisocclusionMaskUsed && frame.disocclusionMask.image != nullptr;
+    NVSDK_NGX_Resource_VK disocclusionMask{};
+    if (useDisocclusionMask) {
+        disocclusionMask = ngxResource(frame.disocclusionMask, renderExtent, false);
+    }
     NVSDK_NGX_Resource_VK output = ngxResource(frame.output, displayExtent, true);
     // DLSS takes row-major, left-multiply matrices (v * M^T); glm's column-major M has the same 16-float layout
     // (reference/vk_denoise_dlssrr/dlss_rr/src/dlssrr_wrapper.cpp:379-385). Copies: NGX takes non-const pointers
@@ -305,9 +321,12 @@ void Dlss::evaluate(const vk::raii::CommandBuffer& cmd, const Frame& frame) cons
     eval.pInRoughness = &normalRoughness;
     // optional: NGX takes nullptr for an absent guide (reference/vk_gltf_renderer/src/dlss_wrapper.cpp)
     eval.pInSpecularHitDistance = useSpecularHitDistance ? &specularHitDistance : nullptr;
+    eval.pInDiffuseHitDistance = useDiffuseHitDistance ? &diffuseHitDistance : nullptr;
+    eval.pInMotionVectorsReflections = useReflectionMvs ? &reflectionMvs : nullptr;
+    eval.pInDisocclusionMask = useDisocclusionMask ? &disocclusionMask : nullptr;
     // keep the post exposure feedback outside ray reconstruction
     eval.pInExposureTexture = nullptr;
-    eval.InPreExposure = debug.preExposure;
+    eval.InPreExposure = debug.preExposure != 1.0f ? debug.preExposure : frame.preExposure;
     // same sign as the raster offset: measured, the opposite sign shimmers ~20x more on a still camera
     const float jitterSign = debug.isJitterInverted ? -1.0f : 1.0f;
     eval.InJitterOffsetX = frame.jitterPixels.x * jitterSign;

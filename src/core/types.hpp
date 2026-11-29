@@ -1035,8 +1035,25 @@ struct GpuTargets
     // RGBA16F (rgb: primaryWeight = brdf.weight * transmittance, a: luminance(x2Traced)) for Raw 1-Bounce PT + NRC
     // (m8.3 PERF-D1; kNoneIndex outside RawPt + Nrc)
     uint32_t rawIndirectWeightStorage = kNoneIndex;
+    // M9.1 sampled 64x4096 RGBA8_UNORM spatiotemporal blue noise atlas (64 slices of 64x64)
+    uint32_t stbnTexture = kNoneIndex;
+    // M9.2 R16F DLSS-RR diffuse hit distance (lazy; kNoneIndex when unused)
+    uint32_t diffuseHitDistanceStorage = kNoneIndex;
+    // M9.2 RG16F DLSS-RR specular reflection motion vectors (lazy; kNoneIndex when unused)
+    uint32_t reflectionMotionVectorsStorage = kNoneIndex;
+    // M9.2 R8_UNORM DLSS-RR primary disocclusion mask (lazy; kNoneIndex when unused)
+    uint32_t disocclusionMaskStorage = kNoneIndex;
+    // M9.1 R16F ReSTIR DI smoothed stagnancy ping-pong (lazy; kNoneIndex outside DI stagnancy decorrelation)
+    uint32_t diStagnancyStorage = kNoneIndex;
+    uint32_t diStagnancyPrevious = kNoneIndex;
 };
-static_assert(sizeof(GpuTargets) == 220);
+static_assert(sizeof(GpuTargets) == 244);
+static_assert(offsetof(GpuTargets, stbnTexture) == 220);
+static_assert(offsetof(GpuTargets, diffuseHitDistanceStorage) == 224);
+static_assert(offsetof(GpuTargets, reflectionMotionVectorsStorage) == 228);
+static_assert(offsetof(GpuTargets, disocclusionMaskStorage) == 232);
+static_assert(offsetof(GpuTargets, diStagnancyStorage) == 236);
+static_assert(offsetof(GpuTargets, diStagnancyPrevious) == 240);
 static_assert(offsetof(GpuTargets, rawIndirectWeightStorage) == 216);
 static_assert(offsetof(GpuTargets, specularHitDistanceStorage) == 208);
 static_assert(offsetof(GpuTargets, glassDiffuseAlbedoStorage) == 200);
@@ -1239,8 +1256,16 @@ struct GpuFrameRoot
     float inputHistoryWeight = 0.0f;
     // GpuSharcConstants of this frame slot (M8.4); 0 when SHaRC is inactive
     vk::DeviceAddress sharcConstants = 0;
+    // M9 Game Mode flags (GameFlag) and packed scalar parameters (packGameParams)
+    uint32_t gameFlags = 0;
+    uint32_t gameParams = 0;
+    // M9.3 uint4[kDominantClusterCount] 3D frustum cluster top-4 dominant local light indices; 0 when off
+    vk::DeviceAddress dominantLightGrid = 0;
 };
-static_assert(sizeof(GpuFrameRoot) == 256);
+static_assert(sizeof(GpuFrameRoot) == 272);
+static_assert(offsetof(GpuFrameRoot, gameFlags) == 256);
+static_assert(offsetof(GpuFrameRoot, gameParams) == 260);
+static_assert(offsetof(GpuFrameRoot, dominantLightGrid) == 264);
 static_assert(offsetof(GpuFrameRoot, sharcConstants) == 248);
 static_assert(offsetof(GpuFrameRoot, preDenoiserClamp) == 240);
 static_assert(offsetof(GpuFrameRoot, glassFlags) == 224);

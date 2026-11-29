@@ -42,11 +42,17 @@ public:
         bool operator==(const Settings&) const = default;
     };
 
-    // optional evaluate inputs, read per frame: no feature recreation (m8 I16 phase 3)
+    // optional evaluate inputs, read per frame: no feature recreation (m8 I16 phase 3, M9.2)
     struct Guides
     {
         // pInSpecularHitDistance from Frame::specularHitDistance
         bool isSpecularHitDistanceUsed = false;
+        // M9.2: pInDiffuseHitDistance from Frame::diffuseHitDistance
+        bool isDiffuseHitDistanceUsed = false;
+        // M9.2: pInMotionVectorsReflections from Frame::reflectionMotionVectors
+        bool isReflectionMotionVectorsUsed = false;
+        // M9.2: pInDisocclusionMask from Frame::disocclusionMask
+        bool isDisocclusionMaskUsed = false;
 
         bool operator==(const Guides&) const = default;
     };
@@ -79,6 +85,10 @@ public:
         Image normalRoughness;
         // R16F, the primary's specular-lobe hit distance (read with Guides::isSpecularHitDistanceUsed)
         Image specularHitDistance;
+        // M9.2: R16F diffuse hit distance, RG16F virtual reflection motion vectors, R16F disocclusion mask
+        Image diffuseHitDistance;
+        Image reflectionMotionVectors;
+        Image disocclusionMask;
         // display resolution, written
         Image output;
         // render pixels, the offset the raster added to every vertex (y down)
@@ -87,6 +97,8 @@ public:
         glm::mat4 view{1.0f};
         glm::mat4 proj{1.0f};
         float frameDeltaMs = 0.0f;
+        // M9.2: automatic 1-frame pre-exposure scale applied to color before DLSS-RR (1.0 when disabled)
+        float preExposure = 1.0f;
         bool isReset = false;
     };
 

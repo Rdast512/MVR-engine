@@ -1,6 +1,7 @@
 #pragma once
 
 #include "render/denoiser_mode.hpp"
+#include "render/game_mode.hpp"
 #include "render/glass_settings.hpp"
 #include "render/pipeline_modes.hpp"
 #include "render/vk_dlss.hpp"
@@ -46,6 +47,7 @@ struct LabConfig
     SharcCache::Settings sharc{};
     bool isJitterEnabled = true;
     GlassSettings glass{};
+    GameModeSettings game{};
     // attribution only (m8 I16): the DLSS-RR color input's scale and lighting terms
     float dlssInputScale = 1.0f;
     DlssInputTerms dlssInputTerms = DlssInputTerms::All;

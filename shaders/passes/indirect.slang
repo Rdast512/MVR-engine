@@ -1,5 +1,7 @@
 import types;
 import core.binding;
+import core.blue_noise;
+import core.dominant_lights;
 import core.frame;
 import core.math;
 import geometry.hit;
@@ -14,6 +16,12 @@ import raytracing.trace;
 [vk::constant_id(4)] const bool kIndirectSharcMultiBounceSpec = true;
 [vk::constant_id(5)] const bool kIndirectReferenceSpec = true;
 [vk::constant_id(6)] const bool kIndirectSecondaryResamplingSpec = true;
+// M9 Game Mode specialization constants (all off/0 on 1.0 presets -> 0 ALU/VGPR overhead)
+[vk::constant_id(22)] const bool kGameStbnSpec = false;
+[vk::constant_id(25)] const uint kGameIndirectSplitSpec = 0u;      // 0 = SingleLobe, 1 = SplitDiffSpec, 2 = Adaptive2Spp
+[vk::constant_id(26)] const bool kGameMultiBounceSpec = false;     // true when RawPt indirectBounces > 1
+[vk::constant_id(27)] const bool kGamePathRoughnessRegSpec = false;
+[vk::constant_id(28)] const uint kGameSharcOptionsSpec = 0u;       // bit 0: GlossyBounce2, bit 1: AntiLeak
 #define ENGINE_HOIST_RIS_BRDF (!kIndirectSecondaryResamplingSpec)
 
 #include "lighting/rtxdi_bridge.slang"
@@ -24,10 +32,10 @@ import raytracing.trace;
 #include "gi/nrc_bridge.slang"
 #include "gi/sharc_bridge.slang"
 
-// indirect pass (spec/m4/g2_indirect_pass.md): one BRDF-sampled ray query per pixel from the primary guide surface,
-// shaded at its hit X2 with emission and one RIS-sampled light, written directly to indirectRadiance (RawPt) or packed
-// into the initial ReSTIR GI reservoir. M8.5 P3: specialized by cache mode, RawPt/RestirGi, SHaRC bounce count,
-// reference path tracer, and secondary DI resampling so active variants strip dead ray loops and unused cache state.
+// indirect pass (spec/m4/g2_indirect_pass.md, M8.5 P3, M9.1–M9.4): traces bounce-1 (or 1..4 bounce RawPt) BRDF rays
+// from the primary guide surface, shades hits with emission + secondary NEE + NRC/SHaRC tail, writes indirectRadiance
+// directly (RawPt) or packs initial ReSTIR GI reservoirs, and writes DLSS-RR specular/diffuse hit distances and
+// virtual-image reflection motion vectors.
 
 static const uint kIndirectTile = 8; // matches src/render/vk_renderer.cpp kFullscreenTile
 
@@ -36,6 +44,8 @@ static const uint kIndirectTile = 8; // matches src/render/vk_renderer.cpp kFull
 // RTXDI's per-pass seeds stop at 31; NRC update takes 41..42, SHaRC update takes 44..45
 static const uint kReferencePathSeed = 43;
 static const uint kSharcQueryPathSeed = 46;
+static const uint kGameMultiBounceSeed = 47;
+static const uint kGameAdaptiveSecondSeed = 48;
 
 // the primary surface's BRDF ray. isSampled: a lit primary drew a direction; isActive: it is traced (pdf > 0)
 struct PrimaryBounce
@@ -49,7 +59,7 @@ struct PrimaryBounce
     bool isSpecularLobe;
 };
 
-PrimaryBounce samplePrimaryBounce(GpuFrameRoot root, uint2 pixel)
+PrimaryBounce makeEmptyBounce()
 {
     PrimaryBounce bounce;
     bounce.weight = float3(0.0, 0.0, 0.0);
@@ -59,26 +69,67 @@ PrimaryBounce samplePrimaryBounce(GpuFrameRoot root, uint2 pixel)
     bounce.ray.Direction = float3(0.0, 0.0, 1.0);
     bounce.ray.TMin = 0.0;
     bounce.ray.TMax = kMissDistance;
-    // unlit primaries take no light, as in ReSTIR DI
-    const RAB_Surface primary = RAB_GetGBufferSurface(int2(pixel), false);
-    bounce.isSampled = RAB_IsSurfaceValid(primary) && primary.isLit;
+    bounce.isSampled = false;
     bounce.isActive = false;
     bounce.isSpecularLobe = false;
+    return bounce;
+}
+
+PrimaryBounce samplePrimaryBounceFromSurface(GpuFrameRoot root, RAB_Surface primary, uint2 pixel, uint frameIndex,
+                                             uint seed, uint stbnDim)
+{
+    PrimaryBounce bounce = makeEmptyBounce();
+    bounce.isSampled = RAB_IsSurfaceValid(primary) && primary.isLit;
     if (bounce.isSampled)
     {
-        const uint frameIndex = bdaPtr<GpuRtxdiConstants>(root.rtxdiConstants)[0].runtime.frameIndex;
-        RTXDI_RandomSamplerState rng =
-            RTXDI_InitRandomSampler(pixel, frameIndex, RTXDI_GI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED);
-        const float3 u = float3(RTXDI_GetNextRandom(rng), RTXDI_GetNextRandom(rng), RTXDI_GetNextRandom(rng));
+        float3 u;
+        if (kGameStbnSpec && gRtxdiBridge.stbnTexture != kNoneIndex)
+        {
+            u = sampleStbn3(gRtxdiBridge.stbnTexture, pixel, frameIndex, stbnDim);
+        }
+        else
+        {
+            RTXDI_RandomSamplerState rng = RTXDI_InitRandomSampler(pixel, frameIndex, seed);
+            u = float3(RTXDI_GetNextRandom(rng), RTXDI_GetNextRandom(rng), RTXDI_GetNextRandom(rng));
+        }
         const BrdfSample brdf = sampleBrdf(primary.normal, primary.diffuseAlbedo, primary.specularF0,
                                            primary.roughness, primary.viewDir, u);
         bounce.weight = brdf.weight;
         bounce.pdf = brdf.pdf;
         bounce.primaryRoughness = primary.roughness;
-        // normal maps can tilt n so a sample lies below the triangle's geometric plane (RTXDI BrdfRayTracing.hlsl)
         bounce.isActive = brdf.pdf > 0.0 && dot(primary.geoNormal, brdf.l) > 0.0;
-        // f0 == 0 surfaces write zero SpecAlbedo (envBrdfApprox), so report no specular hit distance
         bounce.isSpecularLobe = brdf.isSpecularLobe && any(primary.specularF0 > 0.0);
+        bounce.ray.Origin = rasterRayOrigin(primary);
+        bounce.ray.Direction = brdf.l;
+    }
+    return bounce;
+}
+
+PrimaryBounce sampleSplitLobeBounce(GpuFrameRoot root, RAB_Surface primary, uint2 pixel, uint frameIndex,
+                                    bool isSpecular, uint seed, uint stbnDim)
+{
+    PrimaryBounce bounce = makeEmptyBounce();
+    bounce.isSampled = RAB_IsSurfaceValid(primary) && primary.isLit;
+    if (bounce.isSampled)
+    {
+        float2 u2;
+        if (kGameStbnSpec && gRtxdiBridge.stbnTexture != kNoneIndex)
+        {
+            u2 = sampleStbn2(gRtxdiBridge.stbnTexture, pixel, frameIndex, stbnDim);
+        }
+        else
+        {
+            RTXDI_RandomSamplerState rng = RTXDI_InitRandomSampler(pixel, frameIndex, seed);
+            u2 = float2(RTXDI_GetNextRandom(rng), RTXDI_GetNextRandom(rng));
+        }
+        const BrdfSample brdf = isSpecular
+            ? sampleSpecularBrdf(primary.normal, primary.specularF0, primary.roughness, primary.viewDir, u2)
+            : sampleDiffuseBrdf(primary.normal, primary.diffuseAlbedo, primary.specularF0, primary.viewDir, u2);
+        bounce.weight = brdf.weight;
+        bounce.pdf = brdf.pdf;
+        bounce.primaryRoughness = primary.roughness;
+        bounce.isActive = brdf.pdf > 0.0 && dot(primary.geoNormal, brdf.l) > 0.0;
+        bounce.isSpecularLobe = isSpecular && any(primary.specularF0 > 0.0);
         bounce.ray.Origin = rasterRayOrigin(primary);
         bounce.ray.Direction = brdf.l;
     }
@@ -102,14 +153,360 @@ static const float kMaxIndirectRadiance = 10.0;
 // RTXDI sample minSecondaryRoughness (LightingPasses.cpp)
 static const float kMinSecondaryRoughness = 0.5;
 
-// the query sits on the path's first cache vertex: the termination heuristic is off in this pass's copy of the
-// constants (one ray per pixel, spec §11.3)
 NrcContext nrcQueryContext(GpuFrameRoot root, uint2 pixel)
 {
     NrcConstants constants = nrcBridgeInit(root);
     constants.enableTerminationHeuristic = 0;
     const NrcBuffers buffers = {};
     return NrcCreateContext(constants, buffers, pixel);
+}
+
+// M9.2 virtual-image reflection motion vector (render pixels from current to previous frame)
+float2 computeReflectionMotionVector(GpuFrameRoot root, GpuCameraData camera, float2 targetSize, float3 primaryPos,
+                                     float3 viewDir, float3 rayDir, bool isHit, float hitT)
+{
+    if (!hasHistory(root))
+    {
+        return float2(0.0, 0.0);
+    }
+    if (isHit)
+    {
+        const float3 virtualPos = primaryPos - viewDir * hitT;
+        const float4 curClip = mul(camera.viewProj, float4(virtualPos, 1.0));
+        const float4 prevClip = mul(camera.prevViewProj, float4(virtualPos, 1.0));
+        if (curClip.w > 0.0 && prevClip.w > 0.0)
+        {
+            return (prevClip.xy / prevClip.w - curClip.xy / curClip.w) * 0.5 * targetSize;
+        }
+        return float2(0.0, 0.0);
+    }
+    const float4 curClip = mul(camera.viewProj, float4(rayDir, 0.0));
+    const float4 prevClip = mul(camera.prevViewProj, float4(rayDir, 0.0));
+    if (curClip.w > 0.0 && prevClip.w > 0.0)
+    {
+        return (prevClip.xy / prevClip.w - curClip.xy / curClip.w) * 0.5 * targetSize;
+    }
+    return float2(0.0, 0.0);
+}
+
+struct BounceTraceResult
+{
+    bool isHit;
+    float hitT;
+    float3 radiance;
+    RAB_Surface terminalSurface;
+    float terminalHitDist;
+    float3 terminalWeight;
+    bool hasTerminalSurface;
+};
+
+// Traces and shades one primary indirect bounce (including SHaRC query/continuation, multi-bounce RawPt,
+// path-space roughness regularization, and firefly clamp).
+BounceTraceResult traceAndShadeBounce(GpuFrameRoot root, GpuRtxdiConstants constants, PrimaryBounce bounce,
+                                      uint2 pixel, bool isRawIndirect, bool isNrcPathCompiled,
+                                      bool isSharcPathCompiled, uint seedOffset)
+{
+    BounceTraceResult res;
+    res.isHit = false;
+    res.hitT = 0.0;
+    res.radiance = float3(0.0, 0.0, 0.0);
+    res.terminalSurface = {};
+    res.terminalHitDist = 0.0;
+    res.terminalWeight = float3(1.0, 1.0, 1.0);
+    res.hasTerminalSurface = false;
+
+    if (!bounce.isActive)
+    {
+        return res;
+    }
+    RayHit hit = {};
+    if (!traceClosest(root, bounce.ray, hit))
+    {
+        return res;
+    }
+    res.isHit = true;
+    res.hitT = hit.t;
+
+    const float primaryDistance = length(bounce.ray.Origin - gRtxdiBridge.cameraPos);
+    const bool isSharcActive =
+        isSharcPathCompiled &&
+        (kIndirectCacheSpec == 2u || (root.sharcConstants != 0 && constants.giReferenceBounces == 0));
+    const float roughFloor = kGamePathRoughnessRegSpec ? gamePathRoughnessFloor(root) : 0.0;
+
+    float3 radiance = float3(0.0, 0.0, 0.0);
+    RAB_Surface secondarySurface = {};
+    float3 terminalWeight = float3(1.0, 1.0, 1.0);
+    float terminalHitDist = hit.t;
+    bool hasTerminal = true;
+
+    if (isSharcActive)
+    {
+        const GpuSharcConstants sharc = loadSharcConstants(root);
+        const SharcSdkParams sharcParams = sharcSdkParamsFrom(sharc);
+        const float3 hitObjPos =
+            hit.objectPos[0] + (hit.objectPos[1] - hit.objectPos[0]) * hit.barycentrics.x +
+            (hit.objectPos[2] - hit.objectPos[0]) * hit.barycentrics.y;
+        const float3 hitWorldPos = mul(hit.objectToWorld, float4(hitObjPos, 1.0));
+        const bool isVoxelEligible =
+            sharcCanQueryVoxel(sharcParams, hitWorldPos, hit.t, bounce.isSpecularLobe, bounce.primaryRoughness);
+        PathHit secondary = shadeRayHit(root, hit, bounce.ray, primaryDistance, false, !isVoxelEligible);
+        bool isSharcCacheHit = false;
+        if (isVoxelEligible && secondary.surface.isLit)
+        {
+            float3 queryPos = secondary.surface.position;
+            // M9.4 thin-wall anti-leak: offset lookup along geometric normal by a fraction of local voxel size
+            if ((kGameSharcOptionsSpec & 2u) != 0u)
+            {
+                const float vox = sharcVoxelSizeAt(sharcParams, queryPos);
+                queryPos += secondary.surface.geoNormal * min(vox * 0.25, 0.05);
+            }
+            const SharcSdkHit hitData = sharcMakeHitData(sharc, queryPos, secondary.surface.geoNormal,
+                                                         secondary.surface.diffuseAlbedo,
+                                                         secondary.surface.specularF0, secondary.emissive);
+            float3 cachedRadiance = float3(0.0, 0.0, 0.0);
+            if (sharcQueryCachedRadiance(sharcParams, hitData, cachedRadiance) &&
+                sharcIsFiniteFloat3(cachedRadiance))
+            {
+                radiance = max(cachedRadiance, 0.0);
+                isSharcCacheHit = true;
+            }
+        }
+        if (!isSharcCacheHit)
+        {
+            if (isVoxelEligible)
+            {
+                secondary = shadeRayHit(root, hit, bounce.ray, primaryDistance, false, true);
+            }
+            RTXDI_RandomSamplerState rng = RTXDI_InitRandomSampler(
+                pixel, constants.runtime.frameIndex,
+                RTXDI_SECONDARY_DI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED + seedOffset);
+            RTXDI_RandomSamplerState coherentRng = initCoherentRandomSampler(
+                constants, pixel, constants.runtime.frameIndex,
+                RTXDI_SECONDARY_DI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED + seedOffset);
+            float3 spawnOrigin = safeSpawnPoint(hit, secondary.surface.geoNormal);
+            RAB_Surface shadedSecondary = secondary.surface;
+            if (!isRawIndirect && (constants.giFlags & kGiFlagSecondaryRoughnessFloor) != 0)
+            {
+                shadedSecondary.roughness = max(shadedSecondary.roughness, kMinSecondaryRoughness);
+            }
+            if (kGamePathRoughnessRegSpec)
+            {
+                shadedSecondary.roughness =
+                    max(shadedSecondary.roughness, min(1.0, bounce.primaryRoughness + roughFloor));
+            }
+            radiance = secondary.emissive +
+                       secondaryDirectLight(root, shadedSecondary, spawnOrigin, constants, rng, coherentRng,
+                                            kIndirectSecondaryResamplingSpec);
+            // M9.4 SHaRC glossy-only bounce-2: skip bounce 2 on diffuse rays (q=1 speed on diffuse, q=2 quality on glossy)
+            const bool allowSharcContinue =
+                ((kGameSharcOptionsSpec & 1u) == 0u) || bounce.isSpecularLobe || bounce.primaryRoughness < 0.45;
+            if (kIndirectSharcMultiBounceSpec && allowSharcContinue && secondary.surface.isLit &&
+                sharc.maxQueryBounces > 1u)
+            {
+                RTXDI_RandomSamplerState pathRng =
+                    RTXDI_InitRandomSampler(pixel, constants.runtime.frameIndex, kSharcQueryPathSeed + seedOffset);
+                RAB_Surface curSurface = shadedSecondary;
+                float curPathLength = primaryDistance + hit.t;
+                float3 throughput = float3(1.0, 1.0, 1.0);
+                RayDesc nextRay;
+                nextRay.Origin = float3(0.0, 0.0, 0.0);
+                nextRay.Direction = float3(0.0, 0.0, 1.0);
+                nextRay.TMin = 0.0;
+                nextRay.TMax = kMissDistance;
+                for (uint bounceIdx = 2u; bounceIdx <= sharc.maxQueryBounces; ++bounceIdx)
+                {
+                    if (!curSurface.isLit)
+                    {
+                        break;
+                    }
+                    const float3 u = float3(RTXDI_GetNextRandom(pathRng), RTXDI_GetNextRandom(pathRng),
+                                            RTXDI_GetNextRandom(pathRng));
+                    const BrdfSample brdf =
+                        sampleBrdf(curSurface.normal, curSurface.diffuseAlbedo, curSurface.specularF0,
+                                   curSurface.roughness, curSurface.viewDir, u);
+                    if (brdf.pdf <= 0.0 || dot(curSurface.geoNormal, brdf.l) <= 0.0)
+                    {
+                        break;
+                    }
+                    throughput *= brdf.weight;
+                    nextRay.Origin = spawnOrigin;
+                    nextRay.Direction = brdf.l;
+                    RayHit nextHit;
+                    if (!traceClosest(root, nextRay, nextHit))
+                    {
+                        break;
+                    }
+                    const PathHit nextShaded = shadeRayHit(root, nextHit, nextRay, curPathLength);
+                    curPathLength += nextHit.t;
+                    const bool isNextSpecular = brdf.isSpecularLobe && any(curSurface.specularF0 > 0.0);
+                    if (nextShaded.surface.isLit &&
+                        sharcCanQueryVoxel(sharcParams, nextShaded.surface.position, nextHit.t, isNextSpecular,
+                                           curSurface.roughness))
+                    {
+                        float3 nextQueryPos = nextShaded.surface.position;
+                        if ((kGameSharcOptionsSpec & 2u) != 0u)
+                        {
+                            const float vox = sharcVoxelSizeAt(sharcParams, nextQueryPos);
+                            nextQueryPos += nextShaded.surface.geoNormal * min(vox * 0.25, 0.05);
+                        }
+                        const SharcSdkHit nextHitData = sharcMakeHitData(
+                            sharc, nextQueryPos, nextShaded.surface.geoNormal, nextShaded.surface.diffuseAlbedo,
+                            nextShaded.surface.specularF0, nextShaded.emissive);
+                        float3 nextCached = float3(0.0, 0.0, 0.0);
+                        if (sharcQueryCachedRadiance(sharcParams, nextHitData, nextCached) &&
+                            sharcIsFiniteFloat3(nextCached))
+                        {
+                            radiance += throughput * max(nextCached, 0.0);
+                            break;
+                        }
+                    }
+                    spawnOrigin = safeSpawnPoint(nextHit, nextShaded.surface.geoNormal);
+                    RAB_Surface nextSurf = nextShaded.surface;
+                    if (kGamePathRoughnessRegSpec)
+                    {
+                        nextSurf.roughness = max(nextSurf.roughness, min(1.0, curSurface.roughness + roughFloor));
+                    }
+                    radiance += throughput *
+                                (nextShaded.emissive +
+                                 directLightAt(root, nextSurf, spawnOrigin, constants, rng, coherentRng));
+                    curSurface = nextSurf;
+                }
+            }
+        }
+        secondarySurface = secondary.surface;
+    }
+    else
+    {
+        const PathHit secondary = shadeRayHit(root, hit, bounce.ray, primaryDistance);
+        RTXDI_RandomSamplerState rng = RTXDI_InitRandomSampler(
+            pixel, constants.runtime.frameIndex, RTXDI_SECONDARY_DI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED + seedOffset);
+        RTXDI_RandomSamplerState coherentRng = initCoherentRandomSampler(
+            constants, pixel, constants.runtime.frameIndex,
+            RTXDI_SECONDARY_DI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED + seedOffset);
+        float3 spawnOrigin = safeSpawnPoint(hit, secondary.surface.geoNormal);
+        RAB_Surface shadedSecondary = secondary.surface;
+        if (!isRawIndirect && (constants.giFlags & kGiFlagSecondaryRoughnessFloor) != 0)
+        {
+            shadedSecondary.roughness = max(shadedSecondary.roughness, kMinSecondaryRoughness);
+        }
+        if (kGamePathRoughnessRegSpec)
+        {
+            shadedSecondary.roughness =
+                max(shadedSecondary.roughness, min(1.0, bounce.primaryRoughness + roughFloor));
+        }
+        radiance = secondary.emissive +
+                   secondaryDirectLight(root, shadedSecondary, spawnOrigin, constants, rng, coherentRng,
+                                        kIndirectSecondaryResamplingSpec);
+        secondarySurface = secondary.surface;
+
+        if (kIndirectReferenceSpec && constants.giReferenceBounces > 0)
+        {
+            RTXDI_RandomSamplerState pathRng =
+                RTXDI_InitRandomSampler(pixel, constants.runtime.frameIndex, kReferencePathSeed + seedOffset);
+            radiance += referencePathRadiance(root, shadedSecondary, spawnOrigin, constants.giReferenceBounces,
+                                              primaryDistance + hit.t, constants, pathRng, rng, coherentRng);
+        }
+        // M9.4 configurable multi-bounce RawPt (2..4 bounces), terminating into NRC on the final hit when active
+        else if (kGameMultiBounceSpec && isRawIndirect)
+        {
+            const uint maxBounces = gameIndirectBounces(root);
+            if (maxBounces > 1u && shadedSecondary.isLit)
+            {
+                RTXDI_RandomSamplerState pathRng =
+                    RTXDI_InitRandomSampler(pixel, constants.runtime.frameIndex, kGameMultiBounceSeed + seedOffset);
+                RAB_Surface curSurface = shadedSecondary;
+                float curPathLength = primaryDistance + hit.t;
+                float3 throughput = float3(1.0, 1.0, 1.0);
+                RayDesc nextRay;
+                nextRay.TMin = 0.0;
+                nextRay.TMax = kMissDistance;
+                for (uint b = 2u; b <= maxBounces; ++b)
+                {
+                    if (!curSurface.isLit)
+                    {
+                        hasTerminal = false;
+                        break;
+                    }
+                    const float3 u = float3(RTXDI_GetNextRandom(pathRng), RTXDI_GetNextRandom(pathRng),
+                                            RTXDI_GetNextRandom(pathRng));
+                    const BrdfSample brdf =
+                        sampleBrdf(curSurface.normal, curSurface.diffuseAlbedo, curSurface.specularF0,
+                                   curSurface.roughness, curSurface.viewDir, u);
+                    if (brdf.pdf <= 0.0 || dot(curSurface.geoNormal, brdf.l) <= 0.0)
+                    {
+                        hasTerminal = false;
+                        break;
+                    }
+                    throughput *= brdf.weight;
+                    nextRay.Origin = spawnOrigin;
+                    nextRay.Direction = brdf.l;
+                    RayHit nextHit;
+                    if (!traceClosest(root, nextRay, nextHit))
+                    {
+                        hasTerminal = false;
+                        break;
+                    }
+                    const PathHit nextShaded = shadeRayHit(root, nextHit, nextRay, curPathLength);
+                    curPathLength += nextHit.t;
+                    spawnOrigin = safeSpawnPoint(nextHit, nextShaded.surface.geoNormal);
+                    RAB_Surface nextSurf = nextShaded.surface;
+                    if (kGamePathRoughnessRegSpec)
+                    {
+                        nextSurf.roughness = max(nextSurf.roughness, min(1.0, curSurface.roughness + roughFloor));
+                    }
+                    radiance += throughput *
+                                (nextShaded.emissive +
+                                 directLightAt(root, nextSurf, spawnOrigin, constants, rng, coherentRng));
+                    curSurface = nextSurf;
+                    secondarySurface = nextSurf;
+                    terminalHitDist = nextHit.t;
+                    terminalWeight = throughput;
+                    hasTerminal = nextSurf.isLit;
+                }
+            }
+        }
+    }
+
+    if ((constants.giFlags & kGiFlagFireflyClamp) != 0)
+    {
+        const float secondaryLuminance = luminance(radiance);
+        if (secondaryLuminance > kMaxIndirectRadiance)
+        {
+            radiance *= kMaxIndirectRadiance / secondaryLuminance;
+        }
+    }
+
+    res.radiance = radiance;
+    res.terminalSurface = secondarySurface;
+    res.terminalHitDist = terminalHitDist;
+    res.terminalWeight = terminalWeight;
+    res.hasTerminalSurface = hasTerminal && secondarySurface.isLit;
+    return res;
+}
+
+// M9.4 adaptive edge/disocclusion check for AdaptiveTwoSpp (zero extra rays: reads disocclusion & neighbor surface)
+bool isHighVarianceEdgePixel(GpuTargets targets, uint2 pixel, RAB_Surface primary)
+{
+    if (targets.disocclusionMaskStorage != kNoneIndex)
+    {
+        if (storageTex2D<float, kImageFormatR16f>(targets.disocclusionMaskStorage)[pixel] > 0.5)
+        {
+            return true;
+        }
+    }
+    const uint2 rightPx = min(pixel + uint2(1u, 0u), targets.renderSize - 1u);
+    const uint2 downPx = min(pixel + uint2(0u, 1u), targets.renderSize - 1u);
+    const uint4 rightPacked = uint4Tex2D(targets.current.sampled[kGuideSurface]).Load(int3(rightPx, 0));
+    const uint4 downPacked = uint4Tex2D(targets.current.sampled[kGuideSurface]).Load(int3(downPx, 0));
+    if (rightPacked.x == 0u || downPacked.x == 0u)
+    {
+        return true;
+    }
+    const float dR = abs(asfloat(rightPacked.x) - primary.viewDepth) / max(primary.viewDepth, 1.0e-4);
+    const float dD = abs(asfloat(downPacked.x) - primary.viewDepth) / max(primary.viewDepth, 1.0e-4);
+    const float nR = dot(unpackOct16(rightPacked.y), primary.normal);
+    const float nD = dot(unpackOct16(downPacked.y), primary.normal);
+    return (dR > 0.08 || dD > 0.08 || nR < 0.85 || nD < 0.85);
 }
 
 [shader("compute")]
@@ -170,16 +567,22 @@ void indirectMain(uint3 id : SV_DispatchThreadID)
         {
             storageTex2D<float, kImageFormatR16f>(gRtxdiBridge.specularHitDistanceStorage)[pixel] = 0.0;
         }
+        if (targets.diffuseHitDistanceStorage != kNoneIndex)
+        {
+            storageTex2D<float, kImageFormatR16f>(targets.diffuseHitDistanceStorage)[pixel] = 0.0;
+        }
+        if (targets.reflectionMotionVectorsStorage != kNoneIndex)
+        {
+            storageTex2D<float2, kImageFormatRg16f>(targets.reflectionMotionVectorsStorage)[pixel] = float2(0.0, 0.0);
+        }
         return;
     }
 
-    const PrimaryBounce bounce = samplePrimaryBounce(root, pixel);
-    const RayDesc ray = bounce.ray;
-    const float pdf = bounce.pdf;
-    const bool isActive = bounce.isActive;
-
-    RayHit hit = {};
-    const bool isHit = isActive && traceClosest(root, ray, hit);
+    const RAB_Surface primary = RAB_GetGBufferSurface(int2(pixel), false);
+    const bool isPrimaryLit = RAB_IsSurfaceValid(primary) && primary.isLit;
+    const uint frameIndex = constants.runtime.frameIndex;
+    const bool hasNrcEngine =
+        isNrcPathCompiled && root.cacheConstants != 0 && bdaPtr<GpuNrcConstants>(root.cacheConstants)->counters != 0;
 
     RTXDI_GIReservoir reservoir = RTXDI_EmptyGIReservoir();
     float3 rawRadiance = float3(0.0, 0.0, 0.0);
@@ -187,199 +590,180 @@ void indirectMain(uint3 id : SV_DispatchThreadID)
     RAB_Surface nrcSurface = {};
     float nrcHitDistance = 0.0;
     bool hasNrcHit = false;
-    if (isHit)
-    {
-        const float primaryDistance = length(ray.Origin - gRtxdiBridge.cameraPos);
-        const bool isSharcActive =
-            isSharcPathCompiled &&
-            (kIndirectCacheSpec == 2u || (root.sharcConstants != 0 && constants.giReferenceBounces == 0));
+    bool hasPrimaryMiss = false;
 
-        float3 radiance = float3(0.0, 0.0, 0.0);
-        RAB_Surface secondarySurface = {};
-        if (isSharcActive)
+    float specularHitDistance = 0.0;
+    float diffuseHitDistance = 0.0;
+    float2 reflMotion = float2(0.0, 0.0);
+    const bool writeReflMv = targets.reflectionMotionVectorsStorage != kNoneIndex;
+    const GpuCameraData camera = writeReflMv ? loadCamera(root) : (GpuCameraData)0;
+    const float2 targetSize = float2(targets.renderSize);
+
+    // M9.4 Split Diffuse + Specular path (RawPt on glossy/metallic pixels with both lobes active)
+    const bool doSplitLobes = kGameIndirectSplitSpec != 0u && isRawIndirect && isPrimaryLit &&
+                              primary.roughness < 0.85 && any(primary.specularF0 > 0.0) &&
+                              luminance(primary.diffuseAlbedo) > 0.0 &&
+                              brdfSpecularProbability(primary.normal, primary.diffuseAlbedo, primary.specularF0,
+                                                      primary.viewDir) >= 0.05;
+    const bool doAdaptiveExtra = kGameIndirectSplitSpec == 2u && isRawIndirect && isPrimaryLit &&
+                                 isHighVarianceEdgePixel(targets, pixel, primary);
+    // Single call site to traceAndShadeBounce keeps SPIR-V compile fast and VGPR count low across all specializations.
+    // When kGameIndirectSplitSpec == 0 (all 1.0 presets), passCount is compile-time 1 and the loop vanishes.
+    const uint basePasses = doSplitLobes ? 2u : 1u;
+    const uint passCount = kGameIndirectSplitSpec == 0u ? 1u : (basePasses + (doAdaptiveExtra ? 1u : 0u));
+
+    for (uint passIdx = 0u; passIdx < passCount; ++passIdx)
+    {
+        const bool isSpecPass = doSplitLobes && passIdx == 1u;
+        const bool isExtraPass = (kGameIndirectSplitSpec == 2u) && (passIdx == basePasses);
+        const uint seedOffset = isExtraPass ? 37u : (isSpecPass ? 19u : 0u);
+        const uint stbnSlot = isExtraPass ? 2u : (isSpecPass ? 1u : 0u);
+
+        PrimaryBounce bounce;
+        if (isExtraPass)
         {
-            const GpuSharcConstants sharc = loadSharcConstants(root);
-            const SharcSdkParams sharcParams = sharcSdkParamsFrom(sharc);
-            const float3 hitObjPos =
-                hit.objectPos[0] + (hit.objectPos[1] - hit.objectPos[0]) * hit.barycentrics.x +
-                (hit.objectPos[2] - hit.objectPos[0]) * hit.barycentrics.y;
-            const float3 hitWorldPos = mul(hit.objectToWorld, float4(hitObjPos, 1.0));
-            const bool isVoxelEligible = sharcCanQueryVoxel(sharcParams, hitWorldPos, hit.t, bounce.isSpecularLobe,
-                                                            bounce.primaryRoughness);
-            // SHaRC queries use geoNormal + albedo/f0/emissive: skip normal map/tangents/RNG when cache hits
-            PathHit secondary = shadeRayHit(root, hit, ray, primaryDistance, false, !isVoxelEligible);
-            bool isSharcCacheHit = false;
-            if (isVoxelEligible && secondary.surface.isLit)
+            bounce = samplePrimaryBounceFromSurface(root, primary, pixel, frameIndex, kGameAdaptiveSecondSeed, stbnSlot);
+        }
+        else if (doSplitLobes)
+        {
+            bounce = sampleSplitLobeBounce(root, primary, pixel, frameIndex, isSpecPass,
+                                           RTXDI_GI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED + seedOffset, stbnSlot);
+        }
+        else
+        {
+            bounce = samplePrimaryBounceFromSurface(root, primary, pixel, frameIndex,
+                                                    RTXDI_GI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED, stbnSlot);
+        }
+
+        const bool passNrcAllowed = isNrcPathCompiled && (!isExtraPass);
+        const BounceTraceResult res = traceAndShadeBounce(
+            root, constants, bounce, pixel, isRawIndirect, passNrcAllowed, isSharcPathCompiled, seedOffset);
+
+        if (isExtraPass)
+        {
+            float3 extraRad = float3(0.0, 0.0, 0.0);
+            if (res.isHit)
             {
-                const SharcSdkHit hitData = sharcMakeHitData(sharc, secondary.surface.position,
-                                                             secondary.surface.geoNormal,
-                                                             secondary.surface.diffuseAlbedo,
-                                                             secondary.surface.specularF0, secondary.emissive);
-                float3 cachedRadiance = float3(0.0, 0.0, 0.0);
-                if (sharcQueryCachedRadiance(sharcParams, hitData, cachedRadiance) &&
-                    sharcIsFiniteFloat3(cachedRadiance))
+                float3 extraW = bounce.weight;
+                if (kGlassShadowTransmittanceSpec && (root.glassFlags & kGlassFlagShadowTransmittance) != 0 &&
+                    any(res.radiance > 0.0))
                 {
-                    // SHaRC stores total outgoing radiance (direct + multi-bounce): skips secondaryDirectLight shadow ray
-                    radiance = max(cachedRadiance, 0.0);
-                    isSharcCacheHit = true;
+                    extraW *= rawReconnectionTransmittance(root, bounce.ray.Origin, res.terminalSurface.position);
                 }
+                extraRad = res.radiance * extraW;
             }
-            if (!isSharcCacheHit)
+            // Average bounce-1 traced radiance 50/50; NRC multi-bounce tail is queried once so its weight stays 1x
+            rawRadiance = 0.5 * (rawRadiance + extraRad);
+            continue;
+        }
+
+        if (res.isHit)
+        {
+            const bool hasNrcQuery = hasNrcEngine && passNrcAllowed && res.hasTerminalSurface;
+            if (isRawIndirect)
             {
-                if (isVoxelEligible)
+                float3 primaryWeight = bounce.weight;
+                if (kGlassShadowTransmittanceSpec && (root.glassFlags & kGlassFlagShadowTransmittance) != 0 &&
+                    (any(res.radiance > 0.0) || hasNrcQuery))
                 {
-                    secondary = shadeRayHit(root, hit, ray, primaryDistance, false, true);
+                    primaryWeight *=
+                        rawReconnectionTransmittance(root, bounce.ray.Origin, res.terminalSurface.position);
                 }
-                RTXDI_RandomSamplerState rng = RTXDI_InitRandomSampler(
-                    pixel, constants.runtime.frameIndex, RTXDI_SECONDARY_DI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED);
-                RTXDI_RandomSamplerState coherentRng = initCoherentRandomSampler(
-                    constants, pixel, constants.runtime.frameIndex,
-                    RTXDI_SECONDARY_DI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED);
-                float3 spawnOrigin = safeSpawnPoint(hit, secondary.surface.geoNormal);
-                RAB_Surface shadedSecondary = secondary.surface;
-                if (!isRawIndirect && (constants.giFlags & kGiFlagSecondaryRoughnessFloor) != 0)
+                rawRadiance += res.radiance * primaryWeight;
+                if (hasNrcQuery)
                 {
-                    shadedSecondary.roughness = max(shadedSecondary.roughness, kMinSecondaryRoughness);
-                }
-                radiance = secondary.emissive +
-                           secondaryDirectLight(root, shadedSecondary, spawnOrigin, constants, rng, coherentRng,
-                                                kIndirectSecondaryResamplingSpec);
-                if (kIndirectSharcMultiBounceSpec && secondary.surface.isLit && sharc.maxQueryBounces > 1u)
-                {
-                    RTXDI_RandomSamplerState pathRng =
-                        RTXDI_InitRandomSampler(pixel, constants.runtime.frameIndex, kSharcQueryPathSeed);
-                    RAB_Surface curSurface = shadedSecondary;
-                    float curPathLength = primaryDistance + hit.t;
-                    float3 throughput = float3(1.0, 1.0, 1.0);
-                    RayDesc nextRay;
-                    nextRay.Origin = float3(0.0, 0.0, 0.0);
-                    nextRay.Direction = float3(0.0, 0.0, 1.0);
-                    nextRay.TMin = 0.0;
-                    nextRay.TMax = kMissDistance;
-                    for (uint bounceIdx = 2u; bounceIdx <= sharc.maxQueryBounces; ++bounceIdx)
+                    const float3 nrcW = primaryWeight * res.terminalWeight;
+                    if (!hasNrcHit)
                     {
-                        if (!curSurface.isLit)
+                        rawWeightAndLum = float4(min(nrcW, float3(65504.0, 65504.0, 65504.0)),
+                                                 min(luminance(res.radiance), 65504.0));
+                        nrcSurface = res.terminalSurface;
+                        nrcHitDistance = res.terminalHitDist;
+                        hasNrcHit = true;
+                    }
+                    else
+                    {
+                        // Unbiased probabilistic NRC query selection across diffuse + specular split lobes:
+                        // E[w / p * NRC] = diffWeight * NRC(diffHit) + specWeight * NRC(specHit)
+                        const float w0 = max(luminance(rawWeightAndLum.rgb), 1.0e-6);
+                        const float w1 = max(luminance(nrcW), 1.0e-6);
+                        const float qSpec = clamp(w1 / (w0 + w1), 0.1, 0.9);
+                        float uSel;
+                        if (kGameStbnSpec && gRtxdiBridge.stbnTexture != kNoneIndex)
                         {
-                            break;
+                            uSel = sampleStbn4(gRtxdiBridge.stbnTexture, pixel, frameIndex, 1u).w;
                         }
-                        const float3 u = float3(RTXDI_GetNextRandom(pathRng), RTXDI_GetNextRandom(pathRng),
-                                                RTXDI_GetNextRandom(pathRng));
-                        const BrdfSample brdf =
-                            sampleBrdf(curSurface.normal, curSurface.diffuseAlbedo, curSurface.specularF0,
-                                       curSurface.roughness, curSurface.viewDir, u);
-                        if (brdf.pdf <= 0.0 || dot(curSurface.geoNormal, brdf.l) <= 0.0)
+                        else
                         {
-                            break;
+                            RTXDI_RandomSamplerState selRng =
+                                RTXDI_InitRandomSampler(pixel, frameIndex, kGameAdaptiveSecondSeed + 1u);
+                            uSel = RTXDI_GetNextRandom(selRng);
                         }
-                        throughput *= brdf.weight;
-                        nextRay.Origin = spawnOrigin;
-                        nextRay.Direction = brdf.l;
-                        RayHit nextHit;
-                        if (!traceClosest(root, nextRay, nextHit))
+                        if (uSel < qSpec)
                         {
-                            break;
+                            rawWeightAndLum = float4(min(nrcW / qSpec, float3(65504.0, 65504.0, 65504.0)),
+                                                     min(luminance(res.radiance), 65504.0));
+                            nrcSurface = res.terminalSurface;
+                            nrcHitDistance = res.terminalHitDist;
                         }
-                        const PathHit nextShaded = shadeRayHit(root, nextHit, nextRay, curPathLength);
-                        curPathLength += nextHit.t;
-                        const bool isNextSpecular = brdf.isSpecularLobe && any(curSurface.specularF0 > 0.0);
-                        if (nextShaded.surface.isLit &&
-                            sharcCanQueryVoxel(sharcParams, nextShaded.surface.position, nextHit.t, isNextSpecular,
-                                               curSurface.roughness))
+                        else
                         {
-                            const SharcSdkHit nextHitData = sharcMakeHitData(
-                                sharc, nextShaded.surface.position, nextShaded.surface.geoNormal,
-                                nextShaded.surface.diffuseAlbedo, nextShaded.surface.specularF0, nextShaded.emissive);
-                            float3 nextCached = float3(0.0, 0.0, 0.0);
-                            if (sharcQueryCachedRadiance(sharcParams, nextHitData, nextCached) &&
-                                sharcIsFiniteFloat3(nextCached))
-                            {
-                                radiance += throughput * max(nextCached, 0.0);
-                                break;
-                            }
+                            rawWeightAndLum.rgb = min(rawWeightAndLum.rgb / (1.0 - qSpec),
+                                                      float3(65504.0, 65504.0, 65504.0));
                         }
-                        spawnOrigin = safeSpawnPoint(nextHit, nextShaded.surface.geoNormal);
-                        radiance += throughput *
-                                    (nextShaded.emissive +
-                                     directLightAt(root, nextShaded.surface, spawnOrigin, constants, rng, coherentRng));
-                        curSurface = nextShaded.surface;
                     }
                 }
             }
-            secondarySurface = secondary.surface;
-        }
-        else
-        {
-            const PathHit secondary = shadeRayHit(root, hit, ray, primaryDistance);
-            RTXDI_RandomSamplerState rng = RTXDI_InitRandomSampler(
-                pixel, constants.runtime.frameIndex, RTXDI_SECONDARY_DI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED);
-            RTXDI_RandomSamplerState coherentRng = initCoherentRandomSampler(
-                constants, pixel, constants.runtime.frameIndex,
-                RTXDI_SECONDARY_DI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED);
-            const float3 spawnOrigin = safeSpawnPoint(hit, secondary.surface.geoNormal);
-            RAB_Surface shadedSecondary = secondary.surface;
-            if (!isRawIndirect && (constants.giFlags & kGiFlagSecondaryRoughnessFloor) != 0)
+            else
             {
-                shadedSecondary.roughness = max(shadedSecondary.roughness, kMinSecondaryRoughness);
-            }
-            radiance = secondary.emissive +
-                       secondaryDirectLight(root, shadedSecondary, spawnOrigin, constants, rng, coherentRng,
-                                            kIndirectSecondaryResamplingSpec);
-            if (kIndirectReferenceSpec && constants.giReferenceBounces > 0)
-            {
-                RTXDI_RandomSamplerState pathRng =
-                    RTXDI_InitRandomSampler(pixel, constants.runtime.frameIndex, kReferencePathSeed);
-                radiance += referencePathRadiance(root, shadedSecondary, spawnOrigin, constants.giReferenceBounces,
-                                                  primaryDistance + hit.t, constants, pathRng, rng, coherentRng);
-            }
-            secondarySurface = secondary.surface;
-        }
-        // scene-unit firefly suppression
-        if ((constants.giFlags & kGiFlagFireflyClamp) != 0)
-        {
-            const float secondaryLuminance = luminance(radiance);
-            if (secondaryLuminance > kMaxIndirectRadiance)
-            {
-                radiance *= kMaxIndirectRadiance / secondaryLuminance;
+                const bool isZeroPlaceholder = luminance(res.radiance) < 1.0e-6 && !hasNrcQuery;
+                const float3 samplePos =
+                    isZeroPlaceholder ? bounce.ray.Origin + bounce.ray.Direction * kMissDistance
+                                      : res.terminalSurface.position;
+                const float3 sampleNormal =
+                    isZeroPlaceholder ? -bounce.ray.Direction : res.terminalSurface.geoNormal;
+                reservoir = RTXDI_MakeGIReservoir(samplePos, sampleNormal, res.radiance, bounce.pdf);
+                if (hasNrcQuery)
+                {
+                    nrcSurface = res.terminalSurface;
+                    nrcHitDistance = res.terminalHitDist;
+                    hasNrcHit = true;
+                }
             }
         }
-        // an unlit X2 reflects no light, so the cache has nothing to add
-        const bool hasNrcQuery = isNrcPathCompiled && secondarySurface.isLit && root.cacheConstants != 0 &&
-                                 bdaPtr<GpuNrcConstants>(root.cacheConstants)->counters != 0;
-        if (isRawIndirect)
+        else if (bounce.isSampled)
         {
-            float3 primaryWeight = bounce.weight;
-            if (kGlassShadowTransmittanceSpec && (root.glassFlags & kGlassFlagShadowTransmittance) != 0 &&
-                (any(radiance > 0.0) || hasNrcQuery))
+            if (!isRawIndirect)
             {
-                primaryWeight *= rawReconnectionTransmittance(root, ray.Origin, secondarySurface.position);
+                reservoir = RTXDI_MakeGIReservoir(bounce.ray.Origin + bounce.ray.Direction * kMissDistance,
+                                                  -bounce.ray.Direction, float3(0.0, 0.0, 0.0), bounce.pdf);
             }
-            rawRadiance = radiance * primaryWeight;
-            if (hasNrcQuery)
+            if (passIdx == 0u)
             {
-                rawWeightAndLum = float4(min(primaryWeight, float3(65504.0, 65504.0, 65504.0)),
-                                         min(luminance(radiance), 65504.0));
+                hasPrimaryMiss = bounce.isActive;
             }
         }
-        else
+
+        if (bounce.isActive)
         {
-            const bool isZeroPlaceholder = luminance(radiance) < 1.0e-6 && !hasNrcQuery;
-            const float3 samplePos =
-                isZeroPlaceholder ? ray.Origin + ray.Direction * kMissDistance : secondarySurface.position;
-            const float3 sampleNormal = isZeroPlaceholder ? -ray.Direction : secondarySurface.geoNormal;
-            reservoir = RTXDI_MakeGIReservoir(samplePos, sampleNormal, radiance, pdf);
-        }
-        if (hasNrcQuery)
-        {
-            nrcSurface = secondarySurface;
-            nrcHitDistance = hit.t;
-            hasNrcHit = true;
+            const float clampedDist = res.isHit ? min(res.hitT, kMaxSpecularHitDistance) : kMaxSpecularHitDistance;
+            if (bounce.isSpecularLobe)
+            {
+                specularHitDistance = clampedDist;
+                if (writeReflMv)
+                {
+                    reflMotion = computeReflectionMotionVector(root, camera, targetSize, primary.position,
+                                                               primary.viewDir, bounce.ray.Direction, res.isHit,
+                                                               res.hitT);
+                }
+            }
+            else
+            {
+                diffuseHitDistance = clampedDist;
+            }
         }
     }
-    else if (bounce.isSampled && !isRawIndirect)
-    {
-        reservoir = RTXDI_MakeGIReservoir(ray.Origin + ray.Direction * kMissDistance, -ray.Direction,
-                                          float3(0.0, 0.0, 0.0), pdf);
-    }
+
     if (isRawIndirect)
     {
         storageTex2D<float4, kImageFormatRgba16f>(targets.indirectRadianceStorage)[pixel] = float4(rawRadiance, 1.0);
@@ -394,6 +778,7 @@ void indirectMain(uint3 id : SV_DispatchThreadID)
                                RTXDI_PixelPosToReservoirPos(pixel, constants.runtime.activeCheckerboardField),
                                kGiInitialReservoirArray);
     }
+
     // deferred past traceClosest and secondaryDirectLight so NrcContext/NrcPathState stay out of live ray registers
     if (isNrcPathCompiled)
     {
@@ -409,21 +794,23 @@ void indirectMain(uint3 id : SV_DispatchThreadID)
                                                 nrcSurface.specularF0),
                            nrcHitDistance, 1, nrcThroughput, nrcRadiance);
         }
-        else if (!isHit && bounce.isSampled && isActive)
+        else if (hasPrimaryMiss)
         {
             NrcUpdateOnMiss(nrcPath);
         }
         NrcWriteFinalPathInfo(nrc, nrcPath, nrcThroughput, nrcRadiance);
     }
-    // DLSS-RR's initial specular hit distance (m8 I16 phase 3): clamped to R16F max so hits in (65504, kMissDistance]
-    // never overflow to +Inf; rtxdi_gi_shade and glass refine it when reuse or glass reflections take over
+
     if (gRtxdiBridge.specularHitDistanceStorage != kNoneIndex)
     {
-        float specularHitDistance = 0.0;
-        if (isActive && bounce.isSpecularLobe)
-        {
-            specularHitDistance = isHit ? min(hit.t, kMaxSpecularHitDistance) : kMaxSpecularHitDistance;
-        }
         storageTex2D<float, kImageFormatR16f>(gRtxdiBridge.specularHitDistanceStorage)[pixel] = specularHitDistance;
+    }
+    if (targets.diffuseHitDistanceStorage != kNoneIndex)
+    {
+        storageTex2D<float, kImageFormatR16f>(targets.diffuseHitDistanceStorage)[pixel] = diffuseHitDistance;
+    }
+    if (writeReflMv)
+    {
+        storageTex2D<float2, kImageFormatRg16f>(targets.reflectionMotionVectorsStorage)[pixel] = reflMotion;
     }
 }

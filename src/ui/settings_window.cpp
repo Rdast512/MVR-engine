@@ -154,6 +154,10 @@ namespace
         "RTXPT Analog",
         "RTXDI Analog",
         "RTXGI Analog",
+        "Game: Balanced (NRC)",
+        "Game: Pure Vulkan (SHaRC)",
+        "Game: ReSTIR (DI + GI)",
+        "Game: Cleanest Ultra",
         "NVIDIA Fast",
         "NVIDIA Medium",
         "NVIDIA Unbiased",
@@ -190,6 +194,7 @@ void SettingsWindow::draw()
         ImGui::PushItemWidth(kItemWidth);
         drawCompareWith();
         drawPipeline();
+        drawGameMode();
         drawScene();
         drawGeneralRendering();
         drawStaticContext();
@@ -240,6 +245,18 @@ void SettingsWindow::drawCompareWith()
     case CompareEntry::RtxgiAnalog:
         comparison = pipelinePresetConfig(PipelinePreset::RtxgiAnalog);
         break;
+    case CompareEntry::GameBalancedNrc:
+        comparison = pipelinePresetConfig(PipelinePreset::GameBalancedNrc);
+        break;
+    case CompareEntry::GamePureVulkanSharc:
+        comparison = pipelinePresetConfig(PipelinePreset::GamePureVulkanSharc);
+        break;
+    case CompareEntry::GameRestir:
+        comparison = pipelinePresetConfig(PipelinePreset::GameRestir);
+        break;
+    case CompareEntry::GameCleanestUltra:
+        comparison = pipelinePresetConfig(PipelinePreset::GameCleanestUltra);
+        break;
     case CompareEntry::NvidiaFast:
         comparison = nvidiaConfig(Preset::Fast);
         break;
@@ -279,14 +296,18 @@ void SettingsWindow::drawCompareWith()
 PipelinePreset SettingsWindow::currentPipelinePreset() const
 {
     const LabConfig current = captureLabConfig(renderer, camera);
-    for (const PipelinePreset preset : {PipelinePreset::EngineTargetRis, PipelinePreset::EngineTargetTemporal,
-                                        PipelinePreset::RtxptAnalog, PipelinePreset::RtxdiAnalog,
-                                        PipelinePreset::RtxgiAnalog}) {
+    for (const PipelinePreset preset :
+         {PipelinePreset::EngineTargetRis, PipelinePreset::EngineTargetTemporal, PipelinePreset::RtxptAnalog,
+          PipelinePreset::RtxdiAnalog, PipelinePreset::RtxgiAnalog, PipelinePreset::GameBalancedNrc,
+          PipelinePreset::GamePureVulkanSharc, PipelinePreset::GameRestir, PipelinePreset::GameCleanestUltra}) {
         const LabConfig target = pipelinePresetConfig(preset);
         if (current.directMode == target.directMode && current.directResampling == target.directResampling &&
             current.di == target.di && current.indirectBounce == target.indirectBounce &&
             current.radianceCache == target.radianceCache && current.denoiser == target.denoiser &&
-            current.dlss.quality == target.dlss.quality &&
+            current.dlss.quality == target.dlss.quality && current.dlssGuides == target.dlssGuides &&
+            current.game == target.game &&
+            current.sharc.maxQueryBounces == target.sharc.maxQueryBounces &&
+            current.sharc.updateLocalLightSamples == target.sharc.updateLocalLightSamples &&
             (target.indirectBounce != IndirectBounceMode::RestirGi || current.gi == target.gi)) {
             return preset;
         }
@@ -367,6 +388,106 @@ void SettingsWindow::drawPipeline()
            "in NVIDIA Neural Radiance Cache 0.16. SHaRC terminates eligible paths in NVIDIA SHaRC v1.8.3 pure Vulkan "
            "BDA cache. Inactive when Indirect (Bounce 1) is Off.");
     ImGui::EndDisabled();
+    ImGui::PopItemWidth();
+    endNode();
+    ImGui::Separator();
+}
+
+void SettingsWindow::drawGameMode()
+{
+    using namespace settingsRows;
+    if (!beginNode("Game Mode Quality", kGameMode, {}, kColorAttentionHeader)) {
+        ImGui::Separator();
+        return;
+    }
+    GameModeSettings& gm = renderer.gameMode;
+    ImGui::PushItemWidth(kModeComboWidth);
+
+    beginRow({"game.stbn"});
+    ImGui::Checkbox("Spatiotemporal Blue Noise (STBN)", &gm.isStbnEnabled);
+    endRow("M9.1: replaces white-noise primary draws with a 64x64x64 RGBA8 spatiotemporal blue-noise atlas so DLSS-RR "
+           "filters high-frequency anti-correlated error cleanly instead of blotchy low-frequency boiling.");
+
+    beginRow({"game.dominantLights"});
+    sliderU32("Cluster dominant lights", gm.dominantLocalLights, 0, kDominantMaxLights);
+    endRow("M9.3: per-cluster (16x9x16) deterministic top-K local lights shaded with 1 exact shadow ray each and "
+           "excluded from RIS/ReSTIR DI. Eliminates flickering pops from nearby dominant sconces/lamps.");
+
+    beginRow({"game.regirBiasFix"});
+    ImGui::Checkbox("ReGIR BRDF bias fix", &gm.isRegirBiasFixEnabled);
+    endRow("M9.3: disables mismatched global-PDF BRDF candidates under ReGIR_RIS to remove the +4.7% wall-sconce bias "
+           "(C-F1-4) with zero vendor SDK edits.");
+
+    const bool isRestirDi = renderer.getRtxdi().directMode == DirectMode::RestirDi;
+    ImGui::BeginDisabled(!isRestirDi);
+    beginRow({"game.diDecorrelation"});
+    comboEnum("DI decorrelation", gm.diDecorrelation, std::array{"Off", "Stagnancy"},
+              std::array{GameDiDecorrelationMode::Off, GameDiDecorrelationMode::Stagnancy});
+    endRow("M9.1: unbiased stagnancy-driven initial-reservoir swap in ReSTIR DI final shading. Breaks sticky "
+           "correlated DI blotches for DLSS-RR; turn Off for cleanest raw single-frame ReSTIR when Denoiser is Off.");
+    ImGui::BeginDisabled(gm.diDecorrelation == GameDiDecorrelationMode::Off);
+    beginRow({"game.diDecorrelationFactor"});
+    sliderFloat("DI decorrelation factor", gm.diDecorrelationFactor, 0.0f, 1.0f, "%.2f");
+    endRow("M9.1: max probability of shading the fresh initial DI reservoir on stagnant pixels (temporal history is "
+           "preserved).");
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+
+    const bool isRawPt = renderer.indirectBounce == IndirectBounceMode::RawPt;
+    ImGui::BeginDisabled(!isRawPt);
+    beginRow({"game.indirectSplit"});
+    comboEnum("Indirect lobe split", gm.indirectSplit, std::array{"Single Lobe", "Split Diff + Spec", "Adaptive 2-SPP"},
+              std::array{GameIndirectSplitMode::SingleLobe, GameIndirectSplitMode::SplitDiffuseSpecular,
+                         GameIndirectSplitMode::AdaptiveTwoSpp});
+    endRow("M9.4: Split Diff + Spec traces 1 dedicated diffuse ray + 1 dedicated GGX specular ray on glossy/metallic "
+           "pixels (eliminates diffuse/specular lobe-flip boiling). Adaptive 2-SPP adds a 2nd independent sample on "
+           "disoccluded/high-contrast edge pixels.");
+    beginRow({"game.indirectBounces"});
+    sliderU32("Raw PT bounces", gm.indirectBounces, 1, 4);
+    endRow("M9.4: traced indirect bounces before terminating in NRC/SHaRC (1 = default 1-bounce + cache, 2-4 = "
+           "multi-bounce path tracing for specular/contact accuracy).");
+    ImGui::EndDisabled();
+
+    beginRow({"game.pathRoughnessReg"});
+    ImGui::Checkbox("Path-space roughness floor", &gm.isPathRoughnessRegEnabled);
+    endRow("M9.4: enforces monotonic minimum roughness on bounce >= 1 vertices to suppress glossy-on-glossy caustic "
+           "fireflies without blurring primary reflections.");
+    ImGui::BeginDisabled(!gm.isPathRoughnessRegEnabled);
+    beginRow({"game.pathRoughnessFloor"});
+    sliderFloat("Secondary roughness floor", gm.pathRoughnessFloor, 0.05f, 0.75f, "%.2f");
+    endRow("M9.4: minimum roughness applied at bounce >= 1 when path-space roughness regularization is enabled.");
+    ImGui::EndDisabled();
+
+    beginRow({"game.preExposure"});
+    ImGui::Checkbox("DLSS-RR 1-frame pre-exposure", &gm.isPreExposureEnabled);
+    endRow("M9.2: normalizes HDR radiance entering DLSS-RR by the previous frame's auto-exposure (InPreExposure) to "
+           "stabilize dark interiors and extreme dynamic range (C-H2-1).");
+
+    beginRow({"game.psr"});
+    ImGui::Checkbox("Mirror PSR guides", &gm.isPsrEnabled);
+    endRow("M9.2: wave-early-out mirror Primary Surface Replacement traces exact virtual-image reflection motion "
+           "vectors and specular hit distances for smooth mirrors.");
+    ImGui::BeginDisabled(!gm.isPsrEnabled);
+    beginRow({"game.psrRoughnessThreshold"});
+    sliderFloat("PSR roughness cutoff", gm.psrRoughnessThreshold, 0.01f, 0.20f, "%.3f");
+    endRow("M9.2: pixels with roughness <= cutoff and F0 > 0.04 run mirror PSR.");
+    ImGui::EndDisabled();
+
+    beginRow({"game.sharcGlossyBounce2"});
+    ImGui::Checkbox("SHaRC glossy-only bounce 2", &gm.isSharcGlossyBounce2Enabled);
+    endRow("M9.4: under SHaRC maxQueryBounces >= 2, diffuse hits query bounce 1 immediately while smooth glossy/mirror "
+           "hits continue to bounce 2 (near-Q1 speed with crisp reflections).");
+
+    beginRow({"game.sharcAntiLeak"});
+    ImGui::Checkbox("SHaRC thin-wall anti-leak", &gm.isSharcAntiLeakEnabled);
+    endRow("M9.4: offsets SHaRC query position along the geometric normal by 0.25x voxel size to prevent cross-wall "
+           "light/dark leaks.");
+
+    beginRow({"game.nrcSteadyQuiet"});
+    ImGui::Checkbox("NRC steady-quiet cap (128f)", &gm.isNrcSteadyQuietEnabled);
+    endRow("M9.4: caps NRC idle training countdown to 128 frames with LR annealing so still scenes converge to zero "
+           "weight jitter (does not mutate the NRC idle training slider).");
+
     ImGui::PopItemWidth();
     endNode();
     ImGui::Separator();
@@ -1155,22 +1276,36 @@ void SettingsWindow::drawIndirectNrc()
     NrcCache& nrcCache = renderer.getNrc();
     NrcCache::Settings& nrc = nrcCache.settings;
     const nrc::ContextSettings& context = nrcCache.getContextSettings();
-    const nrc::FrameSettings frame = nrcCache.frameSettings();
     const bool isNrcPaused = renderer.isNrcPaused();
     ImGui::BeginDisabled(isNrcPaused);
     beginRow({"nrc.training"});
     ImGui::Checkbox("Train The Cache", &nrc.isTrainingEnabled);
     endRow("Engine: off freezes the cache and skips the training paths.");
+    beginRow({"nrc.trainingBounces"});
+    sliderU32("Training Bounces", nrc.trainingBounces, NrcCache::kMinTrainingBounces, NrcCache::kMaxTrainingBounces);
+    endRow("Engine: the context's maxPathVertices. A change waits for the device and reconfigures NRC (each Configure "
+           "leaks SDK objects, considerations C-G3-3).");
     ImGui::EndDisabled();
-    fixedText("Training Bounces", std::format("{}", context.maxPathVertices), "Engine: the context's maxPathVertices.");
+    // the custom resolve expects irradiance and adds the explicitly sampled direct light itself
     fixedCheckbox("Learn Irradiance", context.learnIrradiance);
     fixedCheckbox("Include Direct Illumination", context.includeDirectLighting,
                   "Engine: direct light at the query vertex is sampled explicitly; the cache holds the indirect part.");
-    fixedCheckbox("Skip delta vertices", frame.skipDeltaVertices);
-    fixedText("Heuristic Threshold", std::format("{:.3f}", frame.terminationHeuristicThreshold));
-    fixedText("Max Average Radiance Value", std::format("{:.3f}", frame.maxExpectedAverageRadianceValue));
-    int resolveMode = static_cast<int>(nrc.resolveMode);
     ImGui::BeginDisabled(isNrcPaused);
+    beginRow({"nrc.skipDeltaVertices"});
+    ImGui::Checkbox("Skip delta vertices", &nrc.areDeltaVerticesSkipped);
+    endRow("Engine: read by the query pass, which runs without the termination heuristic; the training paths skip "
+           "delta vertices regardless.");
+    beginRow({"nrc.heuristicThreshold"});
+    sliderFloat("Heuristic Threshold", nrc.terminationHeuristicThreshold, 0.0f,
+                NrcCache::kMaxTerminationHeuristicThreshold);
+    endRow("Engine: query and training thresholds together, as the RTXGI sample. Only the training paths read it: "
+           "the query sits on the first cache vertex.");
+    beginRow({"nrc.maxAverageRadiance"});
+    ImGui::SliderFloat("Max Average Radiance Value", &nrc.maxAverageRadiance, NrcCache::kMinAverageRadianceLimit,
+                       NrcCache::kMaxAverageRadianceLimit, "%.3f",
+                       ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
+    endRow("Engine: the SDK's radiance packing scale, the expected average radiance of the scene.");
+    int resolveMode = static_cast<int>(nrc.resolveMode);
     beginRow({"nrc.resolveMode"});
     if (ImGui::Combo("Resolve Mode", &resolveMode, nrcCache.resolveModeComboString())) {
         nrc.resolveMode = static_cast<NrcResolveMode>(resolveMode);
@@ -1562,6 +1697,18 @@ void SettingsWindow::drawDenoising()
             ImGui::Checkbox("Specular hit distance guide", &dlss.guides.isSpecularHitDistanceUsed);
             endRow("feeds the primary bounce's specular-lobe hit distance to ray reconstruction "
                    "(pInSpecularHitDistance)");
+            beginRow({"frame.dlssDiffuseHitDistance"});
+            ImGui::Checkbox("Diffuse hit distance guide", &dlss.guides.isDiffuseHitDistanceUsed);
+            endRow("M9.2: feeds the primary bounce's diffuse-lobe hit distance to ray reconstruction "
+                   "(pInDiffuseHitDistance)");
+            beginRow({"frame.dlssReflectionMVs"});
+            ImGui::Checkbox("Reflection motion vectors guide", &dlss.guides.isReflectionMotionVectorsUsed);
+            endRow("M9.2: feeds virtual reflection motion vectors from glossy indirect / mirror PSR to ray "
+                   "reconstruction (pInMotionVectorsReflections)");
+            beginRow({"frame.dlssDisocclusionMask"});
+            ImGui::Checkbox("Disocclusion mask guide", &dlss.guides.isDisocclusionMaskUsed);
+            endRow("M9.2: feeds zero-ray primary depth+normal disocclusion mask from resolve to ray reconstruction "
+                   "(pInDisocclusionMask)");
             if (ImGui::Button("Reset history")) {
                 renderer.resetDlssHistory();
             }

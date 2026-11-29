@@ -114,6 +114,9 @@ void FrameData::writeFrameRoot(uint32_t frameSlot, const FrameRootInputs& inputs
         .preDenoiserClamp = inputs.preDenoiserClamp,
         .inputHistoryWeight = inputs.inputHistoryWeight,
         .sharcConstants = inputs.sharcConstants,
+        .gameFlags = inputs.gameFlags,
+        .gameParams = inputs.gameParams,
+        .dominantLightGrid = inputs.dominantLightGrid,
     };
 }
 

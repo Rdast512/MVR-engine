@@ -75,6 +75,12 @@ enum class PipelinePreset : uint8_t
     RtxdiAnalog,
     // reference/RTXGI/Samples/IndirectDiffuse analog (Uniform 8 local / 1 inf / 0 BRDF, RawPt, NRC)
     RtxgiAnalog,
+    // M9 Game Mode presets (spec/m9/README.md §4 M9.6): zero-boiling, zero-pop, zero-leak presets with all stages
+    // freely switchable (Direct, Indirect, Cache, Denoiser)
+    GameBalancedNrc,
+    GamePureVulkanSharc,
+    GameRestir,
+    GameCleanestUltra,
     Count,
 };
 inline constexpr size_t kPipelinePresetCount = std::to_underlying(PipelinePreset::Count);
@@ -167,6 +173,14 @@ inline constexpr RadianceCacheMode kDefaultRadianceCacheMode = RadianceCacheMode
         return "RTXDI Analog";
     case PipelinePreset::RtxgiAnalog:
         return "RTXGI Analog";
+    case PipelinePreset::GameBalancedNrc:
+        return "Game: Balanced (NRC)";
+    case PipelinePreset::GamePureVulkanSharc:
+        return "Game: Pure Vulkan (SHaRC)";
+    case PipelinePreset::GameRestir:
+        return "Game: ReSTIR (DI + GI)";
+    case PipelinePreset::GameCleanestUltra:
+        return "Game: Cleanest Ultra";
     case PipelinePreset::Count:
         return "";
     }

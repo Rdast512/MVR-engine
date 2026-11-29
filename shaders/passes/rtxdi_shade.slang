@@ -23,6 +23,44 @@ static const uint kRtxdiTile = 8; // matches src/render/vk_renderer.cpp
 [vk::constant_id(13)] const uint kDiSpatialSpec = 2u;       // 0 = false, 1 = true, 2 = Dynamic
 [vk::constant_id(15)] const uint kDiSpatialBiasSpec = 4u;   // 0 = Off, 1 = Basic, 2 = Pairwise, 3 = Raytraced, 4 = Dynamic
 [vk::constant_id(16)] const uint kDiReuseFinalVisSpec = 2u; // 0 = false, 1 = true, 2 = Dynamic
+[vk::constant_id(23)] const bool kGameDiDecorrelationSpec = false;
+
+static const uint kDiInitialCopyBufferIndex = 3u;
+
+// M9.1 unbiased DI stagnancy smoothing (3x3 spatial box + temporal EMA; mirrors ReSTIR PT Decorrelation.hlsli)
+float smoothDiStagnancy(GpuFrameRoot root, GpuTargets targets, uint2 pixel, float currentStagnancy)
+{
+    if (targets.diStagnancyStorage == kNoneIndex)
+    {
+        return 0.0;
+    }
+    float smoothed = currentStagnancy;
+    if (hasHistory(root) && targets.diStagnancyPrevious != kNoneIndex)
+    {
+        const float2 motion = tex2D(targets.current.sampled[kGuideMotion]).Load(int3(pixel, 0)).xy;
+        const int2 center = int2(floor(float2(pixel) + 0.5 + motion));
+        float sum = 0.0;
+        float weight = 0.0;
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                const int2 p = center + int2(dx * 2, dy * 2);
+                if (all(p >= 0) && all(p < int2(targets.renderSize)))
+                {
+                    sum += tex2D(targets.diStagnancyPrevious).Load(int3(p, 0)).r;
+                    weight += 1.0;
+                }
+            }
+        }
+        if (weight > 0.0)
+        {
+            smoothed = lerp(sum / weight, currentStagnancy, 0.2);
+        }
+    }
+    storageTex2D<float, kImageFormatR16f>(targets.diStagnancyStorage)[pixel] = smoothed;
+    return smoothed;
+}
 
 [shader("compute")]
 [numthreads(kRtxdiTile, kRtxdiTile, 1)]
@@ -94,14 +132,45 @@ void rtxdiShadeMain(uint3 id : SV_DispatchThreadID)
     float3 radiance = float3(0.0, 0.0, 0.0);
     const bool isLitSurface = RAB_IsSurfaceValid(surface) && surface.isLit;
     const float3 spawnOrigin = isLitSurface ? rasterRayOrigin(surface) : float3(0.0, 0.0, 0.0);
-    if (RTXDI_IsValidDIReservoir(reservoir))
+    // M9.1 unbiased DI stagnancy decorrelation: keep the resampled reservoir in history, but stochastically shade
+    // the fresh initial reservoir on stagnant pixels so DLSS-RR sees uncorrelated input instead of slow blotches.
+    RTXDI_DIReservoir shadedReservoir = reservoir;
+    RAB_LightSample shadedSelectedSample = selectedSample;
+    bool isDecorrSwapped = false;
+    if (kGameDiDecorrelationSpec && isLitSurface && hasRisLightCandidates(constants, isInfiniteExact))
+    {
+        const GpuTargets targets = loadTargets(root);
+        const float maxHist = max(float(constants.temporalResampling.maxHistoryLength), 1.0);
+        const float rawStag = RTXDI_IsValidDIReservoir(reservoir) ? saturate(float(reservoir.M) / maxHist) : 0.0;
+        const float smoothedStag = smoothDiStagnancy(root, targets, pixel, rawStag);
+        const float swapProb = clamp(gameDiDecorrelationFactor(root) * smoothedStag * smoothedStag, 0.0, 0.75);
+        float swapU;
+        if (kGameStbnSpec && gRtxdiBridge.stbnTexture != kNoneIndex)
+        {
+            swapU = sampleStbn1(gRtxdiBridge.stbnTexture, pixel, constants.runtime.frameIndex, 9u);
+        }
+        else
+        {
+            RTXDI_RandomSamplerState decRng =
+                RTXDI_InitRandomSampler(pixel, constants.runtime.frameIndex, 55u);
+            swapU = RTXDI_GetNextRandom(decRng);
+        }
+        if (swapU < swapProb)
+        {
+            shadedReservoir = RTXDI_LoadDIReservoir(constants.reservoirBuffer, reservoirPosition,
+                                                    kDiInitialCopyBufferIndex);
+            shadedSelectedSample = RAB_EmptyLightSample();
+            isDecorrSwapped = true;
+        }
+    }
+    if (RTXDI_IsValidDIReservoir(shadedReservoir))
     {
         // reuse selectedSample when spatial resampling populated it (neighbor win or pairwise MIS)
-        RAB_LightSample sample = selectedSample;
+        RAB_LightSample sample = shadedSelectedSample;
         if (!(sample.distance > 0.0))
         {
-            const RAB_LightInfo lightInfo = RAB_LoadLightInfo(RTXDI_GetDIReservoirLightIndex(reservoir), false);
-            const float2 lightUv = RTXDI_GetDIReservoirSampleUV(reservoir);
+            const RAB_LightInfo lightInfo = RAB_LoadLightInfo(RTXDI_GetDIReservoirLightIndex(shadedReservoir), false);
+            const float2 lightUv = RTXDI_GetDIReservoirSampleUV(shadedReservoir);
             sample = RAB_SamplePolymorphicLight(lightInfo, surface, lightUv);
         }
         const float3 shade = shadeLightSample(surface, sample);
@@ -109,12 +178,12 @@ void rtxdiShadeMain(uint3 id : SV_DispatchThreadID)
         {
             float3 visibility = float3(0.0, 0.0, 0.0);
             bool isReused = false;
-            if (reuseFinalVisibility)
+            if (reuseFinalVisibility && !isDecorrSwapped)
             {
                 RTXDI_VisibilityReuseParameters reuse;
                 reuse.maxAge = constants.shading.finalVisibilityMaxAge;
                 reuse.maxDistance = constants.shading.finalVisibilityMaxDistance;
-                isReused = RTXDI_GetDIReservoirVisibility(reservoir, reuse, visibility);
+                isReused = RTXDI_GetDIReservoirVisibility(shadedReservoir, reuse, visibility);
             }
             float3 dir;
             float tMax;
@@ -123,17 +192,25 @@ void rtxdiShadeMain(uint3 id : SV_DispatchThreadID)
             {
                 const bool isVisible = !hasSegment || traceVisibility(gRtxdiBridge.rays, spawnOrigin, dir, 0.0, tMax);
                 visibility = isVisible ? float3(1.0, 1.0, 1.0) : float3(0.0, 0.0, 0.0);
-                // the visibility shortcut also drops an occluded sample here, keeping M
-                RTXDI_StoreVisibilityInDIReservoir(reservoir, visibility,
-                                                   constants.temporalResampling.enableVisibilityShortcut != 0);
+                // the visibility shortcut also drops an occluded sample here, keeping M (only for non-swapped history)
+                if (!isDecorrSwapped)
+                {
+                    RTXDI_StoreVisibilityInDIReservoir(reservoir, visibility,
+                                                       constants.temporalResampling.enableVisibilityShortcut != 0);
+                }
             }
             if (any(visibility > 0.0))
             {
                 const float3 transmittance =
                     hasSegment ? shadowTransmittance(root, spawnOrigin, dir, tMax) : float3(1.0, 1.0, 1.0);
-                radiance = shade * visibility * (RTXDI_GetDIReservoirInvPdf(reservoir) * transmittance);
+                radiance = shade * visibility * (RTXDI_GetDIReservoirInvPdf(shadedReservoir) * transmittance);
             }
         }
+    }
+    if (kGameDominantLightsSpec && isLitSurface && gRtxdiBridge.dominantLightCount > 0u)
+    {
+        radiance += shadeDominantLightsDeterministically(root, surface, spawnOrigin, pixel,
+                                                         constants.runtime.frameIndex);
     }
     if (isInfiniteExact && isLitSurface)
     {

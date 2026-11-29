@@ -20,10 +20,7 @@ namespace
     constexpr std::string_view kSubsystem = "NRC";
 
     // the RTXGI IndirectDiffuse sample's values (spec/m4/g3_nrc.md §1)
-    constexpr uint32_t kMaxPathVertices = 8;
     constexpr float kSmallestResolvableFeatureSize = 0.01f;
-    constexpr float kMaxExpectedAverageRadiance = 1.0f;
-    constexpr float kTerminationHeuristicThreshold = 0.01f;
     constexpr float kPrimarySegmentsToTrainOn = 0.02f;
     // scene bounds grow by this share of their extent: geometry on the boundary must stay inside
     constexpr float kBoundsMargin = 0.01f;
@@ -61,6 +58,12 @@ namespace
         } else {
             logDebug(text, kSubsystem);
         }
+    }
+
+    // lab and ENGINE_CONFIG values are unchecked; 0 underflows the SDK's last-vertex test
+    [[nodiscard]] uint32_t clampedTrainingBounces(const NrcCache::Settings& settings) noexcept
+    {
+        return std::clamp(settings.trainingBounces, NrcCache::kMinTrainingBounces, NrcCache::kMaxTrainingBounces);
     }
 
     [[nodiscard]] bool isValid(const BoundingBox& box)
@@ -167,7 +170,8 @@ void NrcCache::resetHealth() noexcept
     divergedFrames = 0;
 }
 
-void NrcCache::prepareFrame(uint32_t frameSlot, const BoundingBox& sceneBounds, bool isPaused, bool isSceneChanged)
+void NrcCache::prepareFrame(uint32_t frameSlot, const BoundingBox& sceneBounds, bool isPaused, bool isSceneChanged,
+                            uint32_t maxIdleTrainingFrames)
 {
     if (isPaused) {
         wasPaused = true;
@@ -178,11 +182,16 @@ void NrcCache::prepareFrame(uint32_t frameSlot, const BoundingBox& sceneBounds, 
         return;
     }
     const bool isNewScene = hasNewBounds(sceneBounds);
-    if (isNewScene) {
+    // the training path vertices are sized by maxPathVertices
+    const bool isTrainingBounceChanged =
+        isConfigured && clampedTrainingBounces(settings) != contextSettings.maxPathVertices;
+    if (isNewScene || isTrainingBounceChanged) {
         // Configure may reallocate the buffers every frame in flight uses; a layout change is a load. No requestReset:
         // NRC 0.16 keeps the weights with it (measured, considerations C-G3-5); the network adapts to the new bounds
         device.vkdevice.waitIdle();
-        configuredBounds = sceneBounds;
+        if (isNewScene) {
+            configuredBounds = sceneBounds;
+        }
         configure();
         if (isDebugResolveActive()) {
             ensureDebugResolveTarget();
@@ -202,18 +211,22 @@ void NrcCache::prepareFrame(uint32_t frameSlot, const BoundingBox& sceneBounds, 
             ensureDebugResolveTarget();
         }
     }
-    const bool shouldReloadTraining = isNewScene || wasPaused || isSceneChanged ||
+    const uint32_t effectiveIdleFrames = maxIdleTrainingFrames > 0
+        ? (settings.idleTrainingFrames == 0 ? maxIdleTrainingFrames
+                                            : std::min(settings.idleTrainingFrames, maxIdleTrainingFrames))
+        : settings.idleTrainingFrames;
+    const bool shouldReloadTraining = isNewScene || isTrainingBounceChanged || wasPaused || isSceneChanged ||
         (settings.isTrainingEnabled && !lastIsTrainingEnabled) ||
         settings.trainingIterations != lastTrainingIterations ||
-        settings.idleTrainingFrames != lastIdleTrainingFrames;
+        effectiveIdleFrames != lastIdleTrainingFrames;
     if (shouldReloadTraining) {
-        trainingFramesRemaining = settings.idleTrainingFrames;
+        trainingFramesRemaining = effectiveIdleFrames;
     }
     wasPaused = false;
     lastIsTrainingEnabled = settings.isTrainingEnabled;
     lastTrainingIterations = settings.trainingIterations;
-    lastIdleTrainingFrames = settings.idleTrainingFrames;
-    isTrainingFrame = settings.isTrainingEnabled && (settings.idleTrainingFrames == 0 || trainingFramesRemaining > 0);
+    lastIdleTrainingFrames = effectiveIdleFrames;
+    isTrainingFrame = settings.isTrainingEnabled && (effectiveIdleFrames == 0 || trainingFramesRemaining > 0);
 }
 
 bool NrcCache::isNetworkDiverged(uint32_t frameSlot)
@@ -273,7 +286,7 @@ void NrcCache::configure()
     // sized for the SDK's default iteration count, so the UI can raise the per-frame budget without a reconfigure
     contextSettings.trainingDimensions = api.computeIdealTrainingDimensions(contextSettings.frameDimensions, 0, 0.0f);
     contextSettings.samplesPerPixel = 1;
-    contextSettings.maxPathVertices = kMaxPathVertices;
+    contextSettings.maxPathVertices = clampedTrainingBounces(settings);
     allocateSdkBuffers();
     checkNrc(api.configure(context, contextSettings, &sdkBufferInfo, nullptr), "Configure");
 
@@ -406,12 +419,12 @@ void NrcCache::destroyDebugResolveTarget()
 nrc::FrameSettings NrcCache::frameSettings() const
 {
     nrc::FrameSettings frame{};
-    frame.maxExpectedAverageRadianceValue = kMaxExpectedAverageRadiance;
-    frame.terminationHeuristicThreshold = kTerminationHeuristicThreshold;
-    frame.trainingTerminationHeuristicThreshold = kTerminationHeuristicThreshold;
+    frame.maxExpectedAverageRadianceValue = std::max(settings.maxAverageRadiance, kMinAverageRadianceLimit);
+    frame.terminationHeuristicThreshold = settings.terminationHeuristicThreshold;
+    frame.trainingTerminationHeuristicThreshold = settings.terminationHeuristicThreshold;
     frame.trainTheCache = isTrainingFrame;
     frame.proportionPrimarySegmentsToTrainOn = kPrimarySegmentsToTrainOn;
-    frame.skipDeltaVertices = true;
+    frame.skipDeltaVertices = settings.areDeltaVerticesSkipped;
     frame.numTrainingIterations = std::max(settings.trainingIterations, 1u);
     frame.resolveMode = settings.resolveMode;
     // NP2: anneal Adam learning rate over the final <= 128 frames of the idle countdown so the frozen snapshot
@@ -419,8 +432,8 @@ nrc::FrameSettings NrcCache::frameSettings() const
     constexpr float kBaseLearningRate = 1e-2f;
     constexpr float kFinalLearningRate = 5e-4f;
     constexpr uint32_t kMaxAnnealFrames = 128;
-    if (isTrainingFrame && settings.idleTrainingFrames >= 4) {
-        const uint32_t annealFrames = std::max(std::min(settings.idleTrainingFrames / 2, kMaxAnnealFrames), 1u);
+    if (isTrainingFrame && lastIdleTrainingFrames >= 4) {
+        const uint32_t annealFrames = std::max(std::min(lastIdleTrainingFrames / 2, kMaxAnnealFrames), 1u);
         if (trainingFramesRemaining > 0 && trainingFramesRemaining <= annealFrames) {
             const float progress = 1.0f - static_cast<float>(trainingFramesRemaining - 1) / static_cast<float>(annealFrames);
             frame.learningRate = kBaseLearningRate * std::pow(kFinalLearningRate / kBaseLearningRate, progress);
@@ -437,7 +450,7 @@ nrc::FrameSettings NrcCache::frameSettings() const
 void NrcCache::recordBeginFrame(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot, bool isCacheView)
 {
     const nrc::FrameSettings frame = frameSettings();
-    if (isTrainingFrame && settings.idleTrainingFrames > 0 && trainingFramesRemaining > 0) {
+    if (isTrainingFrame && lastIdleTrainingFrames > 0 && trainingFramesRemaining > 0) {
         --trainingFramesRemaining;
     }
     usedTrainingExtent = vk::Extent2D{frame.usedTrainingDimensions.x, frame.usedTrainingDimensions.y};

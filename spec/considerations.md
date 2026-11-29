@@ -92,6 +92,7 @@ Stamped M4, the current milestone; [rtxdi_3_2_update.md](./features/done/rtxdi_3
   - per context: 13 `VkCuModuleNVX`, 8 `VkCuFunctionNVX`, 1 descriptor pool, 4 sets, 1 set layout, 1 pipeline layout, ~8 buffers with their memory;
   - per `Configure`: 1 fence, 4 `VkCuFunctionNVX`, ~1 buffer with its memory;
   - before the workaround, SDK-allocated buffers leaked as well: 92 objects after one resize.
+  - 2026-11-28 (M8 · NRC settings rows): `nrc.trainingBounces` (settings window `Training Bounces`) reconfigures on every change, so each step adds one `Configure`'s leak; a 1→8 drag adds 7.
   - in `Context::Create`, one 144-byte uniform buffer in its own 192-byte allocation, unnamed and without a priority (`BestPractices-vkBindBufferMemory-small-dedicated-allocation` and `-NVIDIA-BindMemory-NoPriority` once each; found in the 2026-11-21 API dump). `enableGPUMemoryAllocation = false` does not cover it.
 
   Workarounds (2026-11-17): the engine allocates the SDK's buffers (`enableGPUMemoryAllocation = false`, VMA, named) and frees them itself, and the configured frame only grows, so a resize to a smaller extent never reconfigures. The motion test (with its resize) now ends at 51 leaked objects; the guide capture, which reconfigures for every shot's bounds, at 116 after 10 configures. Engine objects are all destroyed before the device. **Exit:** an SDK update that frees them; recheck with each NRC upgrade.

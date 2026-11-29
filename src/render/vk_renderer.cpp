@@ -22,6 +22,16 @@ namespace
     constexpr uint32_t kGiDuplicationTile = 16;
 
     constexpr uint32_t divideRoundUp(uint32_t value, uint32_t divisor) { return (value + divisor - 1) / divisor; }
+
+    // the cache's answers or their resolve change: accumulation and DLSS-RR start over (RTXGI resetRenderHistory);
+    // training toggles only steer the countdown
+    [[nodiscard]] bool isNrcOutputChanged(const NrcCache::Settings& now, const NrcCache::Settings& applied) noexcept
+    {
+        return now.resolveMode != applied.resolveMode || now.trainingBounces != applied.trainingBounces ||
+            now.areDeltaVerticesSkipped != applied.areDeltaVerticesSkipped ||
+            now.terminationHeuristicThreshold != applied.terminationHeuristicThreshold ||
+            now.maxAverageRadiance != applied.maxAverageRadiance;
+    }
 } // namespace
 
 Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allocator, FrameSync& frameSync,
@@ -34,6 +44,8 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
     culling(device, allocator, scene, assets, frameData, shaderObjects, dgc),
     hiz(device, allocator, frameSync, descriptorManager, shaderObjects),
     targets(device, allocator, frameSync, descriptorManager),
+    blueNoise(device, allocator, frameSync, descriptorManager),
+    dominantLights(device, allocator, shaderObjects),
     rtScene(device, allocator, frameSync, scene, assets, frameData, shaderObjects),
     worldLights(device, allocator, frameSync, assets, frameData, rtScene, shaderObjects), rtxdi(device, allocator, frameSync, descriptorManager, shaderObjects, worldLights),
     nrc(device, allocator, nrcLibrary), sharc(device, allocator), dlss(device, frameSync),
@@ -185,13 +197,40 @@ void Renderer::drawFrame()
     // triangle lights and aligns camera jitter with DLSS-RR (m8 I14 F25)
     rtScene.prepareFrame(currentFrame, frameNumber - 1);
     const bool isLitDlss = isDlssEvaluated();
+    const bool isGameModeChanged = gameMode != appliedGameMode;
+    const bool isGameIndirectChanged = gameMode.indirectSplit != appliedGameMode.indirectSplit ||
+        gameMode.indirectBounces != appliedGameMode.indirectBounces ||
+        gameMode.isPathRoughnessRegEnabled != appliedGameMode.isPathRoughnessRegEnabled ||
+        gameMode.pathRoughnessFloor != appliedGameMode.pathRoughnessFloor ||
+        gameMode.isSharcGlossyBounce2Enabled != appliedGameMode.isSharcGlossyBounce2Enabled ||
+        gameMode.isSharcAntiLeakEnabled != appliedGameMode.isSharcAntiLeakEnabled ||
+        gameMode.isStbnEnabled != appliedGameMode.isStbnEnabled;
+    const bool isGameDiResetNeeded = gameMode.dominantLocalLights != appliedGameMode.dominantLocalLights ||
+        gameMode.diDecorrelation != appliedGameMode.diDecorrelation ||
+        gameMode.isRegirBiasFixEnabled != appliedGameMode.isRegirBiasFixEnabled;
+    if (isGameModeChanged) {
+        isDlssHistoryValid = false;
+    }
     const bool isSpecularHitDistanceWritten =
         ((isLitDlss && dlss.guides.isSpecularHitDistanceUsed) || debugView.view == DebugView::SpecularHitDistance) &&
         indirectBounce != IndirectBounceMode::Off;
-    if (isLitDlss && isSpecularHitDistanceWritten != appliedSpecularHitDistanceWritten) {
+    const bool isDiffuseHitDistanceWritten =
+        isLitDlss && dlss.guides.isDiffuseHitDistanceUsed && indirectBounce != IndirectBounceMode::Off;
+    const bool isReflectionMotionVectorsWritten =
+        isLitDlss && dlss.guides.isReflectionMotionVectorsUsed && indirectBounce != IndirectBounceMode::Off;
+    const bool isDisocclusionMaskWritten = (isLitDlss && dlss.guides.isDisocclusionMaskUsed) ||
+        (indirectBounce == IndirectBounceMode::RawPt && gameMode.indirectSplit == GameIndirectSplitMode::AdaptiveTwoSpp);
+    if (isLitDlss &&
+        (isSpecularHitDistanceWritten != appliedSpecularHitDistanceWritten ||
+         isDiffuseHitDistanceWritten != appliedDiffuseHitDistanceWritten ||
+         isReflectionMotionVectorsWritten != appliedReflectionMotionVectorsWritten ||
+         isDisocclusionMaskWritten != appliedDisocclusionMaskWritten)) {
         isDlssHistoryValid = false;
     }
     appliedSpecularHitDistanceWritten = isSpecularHitDistanceWritten;
+    appliedDiffuseHitDistanceWritten = isDiffuseHitDistanceWritten;
+    appliedReflectionMotionVectorsWritten = isReflectionMotionVectorsWritten;
+    appliedDisocclusionMaskWritten = isDisocclusionMaskWritten;
     const bool isCleanDlssInput = (extraFrameFlags & FrameFlag::CleanDlssInput) != 0;
     const DlssInputAccumulationMode accumulationMode = isCleanDlssInput ? DlssInputAccumulationMode::None
         : (extraFrameFlags & FrameFlag::DlssInputAccumulate) != 0       ? DlssInputAccumulationMode::Accumulate
@@ -243,7 +282,7 @@ void Renderer::drawFrame()
                                      .isSecondaryResamplingEffective = rtxdi.isSecondaryResamplingEffective(),
                                      .giSettings = rtxdi.giSettings};
         // the samples change meaning (spec/m8/m8_3_pipeline_toggles.md): ReSTIR GI and DLSS-RR start over, ReSTIR DI keeps
-        isIndirectHistoryReset = indirect != appliedIndirect;
+        isIndirectHistoryReset = indirect != appliedIndirect || isGameIndirectChanged;
         if (isIndirectHistoryReset) {
             TracyMessageL("Indirect history reset");
             logInfo(std::format("indirect: {} + {}{}{}", indirectBounceModeLabel(indirect.bounce),
@@ -284,7 +323,8 @@ void Renderer::drawFrame()
         isIndirectHistoryReset = true;
         isDlssHistoryValid = false;
     }
-    nrc.prepareFrame(currentFrame, rtScene.getSceneBounds(), isNrcPaused(), isNrcSceneChanged);
+    nrc.prepareFrame(currentFrame, rtScene.getSceneBounds(), isNrcPaused(), isNrcSceneChanged,
+                     gameMode.isNrcSteadyQuietEnabled ? 128u : 0u);
     const bool isSharcLayoutChanged =
         lastSharcLayoutGeneration != kNoneIndex && frameData.layoutGeneration() != lastSharcLayoutGeneration;
     lastSharcLayoutGeneration = frameData.layoutGeneration();
@@ -304,16 +344,25 @@ void Renderer::drawFrame()
     const bool isDiSettingsChanged = rtxdi.isSettingsDirty();
     // re-entering temporal DI reuse after Off, StreamingRis, Reference or Spatial must not read stale/uninitialized
     // reservoirs (FrameFlag::HistoryReset is global and also resets motion/GI/DLSS)
-    isDiHistoryReset =
-        areDiInfiniteExact != wereDiInfiniteLightsExact || (!rtxdi.isTemporalReuseEnabled() && willDiReuseTemporally);
+    isDiHistoryReset = areDiInfiniteExact != wereDiInfiniteLightsExact ||
+        (!rtxdi.isTemporalReuseEnabled() && willDiReuseTemporally) || isGameDiResetNeeded;
     wereDiInfiniteLightsExact = areDiInfiniteExact;
     if (isDiHistoryReset || isDiModeChanged || isDiSettingsChanged) {
         // direct-light noise profile, preset or reservoir light set changed
         isDlssHistoryValid = false;
     }
+    const bool hasDiRisCandidates =
+        worldLights.localLightCount() > 0 || (worldLights.hasLights() && !areDiInfiniteExact);
+    const bool needsDiStagnancy = hasDiRisCandidates && rtxdi.directMode == DirectMode::RestirDi &&
+        !rtxdi.isDirectReference() && gameMode.diDecorrelation == GameDiDecorrelationMode::Stagnancy &&
+        willDiReuseTemporally;
+    appliedDiStagnancyActive = needsDiStagnancy;
+    dominantLights.prepareFrame(frameNumber,
+                                rtxdi.directMode != DirectMode::Off ? gameMode.dominantLocalLights : 0u,
+                                worldLights.localLightCount());
     rtxdi.prepareFrame(currentFrame, frameNumber, indirectBounce == IndirectBounceMode::RestirGi,
-                       camera.cameraData.cameraPos, frameNumber - 1);
-    // M8.3 PERF-D2: lazily allocate/retire optional lighting targets before targets.prepareFrame writes GpuTargets
+                       camera.cameraData.cameraPos, frameNumber - 1, needsDiStagnancy);
+    // M8.3 PERF-D2 / M9: lazily allocate/retire optional lighting targets before targets.prepareFrame writes GpuTargets
     const bool needsGiStagnancy = indirectBounce == IndirectBounceMode::RestirGi && rtxdi.isGiStagnancyEnabled();
     if (needsGiStagnancy) {
         targets.ensureGiStagnancy();
@@ -337,14 +386,53 @@ void Renderer::drawFrame()
     } else if (targets.hasRawIndirectWeight() && frameNumber >= lastRawIndirectWeightFrame + MAX_FRAMES_IN_FLIGHT) {
         targets.releaseRawIndirectWeight();
     }
+    if (isDiffuseHitDistanceWritten) {
+        targets.ensureDiffuseHitDistance();
+        lastDiffuseHitDistanceFrame = frameNumber;
+    } else if (targets.hasDiffuseHitDistance() && frameNumber >= lastDiffuseHitDistanceFrame + MAX_FRAMES_IN_FLIGHT) {
+        targets.releaseDiffuseHitDistance();
+    }
+    if (isReflectionMotionVectorsWritten) {
+        targets.ensureReflectionMotionVectors();
+        lastReflectionMotionVectorsFrame = frameNumber;
+    } else if (targets.hasReflectionMotionVectors() &&
+               frameNumber >= lastReflectionMotionVectorsFrame + MAX_FRAMES_IN_FLIGHT) {
+        targets.releaseReflectionMotionVectors();
+    }
+    if (isDisocclusionMaskWritten) {
+        targets.ensureDisocclusionMask();
+        lastDisocclusionMaskFrame = frameNumber;
+    } else if (targets.hasDisocclusionMask() && frameNumber >= lastDisocclusionMaskFrame + MAX_FRAMES_IN_FLIGHT) {
+        targets.releaseDisocclusionMask();
+    }
+    if (needsDiStagnancy) {
+        targets.ensureDiStagnancy();
+        lastDiStagnancyFrame = frameNumber;
+    } else if (targets.hasDiStagnancy() && frameNumber >= lastDiStagnancyFrame + MAX_FRAMES_IN_FLIGHT) {
+        targets.releaseDiStagnancy();
+    }
     targets.prepareFrame(currentFrame, frameNumber, isLitPresented(), isSpecularHitDistanceWritten,
-                         accumulationMode != DlssInputAccumulationMode::None, needsRawIndirectWeight);
+                         accumulationMode != DlssInputAccumulationMode::None, needsRawIndirectWeight,
+                         blueNoise.descriptorIndex(), isDiffuseHitDistanceWritten, isReflectionMotionVectorsWritten,
+                         isDisocclusionMaskWritten, needsDiStagnancy);
     const bool isGlassChanged = glass != appliedGlass && rtScene.glassRowCount() > 0;
-    const bool isNrcResolveChanged = nrc.settings.resolveMode != appliedNrcResolveMode;
-    prepareAccumulation(isDiModeChanged || isDiSettingsChanged || isJitterChanged || isGlassChanged ||
-                        isNrcResolveChanged || isSharcDirty);
+    const bool isNrcChanged = isNrcOutputChanged(nrc.settings, appliedNrcSettings);
+    prepareAccumulation(isDiModeChanged || isDiSettingsChanged || isJitterChanged || isGlassChanged || isNrcChanged ||
+                        isSharcDirty || isGameModeChanged);
     gpuTimer.collect(currentFrame);
     post.readBack(currentFrame);
+    // M9.2 C-H2-1: automatic 1-frame pre-exposure normalizes HDR color entering DLSS-RR without altering final output;
+    // lab overrides of dlssInputScale take precedence and keep framePreExposure = 1.0f
+    framePreExposure = 1.0f;
+    isFramePreExposureActive = false;
+    if (dlssInputScale == 1.0f && gameMode.isPreExposureEnabled && isLitDlss) {
+        const float lastExp = post.getLastExposure().exposure;
+        if (std::isfinite(lastExp) && lastExp > 1e-5f) {
+            framePreExposure = std::clamp(lastExp, 1e-4f, 1e4f);
+            isFramePreExposureActive = true;
+        }
+    }
+    appliedGameMode = gameMode;
     if (isGlassRecorded[currentFrame]) {
         lastGlassCounters = *static_cast<const GpuGlassCounters*>(glassCounters[currentFrame].readback.mapped);
     } else {
@@ -360,9 +448,9 @@ void Renderer::drawFrame()
         isDlssHistoryValid = false;
         appliedDlssGuides = dlss.guides;
     }
-    if (nrc.settings.resolveMode != appliedNrcResolveMode) {
+    if (isNrcChanged) {
         isDlssHistoryValid = false;
-        appliedNrcResolveMode = nrc.settings.resolveMode;
+        appliedNrcSettings = nrc.settings;
     }
     if (void* mapped = rayDebugCounters[currentFrame].mapped) {
         auto& counters = *static_cast<GpuRayDebugCounters*>(mapped);
@@ -443,9 +531,12 @@ void Renderer::drawFrame()
                             .glassFlags = frameGlassFlags,
                             .glassMaxLayers = frameGlassMaxLayers,
                             .glassCounters = glassCounters[currentFrame].address,
-                            .dlssInputScale = dlssInputScale,
+                            .dlssInputScale = dlssInputScale != 1.0f ? dlssInputScale : framePreExposure,
                             .preDenoiserClamp = preDenoiserClamp,
                             .inputHistoryWeight = inputHistoryWeight,
+                            .gameFlags = packGameFlags(appliedGameMode),
+                            .gameParams = packGameParams(appliedGameMode),
+                            .dominantLightGrid = dominantLights.gridAddress(currentFrame),
                         });
         cpuFrameDataWriteMs = toMs(uboStart, std::chrono::steady_clock::now());
     }
@@ -862,6 +953,17 @@ void Renderer::submitComputeCommands()
     if (isLightPreparationNeeded()) {
         bindHeaps(cmd);
         rtxdi.recordLightPreparation(cmd, currentFrame, frameData.frameRootAddress(currentFrame));
+        if (dominantLights.isActive()) {
+            // light_world's writes -> dominant light selection
+            const vk::MemoryBarrier2 dominantBarrier{
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead,
+            };
+            cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &dominantBarrier});
+            dominantLights.recordBuild(cmd, currentFrame, frameData.frameRootAddress(currentFrame));
+        }
     } else {
         rtxdi.skipLightPreparation(currentFrame);
     }
@@ -1133,11 +1235,14 @@ void Renderer::recordDirectLight(const vk::raii::CommandBuffer& cmd)
     const bool hasBrdfSamples = rtxdi.hasAppliedBrdfSamples() && worldLights.triangleLightCount() > 0;
     const bool isInfiniteExact = rtxdi.areDiInfiniteLightsExact();
     const bool hasSpotLights = worldLights.hasSpotLights();
+    const bool useStbn = appliedGameMode.isStbnEnabled;
+    const bool hasDominantLights = dominantLights.isActive();
     if (mode == DirectMode::StreamingRis) {
         gpuTimer.end(cmd, GpuTimerScope::RtxdiInitial);
         gpuTimer.end(cmd, GpuTimerScope::RtxdiTemporal);
         dispatchFullscreen(cmd, shaderObjects.getRtxdiStreamingRisShader(samplingMode, hasBrdfSamples, isInfiniteExact,
-                                                                         hasGlassShadow, hasSpotLights));
+                                                                         hasGlassShadow, hasSpotLights, useStbn,
+                                                                         hasDominantLights));
         gpuTimer.end(cmd, GpuTimerScope::RtxdiShade);
         return;
     }
@@ -1155,8 +1260,9 @@ void Renderer::recordDirectLight(const vk::raii::CommandBuffer& cmd)
     const bool hasRisCandidates =
         worldLights.localLightCount() > 0 || (worldLights.hasLights() && !isInfiniteExact);
     if (hasRisCandidates) {
-        dispatchFullscreen(
-            cmd, shaderObjects.getRtxdiInitialShader(samplingMode, hasBrdfSamples, isInfiniteExact, hasSpotLights));
+        dispatchFullscreen(cmd, shaderObjects.getRtxdiInitialShader(samplingMode, hasBrdfSamples, isInfiniteExact,
+                                                                    hasSpotLights, appliedDiStagnancyActive,
+                                                                    hasDominantLights));
         // initial reservoirs -> the temporal pass's loads and in-place stores
         cmd.pipelineBarrier2(dependency);
     }
@@ -1164,7 +1270,8 @@ void Renderer::recordDirectLight(const vk::raii::CommandBuffer& cmd)
     if (hasRisCandidates && rtxdi.isTemporalReuseEnabled()) {
         dispatchFullscreen(
             cmd, shaderObjects.getRtxdiTemporalShader(std::to_underlying(rtxdi.getAppliedTemporalBiasCorrection()),
-                                                      rtxdi.isBoilingFilterEnabled(), hasSpotLights));
+                                                      rtxdi.isBoilingFilterEnabled(), hasSpotLights,
+                                                      hasDominantLights));
         // temporal reservoirs -> the spatial pass's neighbor loads
         cmd.pipelineBarrier2(dependency);
     }
@@ -1173,7 +1280,7 @@ void Renderer::recordDirectLight(const vk::raii::CommandBuffer& cmd)
         cmd, shaderObjects.getRtxdiShadeShader(rtxdi.isSpatialReuseEnabled(),
                                                std::to_underlying(rtxdi.getAppliedSpatialBiasCorrection()),
                                                rtxdi.isFinalVisibilityReused(), isInfiniteExact, hasGlassShadow,
-                                               hasSpotLights));
+                                               hasSpotLights, useStbn, appliedDiStagnancyActive, hasDominantLights));
     gpuTimer.end(cmd, GpuTimerScope::RtxdiShade);
 }
 
@@ -1266,10 +1373,18 @@ const vk::raii::CommandBuffer& Renderer::recordIndirect(const vk::raii::CommandB
                 variant = isRaw ? IndirectVariant::RawPtOff : IndirectVariant::RestirGiOff;
             }
         }
+        const uint32_t indirectSplitMode =
+            indirectBounce == IndirectBounceMode::RawPt ? std::to_underlying(appliedGameMode.indirectSplit) : 0u;
+        const bool isMultiBounce = indirectBounce == IndirectBounceMode::RawPt && appliedGameMode.indirectBounces > 1u;
+        const uint32_t sharcOptions = isSharcRecorded
+            ? ((appliedGameMode.isSharcGlossyBounce2Enabled ? 1u : 0u) |
+               (appliedGameMode.isSharcAntiLeakEnabled ? 2u : 0u))
+            : 0u;
         recordIndirectPass(
             *cmd,
             shaderObjects.getIndirectShader(variant, hasGlassShadow, pathSamplingMode, isPathInfiniteExact,
-                                            hasSpotLights),
+                                            hasSpotLights, appliedGameMode.isStbnEnabled, indirectSplitMode,
+                                            isMultiBounce, appliedGameMode.isPathRoughnessRegEnabled, sharcOptions),
             frameRoot, targets.getExtent(), rtxdi.isSecondaryResamplingEffective());
     }
     gpuTimer.end(*cmd, GpuTimerScope::Indirect);
@@ -1401,6 +1516,20 @@ const vk::raii::CommandBuffer& Renderer::recordReconstruction(const vk::raii::Co
         gpuTimer.end(cmd, GpuTimerScope::Post);
         return cmd;
     }
+    // M9.2: tile-masked mirror Primary Surface Replacement (wave-early-out over smooth specular pixels) refines
+    // reflection MVs and specular hit distance before DLSS-RR reads its guide images
+    if (appliedGameMode.isPsrEnabled &&
+        (appliedReflectionMotionVectorsWritten || appliedSpecularHitDistanceWritten)) {
+        const vk::MemoryBarrier2 psrBarrier{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead |
+                vk::AccessFlagBits2::eShaderStorageWrite,
+        };
+        cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &psrBarrier});
+        dispatchFullscreen(cmd, shaderObjects.frameShaders.psr);
+    }
     // noisyColor and guide writes -> NGX's reads. NGX opens each evaluation with clears and fills of its own resources
     // without a barrier against the previous evaluation's writes (SYNC-HAZARD-WRITE-AFTER-WRITE), so this orders those
     // too
@@ -1433,12 +1562,17 @@ const vk::raii::CommandBuffer& Renderer::recordReconstruction(const vk::raii::Co
                                                      : targets.guide(frameNumber, GuideImage::SpecAlbedo)),
         .normalRoughness = toDlss(targets.guide(frameNumber, GuideImage::NormalRoughness)),
         .specularHitDistance = appliedSpecularHitDistanceWritten ? toDlss(targets.specularHitDistance()) : Dlss::Image{},
+        .diffuseHitDistance = appliedDiffuseHitDistanceWritten ? toDlss(targets.diffuseHitDistance()) : Dlss::Image{},
+        .reflectionMotionVectors =
+            appliedReflectionMotionVectorsWritten ? toDlss(targets.reflectionMotionVectors()) : Dlss::Image{},
+        .disocclusionMask = appliedDisocclusionMaskWritten ? toDlss(targets.disocclusionMask()) : Dlss::Image{},
         .output = toDlss(targets.upscaled()),
         // NDC units, y down like pixels
         .jitterPixels = cameraData.jitterOffset * 0.5f * glm::vec2(renderExtent.width, renderExtent.height),
         .view = cameraData.view,
         .proj = cameraData.proj,
         .frameDeltaMs = frameDeltaMs,
+        .preExposure = isFramePreExposureActive ? framePreExposure : 1.0f,
         .isReset = isHistoryReset,
     };
 #ifdef TRACY_ENABLE

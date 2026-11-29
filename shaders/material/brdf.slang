@@ -284,6 +284,98 @@ public BrdfSample sampleBrdf(float3 n, float3 cDiff, float3 f0, float roughness,
     return result;
 }
 
+// M9.4 dedicated diffuse lobe sample (zero specular lobe-flip variance): cosine-weighted hemisphere,
+// weight = (1 - F(v, h)) * cDiff (the exact diffuse term divided by NdotL / pi).
+public BrdfSample sampleDiffuseBrdf(float3 n, float3 cDiff, float3 f0, float3 viewDir, float2 u)
+{
+    BrdfSample result;
+    result.l = float3(0.0, 0.0, 1.0);
+    result.weight = float3(0.0, 0.0, 0.0);
+    result.pdf = 0.0;
+    result.isSpecularLobe = false;
+    if (luminance(cDiff) <= 0.0)
+    {
+        return result;
+    }
+    const float3 v = viewAboveSurface(n, viewDir);
+    float3 t;
+    float3 b;
+    buildOrthonormalBasis(n, t, b);
+    const float3 local = sampleCosineHemisphere(u);
+    const float3 l = t * local.x + b * local.y + n * local.z;
+    const float nDotL = dot(n, l);
+    if (!(nDotL > 0.0))
+    {
+        return result;
+    }
+    const float3 h = normalize(l + v);
+    const float vDotH = saturate(dot(v, h));
+    const float3 f = fresnelSchlick(f0, vDotH);
+    result.l = l;
+    result.pdf = nDotL * (1.0 / kPi);
+    result.weight = (1.0 - f) * cDiff;
+    return result;
+}
+
+// M9.4 dedicated GGX VNDF specular lobe sample (zero diffuse lobe-flip variance):
+// weight = F(v, h) * D * V * NdotL / vndfPdf = F(v, h) * G2 / G1(v).
+public BrdfSample sampleSpecularBrdf(float3 n, float3 f0, float roughness, float3 viewDir, float2 u)
+{
+    BrdfSample result;
+    result.l = float3(0.0, 0.0, 1.0);
+    result.weight = float3(0.0, 0.0, 0.0);
+    result.pdf = 0.0;
+    result.isSpecularLobe = true;
+    const float f90 = saturate(max(f0.r, max(f0.g, f0.b)) * 50.0);
+    if (f90 <= 0.0)
+    {
+        return result;
+    }
+    const float3 v = viewAboveSurface(n, viewDir);
+    const float rawNDotV = dot(n, v);
+    const float alpha = ggxAlpha(roughness);
+    const float a2 = alpha * alpha;
+    float3 t;
+    float3 b;
+    buildOrthonormalBasis(n, t, b);
+    const float3 viewLocal = float3(dot(t, v), dot(b, v), rawNDotV);
+    const float3 hLocal = sampleVndf(viewLocal, alpha, u);
+    const float3 hSample = t * hLocal.x + b * hLocal.y + n * hLocal.z;
+    const float3 l = reflect(-v, hSample);
+    const float nDotL = dot(n, l);
+    if (!(nDotL > 0.0))
+    {
+        return result;
+    }
+    const float3 h = normalize(l + v);
+    const float nDotH = saturate(dot(n, h));
+    const float vDotH = saturate(dot(v, h));
+    const float D = ggxD(n, h, nDotH, a2);
+    const float pdfLambdaV = sqrt(a2 + (1.0 - a2) * rawNDotV * rawNDotV);
+    const float specPdf = D / (2.0 * (rawNDotV + pdfLambdaV));
+    if (!(specPdf > 0.0))
+    {
+        return result;
+    }
+    const float3 f = fresnelSchlick(f0, vDotH);
+    const float nDotV = max(rawNDotV, kMinNDotV);
+    const float evalLambdaV = rawNDotV >= kMinNDotV ? pdfLambdaV : sqrt(nDotV * nDotV * (1.0 - a2) + a2);
+    const float ggxV = nDotL * evalLambdaV;
+    const float ggxL = nDotV * sqrt(nDotL * nDotL * (1.0 - a2) + a2);
+    const float V = 0.5 / max(ggxV + ggxL, 1e-7);
+    result.l = l;
+    result.pdf = specPdf;
+    result.weight = f * (D * V * nDotL / specPdf);
+    return result;
+}
+
+// Public wrapper for split-lobe eligibility test (indirect.slang)
+public float brdfSpecularProbability(float3 n, float3 cDiff, float3 f0, float3 viewDir)
+{
+    const float3 v = viewAboveSurface(n, viewDir);
+    return specularProbability(cDiff, f0, dot(n, v));
+}
+
 // NVIDIA EnvBRDFApprox2 (Ray Tracing Gems ch. 32, reference/vk_gltf_renderer/shaders/dlss_util.h): scales additive
 // bias by saturate(max(f0) * 50) so f0 == 0 materials (e.g. Bistro spec-gloss) do not leak grazing SpecAlbedo (m8 I14)
 public float3 envBrdfApprox(float3 f0, float nDotV, float roughness)

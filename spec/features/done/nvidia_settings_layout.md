@@ -115,7 +115,7 @@ Rules:
 | Secondary Surface Light Sampling (local / infinite / environment samples) | disabled: path vertices use the primary surface's counts (`sampleLightsAt`) |
 | Reuse Primary Samples → Reuse RTXDI samples for secondary surface | `isSecondaryResamplingEnabled` |
 | Secondary Bias Correction, Samples, Radius, Depth / Normal Threshold | disabled, `secondaryResamplingParams`: Ray Traced, 2, 4 px, 0.1, 0.9 |
-| `NRC` node (RTXGI's `NRC:` header) | `Train The Cache`: `isTrainingEnabled`; `Resolve Mode`: `resolveMode`; Training Bounces, Learn Irradiance, Include Direct Illumination, Skip delta vertices, Heuristic Threshold, Max Average Radiance: disabled, the engine's values; status line |
+| `NRC` node (RTXGI's `NRC:` header) | `Train The Cache`: `isTrainingEnabled`; `Training Bounces`: `trainingBounces` (reconfigures, 1–8); `Skip delta vertices`: `areDeltaVerticesSkipped`; `Heuristic Threshold`: `terminationHeuristicThreshold` (query and training, 0–0.25); `Max Average Radiance Value`: `maxAverageRadiance` (0.001–1000); `Resolve Mode`: `resolveMode`; all disabled while NRC is paused. Learn Irradiance, Include Direct Illumination: disabled, the engine's values (the custom resolve expects irradiance without direct light); status line (2026-11-28: the four sample sliders became editable) |
 | Resampling Mode (None / Temporal / Spatial / Temporal + Spatial / Fused) | None: `isGiReference`; Temporal + Spatial otherwise; the others disabled |
 | Temporal → Temporal Depth / Normal Threshold | `depthThreshold` / `normalThreshold` (GI pair) |
 | Max reservoir age (NVIDIA 1–100) | `maxReservoirAge`, range to `kGiUnlimitedSampleAge` (1024 = never) |

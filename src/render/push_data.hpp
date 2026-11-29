@@ -155,6 +155,19 @@ static_assert(offsetof(LightWorldPushData, assetLightCount) == 36);
 static_assert(offsetof(LightWorldPushData, triangleLightRefs) == 40);
 static_assert(offsetof(LightWorldPushData, lightPdf) == 52);
 
+// light_dominant pass (M9.3); must match shaders/types.slang DominantLightsPushData
+struct DominantLightsPushData {
+    vk::DeviceAddress frameRoot;
+    vk::DeviceAddress candidates;
+    vk::DeviceAddress grid;
+    uint32_t dominantCount;
+    uint32_t pad0;
+};
+
+static_assert(std::is_trivially_copyable_v<DominantLightsPushData>);
+static_assert(offsetof(DominantLightsPushData, dominantCount) == 24);
+static_assert(sizeof(DominantLightsPushData) == 32);
+
 // matches shaders/passes/light_pdf_mips.slang
 inline constexpr uint32_t kLightPdfMipsPerDispatch = 4;
 
