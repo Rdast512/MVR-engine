@@ -159,18 +159,47 @@ static_assert(offsetof(LightWorldPushData, assetLightCount) == 36);
 static_assert(offsetof(LightWorldPushData, triangleLightRefs) == 40);
 static_assert(offsetof(LightWorldPushData, lightPdf) == 52);
 
-// light_dominant pass (M9.3); must match shaders/types.slang DominantLightsPushData
+// light_dominant pass (M9F.1); must match shaders/types.slang DominantLightsPushData
 struct DominantLightsPushData {
     vk::DeviceAddress frameRoot;
-    vk::DeviceAddress candidates;
     vk::DeviceAddress grid;
+    glm::vec3 fineOrigin;
+    float fineCellSize;
+    glm::vec3 coarseOrigin;
+    float coarseCellSize;
     uint32_t dominantCount;
-    uint32_t pad0;
+    uint32_t fixtureCount;
 };
 
 static_assert(std::is_trivially_copyable_v<DominantLightsPushData>);
-static_assert(offsetof(DominantLightsPushData, dominantCount) == 24);
-static_assert(sizeof(DominantLightsPushData) == 32);
+static_assert(offsetof(DominantLightsPushData, fineOrigin) == 16);
+static_assert(offsetof(DominantLightsPushData, coarseOrigin) == 32);
+static_assert(offsetof(DominantLightsPushData, dominantCount) == 48);
+static_assert(offsetof(DominantLightsPushData, fixtureCount) == 52);
+static_assert(sizeof(DominantLightsPushData) == 56);
+
+// light_nee_at pass (M9F.2); must match shaders/types.slang NeeAtPushData
+struct NeeAtPushData {
+    vk::DeviceAddress frameRoot;
+    vk::DeviceAddress prevState;
+    vk::DeviceAddress curState;
+    vk::DeviceAddress curCells;
+    vk::DeviceAddress prevFeedback;
+    vk::DeviceAddress prevVisCounters;
+    vk::DeviceAddress curFeedback;
+    vk::DeviceAddress curVisCounters;
+    glm::ivec3 fineShift;
+    uint32_t isHistoryReset;
+    glm::ivec3 coarseShift;
+    uint32_t dominantCount;
+};
+
+static_assert(std::is_trivially_copyable_v<NeeAtPushData>);
+static_assert(offsetof(NeeAtPushData, prevFeedback) == 32);
+static_assert(offsetof(NeeAtPushData, fineShift) == 64);
+static_assert(offsetof(NeeAtPushData, coarseShift) == 80);
+static_assert(offsetof(NeeAtPushData, dominantCount) == 92);
+static_assert(sizeof(NeeAtPushData) == 96);
 
 // matches shaders/passes/light_pdf_mips.slang
 inline constexpr uint32_t kLightPdfMipsPerDispatch = 4;

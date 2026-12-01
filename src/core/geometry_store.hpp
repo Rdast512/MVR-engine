@@ -64,6 +64,10 @@ public:
     // catalog, kept after the upload: active primitive-local meshlet triangle indices for partial textured emitters
     // (m8 I14 F27); indexed by PrimitiveDraw::{firstEmissiveTriangle, emissiveTriangleCount}
     std::vector<uint32_t> emissiveActiveTriangles;
+    // catalog, kept after the upload (M9F.1): per-primitive physical emissive fixture clusters and their grouped
+    // primitive-local meshlet triangle indices
+    std::vector<EmissiveFixtureDesc> emissiveFixtures;
+    std::vector<uint32_t> emissiveFixtureTriangles;
     // mesh placements; a mesh's primitives appear once in primitiveDraws however many nodes place it
     std::vector<NodeDraw> nodeDraws;
 
@@ -87,6 +91,8 @@ public:
     uint32_t flushedNodeCount = 0;
     uint32_t flushedGroupCount = 0;
     uint32_t flushedEmissiveActiveTriCount = 0;
+    uint32_t flushedEmissiveFixtureCount = 0;
+    uint32_t flushedEmissiveFixtureTriCount = 0;
 
     // grow SoA + packed GpuVertex to newCount; new verts get default attrs
     void resizeVertices(uint32_t newCount);

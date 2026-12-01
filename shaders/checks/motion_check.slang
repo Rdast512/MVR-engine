@@ -70,7 +70,7 @@ void motionCheckMain(uint3 id : SV_DispatchThreadID)
 
     waveCount(stats.pixels, true);
     waveCount(stats.emptyPixels, depth == 0.0);
-    waveCount(stats.movingPixels, any(motion != 0.0));
+    waveCount(stats.movingPixels, any(motion != 0.0) || any(isnan(motion)));
     waveMax(stats.maxMotionBits, length(motion));
     // a reset frame has no previous frame to compare against: only its zero motion is checked
     if (!hasHistory(root))
@@ -80,7 +80,7 @@ void motionCheckMain(uint3 id : SV_DispatchThreadID)
 
     const float2 expected = cameraOnlyMotion(camera, ndc, depth, targetSize);
     const float cameraError = length(motion - expected);
-    waveCount(stats.cameraMismatches, cameraError > kCameraErrorAbsolute + kCameraErrorRelative * length(expected));
+    waveCount(stats.cameraMismatches, !(cameraError <= kCameraErrorAbsolute + kCameraErrorRelative * length(expected)));
     waveMax(stats.maxCameraErrorBits, cameraError);
 
     const float2 previousUv = (float2(id.xy) + 0.5 + motion) / targetSize;
@@ -91,6 +91,7 @@ void motionCheckMain(uint3 id : SV_DispatchThreadID)
     const SamplerState bilinear = samplerOf(targets.linearSampler);
     const float3 reprojected = previousAlbedo.SampleLevel(bilinear, previousUv, 0.0).rgb;
     const float3 still = previousAlbedo.Load(int3(id.xy, 0)).rgb;
-    waveCount(stats.reprojectedErrors, !isOffscreen && maxComponent(abs(current - reprojected)) > kAlbedoErrorThreshold);
-    waveCount(stats.stillErrors, !isOffscreen && maxComponent(abs(current - still)) > kAlbedoErrorThreshold);
+    waveCount(stats.reprojectedErrors,
+              !isOffscreen && !(maxComponent(abs(current - reprojected)) <= kAlbedoErrorThreshold));
+    waveCount(stats.stillErrors, !isOffscreen && !(maxComponent(abs(current - still)) <= kAlbedoErrorThreshold));
 }

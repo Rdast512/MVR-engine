@@ -45,6 +45,8 @@ public:
     [[nodiscard]] Request beginFrame(Camera& camera, Renderer& renderer, std::optional<glm::vec4> modelBounds);
     // after the frame's fence; true once the plan's results are written
     [[nodiscard]] bool endFrame(const Camera& camera, const std::optional<DisplayCapture>& capture);
+    // records which model was loaded at startup so ENGINE_MODEL does not skip reloading Sponza
+    void setLoadedModel(const std::filesystem::path& modelPath);
     // a run fails only on missing captures or non-finite pixels; every result is MEASURED
     [[nodiscard]] bool isPassed() const noexcept { return isFinished && failedRuns == 0; }
 
@@ -158,6 +160,7 @@ private:
         Depth,
         EdgeReference,
         EdgeMove,
+        MotionPan,
     };
 
     enum class SunState : uint8_t
@@ -173,6 +176,7 @@ private:
         Case,
         PanStart,
         DollyStart,
+        MotionPanStart,
     };
 
     struct Phase
@@ -226,7 +230,9 @@ private:
     static constexpr uint32_t kGiTruthWarmup = 4;
     static constexpr uint32_t kGiTruthFrames = 2048;
     static constexpr uint32_t kGiWarmup = 64;
-    // NRC retrains after its pause
+    // SHaRC accumulates up to 256 frames from a cold cleared cache
+    static constexpr uint32_t kGiSharcWarmup = 256;
+    // NRC retrains from a fresh network
     static constexpr uint32_t kGiNrcWarmup = 512;
     static constexpr uint32_t kGiFrames = 512;
     static constexpr uint32_t kGiTileSize = 32;
@@ -238,6 +244,12 @@ private:
     static constexpr uint32_t kEdgeWarmup = 256;
     static constexpr uint32_t kEdgeFrames = 256;
     static constexpr uint32_t kEdgeReferenceAt = 128;
+    // M9F.7 continuous camera pan motion phase (24 frames @ 0.5 deg/frame = 12 deg sweep)
+    static constexpr uint32_t kMotionWarmup = 64;
+    static constexpr uint32_t kMotionCacheWarmup = 128;
+    static constexpr uint32_t kMotionFrames = 24;
+    static constexpr float kMotionPanStartDegrees = -6.0f;
+    static constexpr float kMotionPanStepDegrees = 0.5f;
     static constexpr float kSunMoveDegrees = 30.0f;
     static constexpr float kPanDegrees = 10.0f;
     static constexpr float kDollyMeters = 1.0f;
@@ -282,6 +294,7 @@ private:
     void finishLightChange();
     void finishEdgeReference();
     void finishEdgeMove();
+    void finishMotionPan();
     void addMetric(std::string_view name, double value);
     void failRun(const std::string& text);
     void finishRun();
@@ -344,6 +357,7 @@ private:
     uint64_t nonFinitePixels = 0;
     bool isCaptureMissing = false;
     labMetrics::StabilityAccumulator stability;
+    labMetrics::MotionPanAccumulator motionPan;
     std::vector<double> sum;
     std::array<double, 3> rgbSum{0.0, 0.0, 0.0};
     std::vector<double> frameMeans;
@@ -358,5 +372,6 @@ private:
     vk::Extent2D edgeReferenceExtent{};
     std::vector<double> edgeReference;
     std::array<double, static_cast<size_t>(labMetrics::Region::Count)> edgeTolerance{};
+    std::array<double, static_cast<size_t>(labMetrics::Region::Count)> edgeFrameTolerance{};
     std::array<double, static_cast<size_t>(labMetrics::Region::Count)> edgeSteadyError{};
 };

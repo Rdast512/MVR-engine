@@ -62,14 +62,23 @@ namespace
             check(buffers != nullptr && (*buffers)[nrc::BufferIdx::Counter].resource != VK_NULL_HANDLE,
                   "Context::GetBuffers returns allocated buffers");
 
+            nrc::FrameSettings frameSettings{};
+            frameSettings.usedTrainingDimensions = settings.trainingDimensions;
+            VkCommandBuffer cmd = vulkan.beginCommands();
+            isOk(api.beginFrame(context, cmd, frameSettings), "Context::BeginFrame");
+
             NrcConstants constants{};
             isOk(api.populateShaderConstants(context, constants), "Context::PopulateShaderConstants");
             check(constants.frameDimensions.x == kFrameDimensions.x &&
                       constants.frameDimensions.y == kFrameDimensions.y,
                   "NrcConstants.frameDimensions round-trips");
 
-            VkCommandBuffer cmd = vulkan.beginCommands();
-            isOk(api.beginFrame(context, cmd, nrc::FrameSettings{}), "Context::BeginFrame");
+            VkMemoryBarrier nrcBarrier{};
+            nrcBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            nrcBarrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            nrcBarrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1,
+                                 &nrcBarrier, 0, nullptr, 0, nullptr);
             isOk(api.queryAndTrain(context, cmd, nullptr), "Context::QueryAndTrain");
             check(vulkan.submit(cmd), "frame submitted");
             isOk(api.endFrame(context, vulkan.queue), "Context::EndFrame");

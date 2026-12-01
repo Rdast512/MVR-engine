@@ -107,7 +107,10 @@ EngineMotionTest::Request EngineMotionTest::beginFrame(Camera& camera, ObjectSto
         break;
     case Scenario::Resize:
         if (isEventFrame) {
-            request.windowSize = glm::ivec2(1100, 620);
+            const glm::ivec2 currentSize{static_cast<int>(camera.cameraData.renderTargetSize.x),
+                                         static_cast<int>(camera.cameraData.renderTargetSize.y)};
+            request.windowSize =
+                currentSize == glm::ivec2(1100, 620) ? glm::ivec2(1200, 680) : glm::ivec2(1100, 620);
         }
         break;
     case Scenario::Count:
@@ -166,6 +169,9 @@ void EngineMotionTest::evaluate(const GpuMotionCheckStats& stats)
     }
 
     ++result.frames;
+    if (info.hasEvent && scenarioFrame > kEventFrame) {
+        ++result.postEventNormalFrames;
+    }
     result.emptyFractionSum += static_cast<double>(stats.emptyPixels) / std::max(1u, stats.pixels);
     result.maxStillMotion = std::max(result.maxStillMotion, info.check == Check::NoMotion ? maxMotion : 0.0f);
     if (maxMotion > kMinMovingMotion) {
@@ -173,7 +179,7 @@ void EngineMotionTest::evaluate(const GpuMotionCheckStats& stats)
     }
     switch (info.check) {
     case Check::NoMotion:
-        if (maxMotion > kMaxStillMotion) {
+        if (!(maxMotion <= kMaxStillMotion) || (stats.movingPixels != 0 && maxMotion == 0.0f)) {
             fail(std::format("{} px moving, up to {:.3e} px", stats.movingPixels, maxMotion));
         }
         if (stats.reprojectedErrors != 0) {
@@ -207,6 +213,9 @@ void EngineMotionTest::logScenario()
     }
     if (info.hasEvent && result.resetFramesAfterEvent == 0) {
         failures.push_back("no history reset after the event");
+    }
+    if (info.hasEvent && result.postEventNormalFrames == 0) {
+        failures.push_back("history reset stuck on every frame after the event");
     }
 
     std::string detail = std::format("{} frames", result.frames);

@@ -117,6 +117,8 @@ public:
     [[nodiscard]] PostProcess& getPost() noexcept { return post; }
     // the next Lit frame starts DLSS-RR without history
     void resetDlssHistory() noexcept { isDlssHistoryValid = false; }
+    // lab/check isolation: next active NRC frame recreates a fresh network so weights never bleed across runs
+    void requestNrcNetworkReset() noexcept { isNrcResetRequested = true; }
     // extra GpuFrameRoot::frameFlags bits for self-test runners (ENGINE_DLSS_CHECK, m8 I14 F25)
     uint32_t extraFrameFlags = 0;
     // GpuFrameRoot::exposure: the settings lab's DLSS-RR input scale (m8 I16)
@@ -184,7 +186,7 @@ private:
     // after it
     template <typename RecordSdk>
     [[nodiscard]] const vk::raii::CommandBuffer& recordIsolated(const vk::raii::CommandBuffer& cmd,
-                                                                RecordSdk&& recordSdk);
+                                                                GpuTimerScope splitScope, RecordSdk&& recordSdk);
     // submitted after the acquire, waiting on its semaphore: present pass and UI
     void recordPresentCommands(vk::raii::CommandBuffer& cmd, uint32_t imageIndex);
     // before the next queue operation or NRC / NGX call: one issued while NRC's kernels or the DLSS-RR after them run
@@ -256,10 +258,13 @@ private:
     NrcCache nrc;
     // NRC commands went into this frame's ray segments: EndFrame follows their submit
     bool isNrcRecorded = false;
+    bool isNrcResetRequested = false;
     // pure Vulkan BDA spatial hash radiance cache (M8.4)
     SharcCache sharc;
     bool isSharcRecorded = false;
     uint32_t lastSharcLayoutGeneration = kNoneIndex;
+    WorldLights::Sun lastSharcSun{};
+    bool hasSharcSunBaseline = false;
     // what decides the meaning of the indirect samples; a change between frames resets their history
     struct IndirectState
     {
@@ -292,6 +297,10 @@ private:
     GameModeSettings appliedGameMode{};
     float framePreExposure = 1.0f;
     bool isFramePreExposureActive = false;
+    float slewPreExposure = 1.0f;
+    bool hasSlewPreExposure = false;
+    uint32_t preExposureSnapFramesRemaining = 0;
+    std::chrono::steady_clock::time_point lastPreExposureTime{};
     // this frame's ray command buffers; the first raySegmentCount are recorded, in submission order
     std::span<vk::raii::CommandBuffer> raySegments;
     uint32_t raySegmentCount = 0;

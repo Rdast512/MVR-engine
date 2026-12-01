@@ -933,7 +933,7 @@ void EngineUi::drawCullingPanel()
     float gpuTotalMs = 0.0f;
     for (size_t i = 0; i < kGpuTimerScopeCount; ++i) {
         const auto scope = static_cast<GpuTimerScope>(i);
-        if (scope != GpuTimerScope::AcquireWait) {
+        if (scope != GpuTimerScope::AcquireWait && scope != GpuTimerScope::SdkSubmitWait) {
             gpuTotalMs += timer.averageMs(scope);
         }
     }
@@ -946,9 +946,9 @@ void EngineUi::drawCullingPanel()
     ImGui::Text("Async compute: light prep %.3f ms, dominant %.3f ms, RT instances %.3f ms, PTLAS build %.3f ms",
                 lightPrep.totalMs, dominant.totalMs, rt.instanceWriteMs, rt.tlasBuildMs);
     ImGui::SetItemTooltip("compute queue, overlapping the frame above; not in the total (light prep: world %.3f, mips "
-                          "%.3f, presample %.3f ms; dominant: select %.3f, assign %.3f ms)",
+                          "%.3f, presample %.3f ms; dominant: fixtures %.3f, cascade %.3f, neeAt %.3f ms, %u fixtures)",
                           lightPrep.worldLightsMs, lightPrep.pdfMipsMs, lightPrep.presampleMs, dominant.selectMs,
-                          dominant.assignMs);
+                          dominant.assignMs, dominant.neeAtMs, dominant.fixtureCount);
     ImGui::Text("PTLAS instances %u / capacity %u, %u partitions, %u written", rt.instances, rt.capacity,
                 rt.partitions, rt.writtenInstances);
     ImGui::SetItemTooltip("one per node instance x primitive with meshlets; the count is exact, so it cannot "

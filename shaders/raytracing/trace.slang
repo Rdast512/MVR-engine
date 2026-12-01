@@ -29,6 +29,8 @@ public struct RayScene
 {
     public uint64_t tlas;
     public uint64_t rayDebug; // GpuRayDebugCounters, 0 unless kDebugRays
+    public uint64_t rayInstances; // GpuRayInstance[], used when triToMeshlet != 0 (SO-8 V2)
+    public uint64_t triToMeshlet; // uint[] (meshletRow << 8 | localTri) when static Triangle BLAS is active; 0 when CLAS
 };
 
 public RayScene loadRayScene(GpuFrameRoot root)
@@ -36,6 +38,8 @@ public RayScene loadRayScene(GpuFrameRoot root)
     RayScene scene;
     scene.tlas = root.tlas;
     scene.rayDebug = root.rayDebug;
+    scene.rayInstances = root.rayInstances;
+    scene.triToMeshlet = root.triToMeshlet;
     return scene;
 }
 

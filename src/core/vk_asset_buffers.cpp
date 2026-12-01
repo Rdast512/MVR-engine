@@ -697,6 +697,12 @@ void AssetBuffers::flush()
         .emissiveActiveTriangles = {geometryStore.flushedEmissiveActiveTriCount,
                                     static_cast<uint32_t>(geometryStore.emissiveActiveTriangles.size()) -
                                         geometryStore.flushedEmissiveActiveTriCount},
+        .emissiveFixtures = {geometryStore.flushedEmissiveFixtureCount,
+                             static_cast<uint32_t>(geometryStore.emissiveFixtures.size()) -
+                                 geometryStore.flushedEmissiveFixtureCount},
+        .emissiveFixtureTriangles = {geometryStore.flushedEmissiveFixtureTriCount,
+                                     static_cast<uint32_t>(geometryStore.emissiveFixtureTriangles.size()) -
+                                         geometryStore.flushedEmissiveFixtureTriCount},
         .key = objectStorage.names[entity],
         .meshletDraw = {},
         .localBounds = glm::vec4{0.0f},
@@ -1014,9 +1020,13 @@ void AssetBuffers::rebaseCatalog(ModelId modelId, const ModelAllocation& removed
     eraseSlice(geometry.nodeDraws, removed.nodes);
     eraseSlice(geometry.meshletGroups, removed.meshletGroups);
     eraseSlice(geometry.emissiveActiveTriangles, removed.emissiveActiveTriangles);
+    eraseSlice(geometry.emissiveFixtures, removed.emissiveFixtures);
+    eraseSlice(geometry.emissiveFixtureTriangles, removed.emissiveFixtureTriangles);
     geometry.flushedNodeCount -= removed.nodes.count;
     geometry.flushedGroupCount -= removed.meshletGroups.count;
     geometry.flushedEmissiveActiveTriCount -= removed.emissiveActiveTriangles.count;
+    geometry.flushedEmissiveFixtureCount -= removed.emissiveFixtures.count;
+    geometry.flushedEmissiveFixtureTriCount -= removed.emissiveFixtureTriangles.count;
     geometry.flushedPrimitiveCount -= removed.primitives.count;
     geometry.flushedAuxBlobCount -= removed.auxBlobs.count;
 
@@ -1029,6 +1039,12 @@ void AssetBuffers::rebaseCatalog(ModelId modelId, const ModelAllocation& removed
         if (draw.hasEmissiveFilter) {
             shift(draw.firstEmissiveTriangle, removed.emissiveActiveTriangles);
         }
+        if (draw.emissiveFixtureCount > 0) {
+            shift(draw.firstEmissiveFixture, removed.emissiveFixtures);
+        }
+    }
+    for (EmissiveFixtureDesc& fixture : geometry.emissiveFixtures) {
+        shift(fixture.firstTriangle, removed.emissiveFixtureTriangles);
     }
     for (NodeDraw& node : geometry.nodeDraws) {
         shift(node.firstPrimitive, removed.primitives);
@@ -1052,6 +1068,8 @@ void AssetBuffers::rebaseCatalog(ModelId modelId, const ModelAllocation& removed
         shift(allocation.nodes.first, removed.nodes);
         shift(allocation.meshletGroups.first, removed.meshletGroups);
         shift(allocation.emissiveActiveTriangles.first, removed.emissiveActiveTriangles);
+        shift(allocation.emissiveFixtures.first, removed.emissiveFixtures);
+        shift(allocation.emissiveFixtureTriangles.first, removed.emissiveFixtureTriangles);
         shift(allocation.meshletDraw.firstMeshlet, gpuRange(AssetBuffer::Meshlets));
     }
 }

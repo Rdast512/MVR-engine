@@ -101,8 +101,10 @@ struct RegirParametersView
 
 // Specialized false on spot-free scenes (e.g. Sponza, Bistro) to strip 2x Cos + cone ALU from local RIS loops
 [vk::constant_id(21)] const bool kHasSpotLightsSpec = true;
-// M9.3 specialized false outside primary DI passes with dominantLocalLights > 0 (0 overhead on 1.0 presets)
+// M9.3 / M9F.1 specialized false outside passes with dominant fixtures active (0 overhead on 1.0 presets)
 [vk::constant_id(24)] const bool kGameDominantLightsSpec = false;
+// M9F.2 specialized false when game.lightSampling != NeeAt (0 overhead on 1.0 presets and ReGIR/Power_RIS)
+[vk::constant_id(29)] const bool kGameNeeAtSpec = false;
 
 // uniform per dispatch; filled by rtxdiBridgeInit
 struct RtxdiBridgeState
@@ -141,11 +143,13 @@ struct RtxdiBridgeState
     uint stbnTexture;
     // GpuRtxdiConstants, for regirParameters
     uint64_t rtxdiConstants;
-    // M9.3 frame root + dominant light count (DCE'd when !kGameDominantLightsSpec)
+    // M9F.1 / M9F.2 frame root + dominant fixture state (DCE'd when !kGameDominantLightsSpec && !kGameNeeAtSpec)
     GpuFrameRoot frameRoot;
-    GpuCameraData camera;
     uint dominantLightCount;
-    // M9F SO-1 / SO-10: per-surface dominant-light cache (DCE'd when !kGameDominantLightsSpec)
+    uint activeDominantCount;
+    // M9F.2 wave-uniform total local light power from lightPdf top mip (DCE'd when !kGameNeeAtSpec)
+    float totalLocalPower;
+    // M9F SO-1 / SO-10: per-surface dominant-fixture cache (DCE'd when !kGameDominantLightsSpec)
     float3 cachedDomPos;
     uint4 cachedDomLights;
     bool hasCachedDomLights;
@@ -208,16 +212,30 @@ void rtxdiBridgeInit(GpuFrameRoot root)
     gRtxdiBridge.specularHitDistanceStorage = targets.specularHitDistanceStorage;
     gRtxdiBridge.stbnTexture = targets.stbnTexture;
     gRtxdiBridge.rtxdiConstants = root.rtxdiConstants;
-    if (kGameDominantLightsSpec)
+    if (kGameDominantLightsSpec || kGameNeeAtSpec)
     {
         gRtxdiBridge.frameRoot = root;
-        gRtxdiBridge.camera = camera[0];
+    }
+    if (kGameDominantLightsSpec)
+    {
         gRtxdiBridge.dominantLightCount =
-            root.dominantLightGrid != 0 ? min(gameDominantLightCount(root), 4u) : 0u;
+            (root.dominantLightGrid != 0 && root.lightFixtures != 0) ? min(gameDominantLightCount(root), 4u) : 0u;
+        gRtxdiBridge.activeDominantCount = gRtxdiBridge.dominantLightCount;
     }
     else
     {
         gRtxdiBridge.dominantLightCount = 0u;
+        gRtxdiBridge.activeDominantCount = 0u;
+    }
+    if (kGameNeeAtSpec && gRtxdiBridge.lightPdf != kNoneIndex && gRtxdiBridge.lightPdfSide > 0u)
+    {
+        const Texture2D pdf = lightPdfTexture();
+        const uint side = gRtxdiBridge.lightPdfSide;
+        gRtxdiBridge.totalLocalPower = pdf.Load(int3(0, 0, firstbithigh(side))).r * float(side * side);
+    }
+    else
+    {
+        gRtxdiBridge.totalLocalPower = 0.0;
     }
     gRtxdiBridge.cachedDomPos = float3(0.0, 0.0, 0.0);
     gRtxdiBridge.cachedDomLights = uint4(kNoneIndex, kNoneIndex, kNoneIndex, kNoneIndex);
@@ -228,17 +246,59 @@ void rtxdiBridgeInit(GpuFrameRoot root)
     gRtxdiBridge.brdfRayOrigin = float3(0.0, 0.0, 0.0);
 }
 
-// M9F SO-1 / SO-10: cached per-surface dominant-light lookup (refills only on position mismatch)
+// M9F.1 / SO-1 / SO-10: cached per-surface world-space dominant-fixture lookup (refills only on position mismatch)
 uint4 getDominantLightsForSurface(float3 worldPos)
 {
     if (!gRtxdiBridge.hasCachedDomLights || any(worldPos != gRtxdiBridge.cachedDomPos))
     {
         gRtxdiBridge.cachedDomPos = worldPos;
-        gRtxdiBridge.cachedDomLights =
-            loadDominantLightsForWorldPos(gRtxdiBridge.frameRoot, gRtxdiBridge.camera, worldPos);
+        gRtxdiBridge.cachedDomLights = loadDominantLightsForWorldPos(gRtxdiBridge.frameRoot, worldPos);
         gRtxdiBridge.hasCachedDomLights = true;
     }
     return gRtxdiBridge.cachedDomLights;
+}
+
+// M9F.2 atomic visibility feedback for winning tail samples (1/16 subsampled so uint16 counters never overflow)
+void recordNeeAtFeedback(GpuFrameRoot root, float3 worldPos, uint2 pixel, uint frameIndex, uint lightIndex,
+                         bool isVisible, float radLum)
+{
+    if (!kGameNeeAtSpec || root.neeAtCells == 0 || root.neeAtFeedback == 0 || root.neeAtVisCounters == 0)
+    {
+        return;
+    }
+    if (((pixel.x & 3u) != (frameIndex & 3u)) || ((pixel.y & 3u) != ((frameIndex >> 2u) & 3u)))
+    {
+        return;
+    }
+    const uint cellIdx = dominantCascadeCellForWorldPos(root, worldPos);
+    if (cellIdx == kNoneIndex)
+    {
+        return;
+    }
+    const uint fixId = loadLightFixtureId(root, lightIndex);
+    if (fixId == kNoneIndex || fixId >= root.lightFixtureCount)
+    {
+        return;
+    }
+    const GpuNeeAtCell cell = bdaPtr<GpuNeeAtCell>(root.neeAtCells)[cellIdx];
+    for (uint s = 0u; s < kNeeAtSlotsPerCell; ++s)
+    {
+        if (cell.fixtureIds[s] == fixId)
+        {
+            const uint delta = isVisible ? 0x00010001u : 0x00010000u;
+            uint ignored;
+            InterlockedAdd(bdaPtr<uint>(root.neeAtVisCounters)[cellIdx * kNeeAtSlotsPerCell + s], delta, ignored);
+            return;
+        }
+    }
+    if (isVisible && radLum > 0.0 && fixId < 65536u)
+    {
+        const uint lumHalf = f32tof16(clamp(radLum, 1e-4, 65504.0));
+        const uint packed = (lumHalf << 16u) | (fixId & 0xFFFFu);
+        const uint bucket = ((fixId * 2654435761u) >> 29u) & (kNeeAtFeedbackBuckets - 1u);
+        uint ignored;
+        InterlockedMax(bdaPtr<uint>(root.neeAtFeedback)[cellIdx * kNeeAtFeedbackBuckets + bucket], packed, ignored);
+    }
 }
 
 // ReGIR's parameters for RTXDI's sampling functions, read in place
@@ -289,7 +349,7 @@ void beginRisBrdf(RAB_Surface surface)
         gRtxdiBridge.risBrdf = prepareBrdfView(surface.normal, surface.diffuseAlbedo, surface.specularF0,
                                                surface.roughness, surface.viewDir);
     }
-    if (kGameDominantLightsSpec && gRtxdiBridge.dominantLightCount > 0u)
+    if (kGameDominantLightsSpec && gRtxdiBridge.activeDominantCount > 0u)
     {
         getDominantLightsForSurface(surface.position);
     }
@@ -531,7 +591,8 @@ RAB_LightInfo RAB_LoadCompactLightInfo(uint linearIndex)
     RAB_LightInfo info;
     info.light = unpackCompactLight(row.first, row.second);
     info.lightIndex = kGameDominantLightsSpec ? (gRtxdiBridge.risBuffer[linearIndex].x & 0x7fffffffu) : kNoneIndex;
-    // M9.3 C-F1-4: capture the exact jittered ReGIR cell (or Power_RIS fallback = -2) drawn by RTXDI_SampleLocalLights
+#ifdef ENGINE_CAPTURE_REGIR_CELL
+    // M9.3 C-F1-4 / M9F SO-14: capture the exact jittered ReGIR cell only in primary DI passes that trace BRDF rays
     if ((gRtxdiBridge.gameFlags & kGameFlagRegirBiasFix) != 0 &&
         gRtxdiBridge.localLightSamplingMode == ReSTIRDI_LocalLightSamplingMode_REGIR_RIS &&
         gRtxdiBridge.activeRegirCell == -1)
@@ -547,6 +608,7 @@ RAB_LightInfo RAB_LoadCompactLightInfo(uint linearIndex)
             gRtxdiBridge.activeRegirCell = -2;
         }
     }
+#endif
     return info;
 }
 
@@ -661,7 +723,13 @@ float RAB_EvaluateLocalLightSourcePdf(uint lightIndex)
             if (RTXDI_ReGIR_CellIndexToWorldPos(regirParameters(), cellIndex, cellCenter, cellRadius))
             {
                 cellRadius *= (constants->regir.commonParams.samplingJitter + 1.0);
-                const float cellSum = asfloat(bdaPtr<uint>(constants->regirCellWeightSums)[cellIndex]);
+                const uint partialsPerCell = max(constants->regir.commonParams.lightsPerCell / 256u, 1u);
+                float* cellPartials = bdaPtr<float>(constants->regirCellWeightSums);
+                float cellSum = 0.0;
+                for (uint p = 0u; p < partialsPerCell; ++p)
+                {
+                    cellSum += cellPartials[uint(cellIndex) * partialsPerCell + p];
+                }
                 const float meanWeightSum = cellSum / max(float(constants->regir.commonParams.lightsPerCell), 1.0);
                 if (meanWeightSum > 0.0)
                 {
@@ -681,8 +749,45 @@ float RAB_EvaluateLocalLightSourcePdf(uint lightIndex)
     const Texture2D pdf = lightPdfTexture();
     const float power = pdf.Load(int3(RTXDI_LinearIndexToZCurve(lightIndex), 0)).r;
     const uint side = gRtxdiBridge.lightPdfSide;
-    const float totalPower = pdf.Load(int3(0, 0, firstbithigh(side))).r * float(side * side);
-    return totalPower > 0.0 ? power / totalPower : 0.0;
+    const float totalPower =
+        (kGameNeeAtSpec && gRtxdiBridge.totalLocalPower > 0.0)
+            ? gRtxdiBridge.totalLocalPower
+            : (pdf.Load(int3(0, 0, firstbithigh(side))).r * float(side * side));
+    const float pPower = totalPower > 0.0 ? power / totalPower : 0.0;
+    // M9F.2: exact 80% NEE-AT visibility-guided fixture cache + 20% global Power_RIS mixture PDF for BRDF MIS
+    if (kGameNeeAtSpec && gRtxdiBridge.frameRoot.neeAtCells != 0 && gRtxdiBridge.frameRoot.lightFixtures != 0)
+    {
+        const GpuFrameRoot root = gRtxdiBridge.frameRoot;
+        const uint cellIdx = dominantCascadeCellForWorldPos(root, gRtxdiBridge.brdfSurfacePos);
+        if (cellIdx != kNoneIndex)
+        {
+            const GpuNeeAtCell cell = bdaPtr<GpuNeeAtCell>(root.neeAtCells)[cellIdx];
+            const float totalCellWeight = cell.cdf[kNeeAtSlotsPerCell - 1u];
+            if (totalCellWeight > 0.0)
+            {
+                float pGuided = 0.0;
+                const uint fixId = loadLightFixtureId(root, lightIndex);
+                if (fixId < root.lightFixtureCount)
+                {
+                    for (uint s = 0u; s < kNeeAtSlotsPerCell; ++s)
+                    {
+                        if (cell.fixtureIds[s] == fixId)
+                        {
+                            const float slotW = cell.cdf[s] - (s > 0u ? cell.cdf[s - 1u] : 0.0);
+                            const float fixFlux = bdaPtr<GpuLightFixture>(root.lightFixtures)[fixId].totalFlux;
+                            if (slotW > 0.0 && fixFlux > 0.0)
+                            {
+                                pGuided = (slotW / totalCellWeight) * (power / fixFlux);
+                            }
+                            break;
+                        }
+                    }
+                }
+                return 0.80 * pGuided + 0.20 * pPower;
+            }
+        }
+    }
+    return pPower;
 }
 
 float2 RAB_GetEnvironmentMapRandXYFromDir(float3 direction)
@@ -740,12 +845,13 @@ float RAB_GetLightSampleTargetPdfForSurface(RAB_LightSample sample, RAB_Surface 
     {
         return 0.0;
     }
-    // M9F SO-1 / SO-10: single-surface RIS uses hoisted cachedDomLights; multi-surface passes cache by worldPos
-    if (kGameDominantLightsSpec && gRtxdiBridge.dominantLightCount > 0u && sample.lightIndex != kNoneIndex)
+    // M9F.1 / SO-1 / SO-10: single-surface RIS uses hoisted cachedDomLights; multi-surface passes cache by worldPos
+    if (kGameDominantLightsSpec && gRtxdiBridge.activeDominantCount > 0u && sample.lightIndex != kNoneIndex)
     {
-        const uint4 domLights =
+        const uint fixtureId = loadLightFixtureId(gRtxdiBridge.frameRoot, sample.lightIndex);
+        const uint4 domFixtures =
             ENGINE_HOIST_RIS_BRDF ? gRtxdiBridge.cachedDomLights : getDominantLightsForSurface(surface.position);
-        if (isLightInDominantSet(domLights, gRtxdiBridge.dominantLightCount, sample.lightIndex))
+        if (isLightInDominantSet(domFixtures, gRtxdiBridge.activeDominantCount, fixtureId))
         {
             return 0.0;
         }

@@ -779,6 +779,8 @@ void GeometryStore::clearScratch()
     flushedNodeCount = static_cast<uint32_t>(nodeDraws.size());
     flushedGroupCount = static_cast<uint32_t>(meshletGroups.size());
     flushedEmissiveActiveTriCount = static_cast<uint32_t>(emissiveActiveTriangles.size());
+    flushedEmissiveFixtureCount = static_cast<uint32_t>(emissiveFixtures.size());
+    flushedEmissiveFixtureTriCount = static_cast<uint32_t>(emissiveFixtureTriangles.size());
 }
 
 void GeometryStore::discardScratch()
@@ -788,5 +790,7 @@ void GeometryStore::discardScratch()
     nodeDraws.resize(flushedNodeCount);
     meshletGroups.resize(flushedGroupCount);
     emissiveActiveTriangles.resize(flushedEmissiveActiveTriCount);
+    emissiveFixtures.resize(flushedEmissiveFixtureCount);
+    emissiveFixtureTriangles.resize(flushedEmissiveFixtureTriCount);
     clearScratch();
 }

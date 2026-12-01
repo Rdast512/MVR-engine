@@ -48,12 +48,18 @@ namespace test
             vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, nullptr);
             std::vector<VkQueueFamilyProperties> families(count);
             vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, families.data());
+            uint32_t computeOnly = UINT32_MAX;
             for (uint32_t i = 0; i < count; ++i) {
-                if (families[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
+                const VkQueueFlags flags = families[i].queueFlags;
+                if ((flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
+                    (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
                     return i;
                 }
+                if ((flags & VK_QUEUE_COMPUTE_BIT) != 0 && computeOnly == UINT32_MAX) {
+                    computeOnly = i;
+                }
             }
-            return 0;
+            return computeOnly;
         }
     }
 
@@ -95,7 +101,12 @@ namespace test
         instanceInfo.pApplicationInfo = &appInfo;
         instanceInfo.enabledExtensionCount = static_cast<uint32_t>(instanceExtensions.size());
         instanceInfo.ppEnabledExtensionNames = instanceExtensions.data();
-        if (vkCreateInstance(&instanceInfo, nullptr, &instance) != VK_SUCCESS) {
+        const VkResult instanceResult = vkCreateInstance(&instanceInfo, nullptr, &instance);
+        if (instanceResult != VK_SUCCESS) {
+            if (instanceResult == VK_ERROR_EXTENSION_NOT_PRESENT || instanceResult == VK_ERROR_LAYER_NOT_PRESENT) {
+                check(false, "required Vulkan instance extensions available");
+                return ContextStatus::Failed;
+            }
             std::printf("[SKIP] no Vulkan instance\n");
             return ContextStatus::Unavailable;
         }
@@ -113,11 +124,15 @@ namespace test
             return ContextStatus::Failed;
         }
 
+        VkPhysicalDeviceProperties gpuProps{};
+        vkGetPhysicalDeviceProperties(gpu, &gpuProps);
         VkPhysicalDeviceVulkan14Features features14{};
         features14.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES;
         VkPhysicalDeviceVulkan13Features features13{};
         features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-        features13.pNext = &features14;
+        if (gpuProps.apiVersion >= VK_API_VERSION_1_4) {
+            features13.pNext = &features14;
+        }
         VkPhysicalDeviceVulkan12Features features12{};
         features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         features12.pNext = &features13;
@@ -130,6 +145,9 @@ namespace test
         vkGetPhysicalDeviceFeatures2(gpu, &features);
 
         queueFamily = findQueueFamily(gpu);
+        if (!check(queueFamily != UINT32_MAX, "compute-capable queue family found")) {
+            return ContextStatus::Failed;
+        }
         const float priority = 1.0f;
         VkDeviceQueueCreateInfo queueInfo{};
         queueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -153,7 +171,10 @@ namespace test
         VkCommandPoolCreateInfo poolInfo{};
         poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         poolInfo.queueFamilyIndex = queueFamily;
-        vkCreateCommandPool(device, &poolInfo, nullptr, &commandPool);
+        if (!check(vkCreateCommandPool(device, &poolInfo, nullptr, &commandPool) == VK_SUCCESS,
+                   "command pool created")) {
+            return ContextStatus::Failed;
+        }
         return ContextStatus::Ready;
     }
 
@@ -164,18 +185,20 @@ namespace test
         cmdInfo.commandPool = commandPool;
         cmdInfo.commandBufferCount = 1;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
-        vkAllocateCommandBuffers(device, &cmdInfo, &cmd);
+        check(vkAllocateCommandBuffers(device, &cmdInfo, &cmd) == VK_SUCCESS, "command buffer allocated");
 
         VkCommandBufferBeginInfo beginInfo{};
         beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(cmd, &beginInfo);
+        check(vkBeginCommandBuffer(cmd, &beginInfo) == VK_SUCCESS, "command buffer begun");
         return cmd;
     }
 
     bool VulkanContext::submit(VkCommandBuffer cmd) const
     {
-        vkEndCommandBuffer(cmd);
+        if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+            return false;
+        }
         VkSubmitInfo submitInfo{};
         submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submitInfo.commandBufferCount = 1;
@@ -195,7 +218,10 @@ namespace test
         bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bufferInfo.size = size;
         bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-        vkCreateBuffer(vulkan.device, &bufferInfo, nullptr, &result.buffer);
+        if (!check(vkCreateBuffer(vulkan.device, &bufferInfo, nullptr, &result.buffer) == VK_SUCCESS,
+                   "host buffer created")) {
+            return result;
+        }
 
         VkMemoryRequirements requirements{};
         vkGetBufferMemoryRequirements(vulkan.device, result.buffer, &requirements);
@@ -213,6 +239,9 @@ namespace test
                 }
             }
         }
+        if (!check(memoryType != UINT32_MAX, "host-visible memory type found")) {
+            return result;
+        }
 
         VkMemoryAllocateFlagsInfo flagsInfo{};
         flagsInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
@@ -222,9 +251,15 @@ namespace test
         allocInfo.pNext = &flagsInfo;
         allocInfo.allocationSize = requirements.size;
         allocInfo.memoryTypeIndex = memoryType;
-        vkAllocateMemory(vulkan.device, &allocInfo, nullptr, &result.memory);
-        vkBindBufferMemory(vulkan.device, result.buffer, result.memory, 0);
-        vkMapMemory(vulkan.device, result.memory, 0, VK_WHOLE_SIZE, 0, &result.mapped);
+        if (!check(vkAllocateMemory(vulkan.device, &allocInfo, nullptr, &result.memory) == VK_SUCCESS,
+                   "host buffer memory allocated") ||
+            !check(vkBindBufferMemory(vulkan.device, result.buffer, result.memory, 0) == VK_SUCCESS,
+                   "host buffer memory bound") ||
+            !check(vkMapMemory(vulkan.device, result.memory, 0, VK_WHOLE_SIZE, 0, &result.mapped) == VK_SUCCESS &&
+                       result.mapped != nullptr,
+                   "host buffer mapped")) {
+            return result;
+        }
         std::memset(result.mapped, 0, size);
 
         VkBufferDeviceAddressInfo addressInfo{};
@@ -246,9 +281,15 @@ namespace test
         if (!file) {
             return {};
         }
-        std::vector<uint32_t> code(static_cast<size_t>(file.tellg()) / sizeof(uint32_t));
+        const std::streampos endPos = file.tellg();
+        if (endPos <= 0 || (static_cast<size_t>(endPos) % sizeof(uint32_t)) != 0) {
+            return {};
+        }
+        std::vector<uint32_t> code(static_cast<size_t>(endPos) / sizeof(uint32_t));
         file.seekg(0);
-        file.read(reinterpret_cast<char*>(code.data()), static_cast<std::streamsize>(code.size() * sizeof(uint32_t)));
+        if (!file.read(reinterpret_cast<char*>(code.data()), static_cast<std::streamsize>(code.size() * sizeof(uint32_t)))) {
+            return {};
+        }
         return code;
     }
 
@@ -266,7 +307,9 @@ namespace test
         moduleInfo.codeSize = code.size() * sizeof(uint32_t);
         moduleInfo.pCode = code.data();
         VkShaderModule module = VK_NULL_HANDLE;
-        vkCreateShaderModule(vulkan.device, &moduleInfo, nullptr, &module);
+        if (vkCreateShaderModule(vulkan.device, &moduleInfo, nullptr, &module) != VK_SUCCESS) {
+            return VK_NULL_HANDLE;
+        }
 
         VkComputePipelineCreateInfo pipelineInfo{};
         pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;

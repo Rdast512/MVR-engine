@@ -9,7 +9,7 @@ enum class GiSettingsSet : uint8_t
 {
     // RtxdiContext::convergedGiSettings
     Converged,
-    // RtxdiContext::defaultGiSettings
+    // RtxdiContext::tunedGiSettings (the gated family; startup defaults moved to NVIDIA's)
     Shipped,
     // RtxdiContext::nvidiaGiSettings
     Nvidia,
@@ -24,7 +24,7 @@ enum class GiSettingsSet : uint8_t
     // shipped without one part of the profile
     ShippedNoDecorrelation,
     ShippedNoFireflyReplacement,
-    // shipped with NVIDIA's sample age limit
+    // tuned with long reservoir age (1024 vs tuned/NVIDIA's 30)
     ShippedAgeLimit,
 };
 
@@ -52,7 +52,7 @@ enum class GiSettingsSet : uint8_t
     case GiSettingsSet::ShippedNoFireflyReplacement:
         return "shipped without firefly replacement";
     case GiSettingsSet::ShippedAgeLimit:
-        return "shipped + NVIDIA age limit";
+        return "shipped + 1024 age limit";
     }
     return "";
 }
@@ -97,7 +97,8 @@ enum class GiSettingsSet : uint8_t
         settings.isFireflyReplacementEnabled = false;
         break;
     case GiSettingsSet::ShippedAgeLimit:
-        settings.maxReservoirAge = nvidia.maxReservoirAge;
+        // tuned already uses maxReservoirAge = 30 (matching NVIDIA); compare against long age 1024
+        settings.maxReservoirAge = 1024;
         break;
     }
     return settings;

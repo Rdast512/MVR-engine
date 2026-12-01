@@ -68,11 +68,12 @@ float smoothDiStagnancy(GpuFrameRoot root, GpuTargets targets, uint2 pixel, floa
 
 [shader("compute")]
 [numthreads(kRtxdiTile, kRtxdiTile, 1)]
-void rtxdiShadeMain(uint3 id : SV_DispatchThreadID)
+void rtxdiShadeMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
 {
     const GpuFrameRoot root = bdaPtr<GpuFrameRoot>(push.frameRoot)[0];
     rtxdiBridgeInit(root);
-    const uint2 pixel = id.xy;
+    const uint2 numGroups = (gRtxdiBridge.renderSize + kRtxdiTile - 1u) / kRtxdiTile;
+    const uint2 pixel = swizzleTile2D(groupId.xy, numGroups, threadId.xy, kRtxdiTile);
     const GpuTargets targets = loadTargets(root);
     // RenderTargets::kDirectRadianceFormat
     const uint output = targets.directRadianceStorage;
@@ -215,11 +216,21 @@ void rtxdiShadeMain(uint3 id : SV_DispatchThreadID)
                                                        constants.temporalResampling.enableVisibilityShortcut != 0);
                 }
             }
-            if (any(visibility > 0.0))
+            const bool isSampleVisible = any(visibility > 0.0);
+            if (isSampleVisible)
             {
                 const float3 transmittance =
                     hasSegment ? shadowTransmittance(root, spawnOrigin, dir, tMax) : float3(1.0, 1.0, 1.0);
                 radiance = shade * visibility * (RTXDI_GetDIReservoirInvPdf(shadedReservoir) * transmittance);
+            }
+            if (kGameNeeAtSpec)
+            {
+                const uint winLight = RTXDI_GetDIReservoirLightIndex(shadedReservoir);
+                if (winLight < gRtxdiBridge.localLightCount)
+                {
+                    recordNeeAtFeedback(root, surface.position, pixel, constants.runtime.frameIndex, winLight,
+                                        isSampleVisible, isSampleVisible ? luminance(radiance) : 0.0);
+                }
             }
         }
     }

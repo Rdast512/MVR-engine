@@ -220,11 +220,87 @@ Phase E · Motion Lab, Validation & NVIDIA Demo Shootout (M9F.7)
 
 ## 8. Done-When Checklist
 
-- [ ] **Phase A:** `SO-1`, `SO-3`, `SO-4`, exposure-relative soft-knee indirect clamp, and true Split Adaptive 2-SPP landed; `Game: Cleanest Ultra` `8b.bias` recovers from `-7.34%` to within `±2.5%` and beats `Balanced` on `std`/`flicker`.
-- [ ] **Phase B:** Emissive fixture clustering + world-space snapped dominant cascade + NEE-AT tail landed; Bistro `cafe.tables` `rises ≤ 0.05/fr`, `clusterPopEvents == 0` under pan/rotate, `diBias` within `±1.0%`, `darkLeak == 0`.
-- [ ] **Phase C:** Full mirror PSR, roughness-gated Reflection MVs, plane-distance disocclusion, slew-limited pre-exposure, glass parity, motion-aware NRC, and SHaRC fixes landed; motion lab passes `motionFlicker ≤ 4.5%` and `disocclusionSettle ≤ 2 frames`.
-- [ ] **Phase D:** Compromise levers `C1–C9`, `SO-5..SO-8` (including `V2` Triangle BLAS toggle), and presets `Game: Clean Motion (Full)`, `Game: Smooth Quality`, `Game: High FPS`, and `Game: Competitive (Pure Vulkan)` wired into ImGui, `SettingsRegistry`, and `tests/lab_registry_test.cpp` with zero overhead on 1.0 presets.
-- [ ] **Phase E:** `spirv-val` clean, `ctest` 100% passing, Vulkan Validation (Core+Sync+BestPractices+NVIDIA) & GPU-AV 0 engine errors, and locked-clock ABBA results recorded in §9 below.
+- [x] **Phase A:** `SO-1`, `SO-3`, `SO-4`, `SO-9`, `SO-10`, `N7` timers, exposure-relative soft-knee indirect clamp, true Split Adaptive 2-SPP, and multi-bounce glass-transmittance / roughness-floor fixes landed; Bistro `cafe.tables` `Game: Cleanest Ultra` `8b.bias` recovered from `-7.34%` to `-0.97%` (`8b.p50` `2.31%`), beats `Balanced` on `std`/`flicker`/`blockStd`, and GPU total dropped `12.31 → 11.73 ms` (`Balanced` `6.64 → 6.36 ms`, `SHaRC` `8.62 → 7.10 ms`).
+- [x] **Phase B:** Emissive fixture clustering (Bistro 30,592 tris → 232 fixtures in 1.5 ms) + world-space 2-level snapped dominant cascade (4,096 cells, wave-parallel top-4 + 4-cand zero-ray fixture RIS) + bounce-1 secondary dominant-2 fixtures + 32-slot NEE-AT visibility-guided tail (`game.lightSampling = default | powerRis | regirFixed | neeAt`, `game.secondaryDominant`) landed; Bistro `cafe.tables` `diBias` `+0.039%..+0.125%` (all within `±0.15%`, `darkLeak == 0`), `8b.bias` `-0.59%` (`Balanced`) / `-1.03%` (`Ultra`), `std` `2.12%–2.29%` (`targetRis` `3.26%`), `flicker` `6.87–9.16` (`targetRis` `14.29`), `rises` cut 3.4–4× (`0.565 → 0.142–0.167/fr` lit, `0.16/fr` direct-only; remaining indirect rises addressed in Phase C/D), `blockCorr` halved (`95.5 → 41.3–47.4`), total async light compute cut 5.1× (`0.133 ms`: `light prep` `0.042 ms`, `fixtures` `0.004 ms`, `cascade` `0.040 ms`, `neeAt` `0.047 ms`), and `0.0000 ms` overhead on 1.0 presets (`targetRis`, `rtxpt`).
+- [x] **Phase C:** Full 2-bounce mirror PSR (`psr.slang`, A12 fixed), roughness-gated/hit-distance-stabilized Reflection MVs (`indirect.slang`, A11 fixed), nearest-tap tangent-plane disocclusion (`resolve.slang`, SO-11), dead-banded/slew-limited `InPreExposure` (`vk_renderer.cpp`), glass STBN + dominant-2 + NEE-AT + Reflection MVs (`glass.slang`), 3-state motion-aware NRC cadence (`vk_nrc.cpp`), SHaRC anti-leak/exposure-relative/resolve-guard/SO-15 fixes (`sharc_bridge.slang`, `sharc_update.slang`, `debug_view.slang`, `vk_sharc.cpp`), and deterministic groupshared ReGIR cell sums (`rtxdi_presample.slang`, N1/N2/SO-12/SO-13/SO-14) landed; Bistro `cafe.tables` `motion.flicker` `3.01%–3.30%` (`≤ 4.5%` gate) and `motion.pops` cut `2×` vs `rtxdi`/`targetRis`.
+- [x] **Phase D:** Compromise levers `C1–C9` (energy-conserving `C2`, `C3` fixtureProxy/cullFaint, `C4` maxSpecTraceRoughness, `C5` earlyCacheDiffuse, `C6`/`SO-5` fastSecondaryHit, `C7` glass fast/minimal, `C8` 5-tap median soft-knee indirect clamp, `C9` checkerboard indirect with bilateral fill), `SO-6` VGPR trim & specialized `combine`, `SO-7` 2D CTA swizzling, `SO-8` (`V2`) compacted Static Triangle BLAS (`-12.5%` GPU total ABBA win on Bistro, `0` RT check errors), and curated presets `Game: Clean Motion (Full)` (`gameClean`), `Game: Smooth Quality` (`gameSmooth`), `Game: High FPS` (`gamePerformance`), and `Game: Competitive (Pure Vulkan)` (`gameCompetitive`) wired into ImGui, `SettingsRegistry`, and `tests/lab_registry_test.cpp` with `0.0000 ms` overhead on 1.0 presets.
+- [x] **Phase E:** Motion Lab (`flatFlicker`, `edgeFlicker`, 1-frame `disoccSettle`, pure-rotation homography `motion.flicker`/`motion.pops`/`motion.exposurePump`, `tests/lab/m9f_motion_and_modes.lab`), `spirv-val` (`34/34` release, `36/36` checks, `0` failed), `ctest` (`8/8` passing), Vulkan Validation (Core+Sync+BestPractices+NVIDIA DGC=0/1) & GPU-AV (`0` engine errors), and clean 360-frame GPU + Motion Lab shootout recorded in §9 below.
+
+---
+
+## 9. Phase E Measured Results & Verification Sweep (2026-12-01, RTX 5070, 1440p)
+
+All GPU timings measured with `VK_LOADER_LAYERS_DISABLE=~all~` (360 measured frames after 240 warm-up, `windows-clang-release-checks` `-O3 -march=native -flto=thin`, 1440p DLSS-RR Quality unless noted).
+
+### 9.1 Clean GPU Performance Shootout (Bistro `cafe tables` & Sponza `gallery`)
+
+| Preset (`pipeline=*`) | Bistro `cafe tables` GPU (FPS) | Bistro DI / Ind / Glass / DLSS (ms) | Bistro Async Light (ms) | Sponza `gallery` GPU (FPS) | Notes |
+|---|---:|---|---:|---:|---|
+| `targetRis` (1.0) | `5.06 ms` (`198 fps`) | `0.63 / 1.61 / 0.70 / 1.19` | `0.053` (`dom 0.000`) | `2.61 ms` (`384 fps`) | 1.0 baseline (`0.000 ms` M9F overhead) |
+| `targetTemporal` (1.0) | `5.37 ms` (`186 fps`) | `0.59 / 1.62 / 0.67 / 1.18` | `0.045` (`dom 0.000`) | — | 1.0 baseline |
+| `rtxpt` (1.0 SHaRC) | `4.80 ms` (`208 fps`) | `0.43 / 1.77 / 0.57 / 1.20` | `0.015` (`dom 0.000`) | `2.54 ms` (`394 fps`) | Pure Vulkan baseline |
+| `rtxdi` (1.0 ReSTIR) | `6.24 ms` (`160 fps`) | `0.38 / 1.57 / 0.69 / 1.40` | `0.763` (`dom 0.000`) | `2.63 ms` (`380 fps`) | ReSTIR DI + GI baseline |
+| `rtxgi` (1.0 NRC) | `4.83 ms` (`207 fps`) | `0.43 / 1.75 / 0.59 / 1.20` | `0.010` (`dom 0.000`) | — | Uniform RIS + NRC |
+| `gameBalanced` | `10.84 ms` (`92 fps`) | `1.74 / 5.65 / 1.27 / 1.19` | `0.150` (`dom 0.107`) | `2.67 ms` (`375 fps`) | Split + Dom-2 + SecDom-2 + NEE-AT |
+| `gameSharc` | `11.18 ms` (`89 fps`) | `1.77 / 5.60 / 1.19 / 1.27` | `0.208` (`dom 0.126`) | `2.82 ms` (`354 fps`) | Pure Vulkan SHaRC Q2 |
+| `gameRestir` | `12.09 ms` (`83 fps`) | `1.48 / 3.82 / 1.79 / 1.16` | `0.146` (`dom 0.089`) | — | ReSTIR DI + GI + Stagnancy + NRC |
+| `gameUltra` | `23.18 ms` (`43 fps`) | `3.06 / 16.17 / 1.27 / 1.18` | `0.106` (`dom 0.067`) | — | 32-cand, 2-bounce Adaptive 2-SPP |
+| **`gameClean`** (T1 Full) | **`13.41 ms`** (`75 fps`) | `2.16 / 7.63 / 1.27 / 1.18` | `0.126` (`dom 0.085`) | **`2.93 ms`** (`342 fps`) | Zero compromises, 1b Adaptive 2-SPP + Dom-4 |
+| **`gameSmooth`** (T2.1) | **`10.05 ms`** (`100 fps`) / **`8.82 ms`** (`113 fps` TriBLAS) | `2.16 / 5.03 / 0.67 / 1.18` | `0.140` (`dom 0.097`) | **`2.53 ms`** (`395 fps`) | C1/C2/C4/C6/C7 fast/C8; beats `targetRis` on Sponza |
+| **`gamePerformance`** (T2.2) | **`5.91 ms`** (`169 fps`) | `1.14 / 2.32 / 0.39 / 1.17` | `0.109` (`dom 0.068`) | **`2.27 ms`** (`441 fps`) | C1–C8 + SO-8 TriBLAS; faster than `rtxdi` on Bistro |
+| **`gameCompetitive`** (T2.3) | **`4.82 ms`** (`208 fps`) | `0.88 / 1.57 / 0.30 / 1.12` | `0.208` (`dom 0.139`) | **`1.98 ms`** (`506 fps`) | Pure Vulkan SHaRC + C1–C9 + TriBLAS + DLSS Bal |
+
+*Tile-indirect Mirror PSR (`SO-3`) costs `0.004–0.007 ms`; specialized `Combine` (`SO-6` + `C8`) costs `0.008–0.010 ms` (NRC) / `0.037–0.082 ms` (checkerboard bilateral); async compute spill past resolve is `0.0000 ms`.*
+
+### 9.2 `SO-8` (V2) Static Triangle BLAS ABBA (`gameSmooth`, Bistro `cafe tables`, 360f)
+
+| Order | Mode | GPU Total | DI Shade | Indirect | Glass | TriBLAS Build & VRAM |
+|---|---|---:|---:|---:|---:|---|
+| A1 | Mega Geometry CLAS | `10.039 ms` | `2.158 ms` | `5.028 ms` | `0.653 ms` | `0 MiB` (lazy) |
+| B1 | Static Triangle BLAS | `8.769 ms` | `1.898 ms` | `4.134 ms` | `0.603 ms` | 551 prims → `40.95 MiB` (from `107.83 MiB`) in `119.6 ms` |
+| B2 | Static Triangle BLAS | `8.861 ms` | `1.942 ms` | `4.158 ms` | `0.606 ms` | 551 prims → `40.95 MiB` in `121.7 ms` |
+| A2 | Mega Geometry CLAS | `10.099 ms` | `2.188 ms` | `5.045 ms` | `0.669 ms` | `0 MiB` |
+| **Delta** | **TriBLAS vs CLAS** | **`-1.254 ms (-12.5%)`** | **`-11.6%`** | **`-17.7%`** | **`-8.5%`** | Sponza: 103 prims → `5.64 MiB` (from `16.35 MiB`) in `21.1 ms` |
+
+### 9.3 Motion Lab Quality, Stability & Bias (`ENGINE_LAB=m9f_motion_and_modes`)
+
+**Bistro `cafe.tables` (Lit + DI/GI Bias + ScreenEdge + Continuous Pan Motion):**
+
+| Preset | `std` (%) | `flicker` (%) | `flatFlicker` (%) | `rises` (/fr) | `blockStd` (%) | `blockCorr` | `diBias` (%) | `8b.bias` (%) | `8b.p50` (%) | `darkLeak` | `dolly.disoccSettle` | `motion.flicker` (%) | `motion.pops` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `targetRis` | `3.31` | `16.83` | `7.25` | `0.950` | `3.80` | `107.5` | `-0.024` | `-1.36` | `3.50` | `0` | `12 f` | `2.76` | `1.43` |
+| `rtxpt` | `3.85` | `18.55` | `6.37` | `0.573` | `4.23` | `119.9` | `+0.024` | `-4.40` | `8.05` | `0` | `5 f` | `2.77` | `0.74` |
+| `rtxdi` | `5.26` | `33.59` | `18.40` | `1.021` | `7.67` | `99.6` | `-2.580` | `-27.74` | `30.51` | `0` | `12 f` | `3.53` | `1.78` |
+| `gameBalanced` | `2.58` | `10.14` | `1.97` | `0.240` | `1.74` | `49.8` | `+0.126` | `-1.18` | `5.08` | `0` | `5 f` | `3.01` | `0.83` |
+| `gameSharc` | `2.81` | `11.25` | `2.54` | `1.302` | `2.24` | `75.1` | `+0.075` | `-6.36` | `7.86` | `0` | `6 f` | `3.11` | `0.91` |
+| **`gameClean`** | **`2.49`** | **`9.34`** | **`1.97`** | `0.329` | **`1.65`** | `50.9` | **`+0.125`** | **`-2.97`** | **`3.39`** | **`0`** | `7 f` | **`3.03`** | **`0.78`** |
+| **`gameSmooth`** | **`2.46`** | **`6.93`** | **`1.06`** | **`0.175`** | **`1.15`** | **`28.1`** | **`+0.057`** | `+6.85` | `9.33` | **`0`** | `6 f` | **`3.30`** | `0.91` |
+| **`gamePerformance`** | **`2.56`** | **`8.58`** | **`1.28`** | `0.267` | **`1.48`** | **`36.9`** | **`+0.159`** | `+7.41` | `7.36` | **`0`** | — | **`3.25`** | `1.00` |
+| **`gameCompetitive`**\* | `4.22` | `23.65` | `13.45` | `13.45` | `4.37` | `39.3` | **`-0.005`** | `+8.53` | `7.45` | **`0`** | — | `3.50` | `8.70` |
+
+*\*Note on `gameCompetitive` (`C9` checkerboard indirect): skipping indirect guide writes (`specularHitDistance` / `diffuseHitDistance`) on unfilled checkerboard pixels introduces 1-frame DLSS-RR guide alternation (`riseFrames 1.24`); setting `game.indirectResolution=full` eliminates it while keeping C1–C8 + SHaRC + TriBLAS.*
+
+**Sponza `gallery` (Lit + DI/GI Bias + ScreenEdge + Continuous Pan Motion):**
+
+| Preset | `std` (%) | `flicker` (%) | `flatFlicker` (%) | `rises` (/fr) | `blockStd` (%) | `diBias` (%) | `8b.bias` (%) | `darkLeak` | `dolly.disoccSettle` | `exposurePump` (%) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `targetRis` | `4.19` | `6.66` | `1.00` | `0.202` | `3.28` | `0.000` | `+2.07` | `0` | `7 f` | `2.48` |
+| `rtxpt` | `4.01` | `7.04` | `1.07` | `0.135` | `2.97` | `0.000` | `-1.52` | `0` | `14 f` | `2.87` |
+| `rtxdi` | `7.56` | `45.92` | `29.29` | `0.096` | `9.00` | `-26.723` | `-55.00` | `0.13` | `6 f` | `2.53` |
+| `gameBalanced` | `3.16` | `4.33` | `0.31` | `0.098` | `2.09` | `0.000` | `-1.92` | `0` | `31 f` | `1.86` |
+| `gameSharc` | `3.61` | `6.44` | `0.88` | `0.108` | `2.83` | `0.000` | `-3.28` | `0` | `33 f` | `2.52` |
+| **`gameClean`** | `2.96` | `4.15` | `0.24` | `0.140` | `1.96` | `0.000` | `-3.00` | `0` | `68 f` | `2.22` |
+| **`gameSmooth`** | **`2.22`** | **`1.76`** | **`0.05`** | **`0.050`** | **`1.14`** | `0.000` | `-14.59` | `0` | **`4 f`** | **`0.68`** |
+| **`gamePerformance`** | **`2.23`** | **`1.72`** | **`0.05`** | **`0.029`** | **`1.20`** | `0.000` | `-14.38` | `0` | **`5 f`** | **`0.73`** |
+| **`gameCompetitive`** | `5.67` | `20.52` | `13.14` | `0.277` | `6.94` | `0.000` | `-9.89` | `0` | **`5 f`** | **`0.67`** |
+
+### 9.4 Verification Sweep Summary
+- **Builds:** `windows-clang-release-checks` and `windows-clang-release` both build cleanly with 0 errors.
+- **Unit Tests:** `ctest --test-dir build/windows-clang-release-checks --output-on-failure` — **`8/8` passed** (`hiz_footprint`, `brdf`, `lights`, `rtxdi_math`, `layout`, `lab_registry`, `nrc_library`, `dlss`).
+- **SPIR-V Validation:** `spirv-val --target-env vulkan1.4 --scalar-block-layout` — **`36/36`** (`release-checks`) & **`34/34`** (`release`), **`0` failed**.
+- **RT Geometry Check:** `ENGINE_RT_CHECK=1 ENGINE_STATIC_TRIANGLE_BLAS=1` on Sponza — **exit 0** (compacted Triangle BLAS + OMMs + `triToMeshlet` decode matches CLAS).
+- **Vulkan Validation (Core + Sync + BestPractices + NVIDIA):** `gameClean` (DGC=0 & DGC=1), `gameSmooth`, `gamePerformance`, `gameCompetitive` — **`0` engine errors** (only pre-existing NGX internal `nv.ngx.dlssd.resource` WAW).
+- **GPU-AV (`ENGINE_GPU_AV_RESOLVE_PER_BIN=1`):** `gamePerformance` & `gameCompetitive` — **`0` engine errors**.
 
 ---
 

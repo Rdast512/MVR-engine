@@ -67,7 +67,7 @@ public:
     [[nodiscard]] bool endFrame(const std::optional<DisplayCapture>& capture);
     [[nodiscard]] bool isPassed() const noexcept
     {
-        return isFinished && normalPassedCount == kNormalChecks.size() &&
+        return isFinished && missingModelCount == 0 && normalPassedCount == kNormalChecks.size() &&
             convergenceCheckCount == kConvergenceShots.size() && convergencePassedCount == kConvergenceShots.size() &&
             throughputCheckCount == kThroughputShots.size() && throughputPassedCount == kThroughputShots.size();
     }
@@ -370,6 +370,8 @@ private:
     // engaged from the reference capture; the run begins after the shot's last view
     std::optional<ConvergenceRun> convergence;
     bool isConvergenceRunning = false;
+    bool isShotModelMissing = false;
+    uint32_t missingModelCount = 0;
     bool isFinished = false;
     size_t normalPassedCount = 0;
     size_t convergenceCheckCount = 0;

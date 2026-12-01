@@ -33,31 +33,13 @@ void rtxdiPresampleMain(uint3 id : SV_DispatchThreadID)
                                id.y, id.x, constants[0].lightBuffer.localLightBufferRegion, tiles);
 }
 
-// CAS FP32 add into a uint-typed BDA buffer (zero extra Vulkan extensions; <= 2 contentions/cell in ReGIR build)
-void atomicAddFloat(uint* dst, float value)
-{
-    if (!(value > 0.0) || !isfinite(value))
-    {
-        return;
-    }
-    uint expected = dst[0];
-    while (true)
-    {
-        const uint desired = asuint(asfloat(expected) + value);
-        uint original = 0u;
-        InterlockedCompareExchange(dst[0], expected, desired, original);
-        if (original == expected)
-        {
-            break;
-        }
-        expected = original;
-    }
-}
+// M9F N1 / SO-12: deterministic workgroup reduction into per-(cell, workgroup) partial sums (zero atomics, zero fillBuffer)
+groupshared float sRegirWaveSums[16];
 
 // one thread per light slot of every cell
 [shader("compute")]
 [numthreads(kRegirBuildGroupSize, 1, 1)]
-void rtxdiPresampleRegirMain(uint3 id : SV_DispatchThreadID)
+void rtxdiPresampleRegirMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint groupIndex : SV_GroupIndex)
 {
     const GpuFrameRoot root = bdaPtr<GpuFrameRoot>(push.frameRoot)[0];
     rtxdiBridgeInit(root);
@@ -70,9 +52,9 @@ void rtxdiPresampleRegirMain(uint3 id : SV_DispatchThreadID)
     RTXDI_PresampleLocalLightsForReGIR(rng, coherentRng, slot, constants[0].lightBuffer.localLightBufferRegion,
                                        constants[0].localLightRisBuffer, regirParameters());
 
-    // M9.3 C-F1-4: accumulate per-cell weightSum estimate (= weight * targetPdf) for unbiased ReGIR cell-aware BRDF MIS
+    // M9.3 C-F1-4 / M9F N1: deterministic per-workgroup partial sum of weight * targetPdf (0 when !RegirBiasFix)
     const uint lightsPerCell = constants[0].regir.commonParams.lightsPerCell;
-    if (constants[0].regirCellWeightSums != 0 && lightsPerCell > 0u)
+    if (constants[0].regirCellWeightSums != 0 && lightsPerCell >= kRegirBuildGroupSize)
     {
         const uint cellIndex = slot / lightsPerCell;
         float slotWeightSum = 0.0;
@@ -88,21 +70,31 @@ void rtxdiPresampleRegirMain(uint3 id : SV_DispatchThreadID)
                 cellRadius *= (constants[0].regir.commonParams.samplingJitter + 1.0);
                 const RAB_LightInfo light = RAB_LoadLightInfo(entry.x & 0x7fffffffu, false);
                 const float targetPdf = RAB_GetLightTargetPdfForVolume(light, cellCenter, cellRadius);
-                slotWeightSum = weight * targetPdf;
+                const float contrib = weight * targetPdf;
+                slotWeightSum = (contrib > 0.0 && isfinite(contrib)) ? contrib : 0.0;
             }
         }
-        uint* cellSums = bdaPtr<uint>(constants[0].regirCellWeightSums);
-        if (WaveActiveAllEqual(cellIndex))
+        const uint laneCount = WaveGetLaneCount();
+        const uint waveIdx = groupIndex / laneCount;
+        const float waveSum = WaveActiveSum(slotWeightSum);
+        if (WaveIsFirstLane())
         {
-            const float waveSum = WaveActiveSum(slotWeightSum);
-            if (WaveIsFirstLane() && cellIndex < constants[0].regirCellCount && waveSum > 0.0)
+            sRegirWaveSums[waveIdx] = waveSum;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (groupIndex == 0u)
+        {
+            const uint partialsPerCell = max(lightsPerCell / kRegirBuildGroupSize, 1u);
+            if (groupId.x < constants[0].regirCellCount * partialsPerCell)
             {
-                atomicAddFloat(&cellSums[cellIndex], waveSum);
+                const uint waveCount = kRegirBuildGroupSize / laneCount;
+                float groupTotal = 0.0;
+                for (uint w = 0u; w < waveCount; ++w)
+                {
+                    groupTotal += sRegirWaveSums[w];
+                }
+                bdaPtr<float>(constants[0].regirCellWeightSums)[groupId.x] = groupTotal;
             }
-        }
-        else if (cellIndex < constants[0].regirCellCount && slotWeightSum > 0.0)
-        {
-            atomicAddFloat(&cellSums[cellIndex], slotWeightSum);
         }
     }
 }

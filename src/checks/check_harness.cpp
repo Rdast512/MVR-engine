@@ -28,8 +28,6 @@
 
 namespace
 {
-    // the GI check drives its frames through the bench
-    constexpr uint32_t kGiCheckBenchFrames = 50'000;
     // ENGINE_BENCH_FIELD spacing, in model bounding diameters
     constexpr float kBenchFieldSpacing = 1.5f;
 
@@ -111,20 +109,29 @@ std::unique_ptr<CheckHarness> CheckHarness::fromEnvironment()
         }
     }
 
+    const uint32_t sceneRunnerCount = static_cast<uint32_t>(r.motionTest.has_value()) +
+        static_cast<uint32_t>(r.guideCapture.has_value()) + static_cast<uint32_t>(r.cullCheck.has_value()) +
+        static_cast<uint32_t>(r.giCheck.has_value()) + static_cast<uint32_t>(r.dlssCheck.has_value()) +
+        static_cast<uint32_t>(r.temporalCheck.has_value());
+    if (sceneRunnerCount > 1) {
+        throw std::runtime_error("conflicting check runners requested: enable at most one scene runner per process");
+    }
+
     if (const std::optional<std::string> planName = EngineLab::requestedPlan()) {
         // one tool per process: it measures the shipped state or tries settings, never both (full_testing.md §8)
-        if (r.motionTest || r.guideCapture || r.cullCheck || r.giCheck || r.dlssCheck || r.rayCheck ||
-            r.temporalCheck || EngineBench::readConfig(0)) {
+        if (sceneRunnerCount > 0 || r.rayCheck || EngineBench::readConfig(0)) {
             throw std::runtime_error("ENGINE_LAB refused: an engine check or bench variable is set too");
         }
         r.lab.emplace(*planName);
     }
 
-    const uint32_t defaultBenchFrames = r.giCheck ? kGiCheckBenchFrames : 0;
-    if (const auto benchConfig = EngineBench::readConfig(defaultBenchFrames)) {
-        // TEMPORARY (considerations C-E1-3): the per-bin GPU-AV resolve is not the shipped path, so it never times; the
-        // GI check only drives its frames through the bench and stays allowed
-        if (!r.giCheck && isGpuAvResolvePerBinRequested()) {
+    if (const auto benchConfig = EngineBench::readConfig(0)) {
+        if (sceneRunnerCount > 0 || r.rayCheck) {
+            throw std::runtime_error(
+                "bench refused: cannot combine ENGINE_BENCH_FRAMES with check runners (per-frame waitIdle/captures skew timings)");
+        }
+        // TEMPORARY (considerations C-E1-3): the per-bin GPU-AV resolve is not the shipped path, so it never times
+        if (isGpuAvResolvePerBinRequested()) {
             throw std::runtime_error("bench refused: ENGINE_GPUAV_RESOLVE_PER_BIN is a GPU-AV-only resolve path");
         }
         r.bench.emplace(*benchConfig);
@@ -154,22 +161,23 @@ bool CheckHarness::isJitterEnabledByDefault() const noexcept
 }
 
 std::filesystem::path CheckHarness::chooseStartupModel(const std::optional<std::filesystem::path>& engineModel,
-                                                       const std::filesystem::path& defaultModel) const
+                                                       const std::filesystem::path& defaultModel)
 {
-    const Runners& r = *runners;
+    Runners& r = *runners;
+    std::filesystem::path chosen = defaultModel;
     // a check scene (ENGINE_CHECK_SCENE) selects the model of the GI and temporal checks
-    if (r.giCheck || r.dlssCheck || r.temporalCheck) {
-        if (const char* checkModel = checkSceneModel(readCheckScene())) {
-            return std::filesystem::path(ENGINE_MODELS_DIR) / checkModel;
-        }
+    const char* checkModel = (r.giCheck || r.dlssCheck || r.temporalCheck) ? checkSceneModel(readCheckScene()) : nullptr;
+    if (checkModel != nullptr) {
+        chosen = std::filesystem::path(ENGINE_MODELS_DIR) / checkModel;
+    } else if (engineModel) {
+        chosen = *engineModel;
+    } else if (r.bench && !r.bench->getConfig().modelPath.empty()) {
+        chosen = r.bench->getConfig().modelPath;
     }
-    if (engineModel) {
-        return *engineModel;
+    if (r.lab) {
+        r.lab->setLoadedModel(chosen);
     }
-    if (r.bench && !r.bench->getConfig().modelPath.empty()) {
-        return r.bench->getConfig().modelPath;
-    }
-    return defaultModel;
+    return chosen;
 }
 
 CheckRequest CheckHarness::attach(const CheckHostContext& host)
@@ -205,7 +213,8 @@ CheckRequest CheckHarness::attach(const CheckHostContext& host)
     r.applyEngineConfig();
     // the guide shots show the glTF samples' own lights, as Khronos renders them
     renderer.getWorldLights().sun.isEnabled = !r.guideCapture;
-    if (glassBenchPose != kBistroGlassCheckPoses.end()) {
+    const bool isBistroGlassScene = (r.giCheck || r.dlssCheck) && readCheckScene() == CheckScene::Bistro;
+    if (glassBenchPose != kBistroGlassCheckPoses.end() || isBistroGlassScene) {
         renderer.getWorldLights().sun.azimuthDegrees = kBistroGlassSunAzimuthDegrees;
         renderer.getWorldLights().sun.elevationDegrees = kBistroGlassSunElevationDegrees;
     }

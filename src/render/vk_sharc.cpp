@@ -261,7 +261,9 @@ void SharcCache::recordUpdate(const vk::raii::CommandBuffer& cmd, uint32_t frame
     // Per-slot counters (host-waited by slot fence); resetBarrier only waits on eClear, never stalling DirectLight
     recordCounterReset(cmd, counters[frameSlot]);
 
-    if (settings.isUpdateEnabled) {
+    // M9F.4 C-M84-6: sharc_resolve clears accumulationBuffer in place; skip update when resolve is disabled to avoid
+    // unbounded u32 accumulation wrap
+    if (settings.isUpdateEnabled && settings.isResolveEnabled) {
         const FramePushData push{.frameRoot = frameRoot};
         ShaderObjects::bindComputeShader(cmd, updateShader);
         cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &push, .size = sizeof(push)}});

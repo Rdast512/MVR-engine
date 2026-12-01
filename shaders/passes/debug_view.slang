@@ -309,9 +309,61 @@ float3 guideViewColor(uint mode, GpuFrameRoot root, GpuTargets targets, GpuCamer
     case kDebugViewIndirectSamples:
         return indirectSample(root, pixel);
     case kDebugViewIndirectRadiance:
-        return (root.frameFlags & kFrameFlagIndirectDisabled) != 0
-            ? float3(0.0, 0.0, 0.0)
-            : tex2D(targets.indirectRadianceSampled).Load(int3(pixel, 0)).rgb;
+    {
+        if ((root.frameFlags & kFrameFlagIndirectDisabled) != 0)
+        {
+            return float3(0.0, 0.0, 0.0);
+        }
+        const float4 indSample = tex2D(targets.indirectRadianceSampled).Load(int3(pixel, 0));
+        if ((root.gameFlags & kGameFlagCheckerboardIndirect) != 0u && indSample.a < 0.5)
+        {
+            // Mirror combine.slang C9 bilateral checkerboard fill so DebugView::IndirectRadiance / giBias evaluates
+            // the reconstructed indirect radiance entering combine instead of unfilled alpha=0 checkerboard holes
+            const int2 px = int2(pixel);
+            const int2 maxPx = int2(targets.renderSize) - 1;
+            const uint4 centerSurf = uint4Tex2D(targets.current.sampled[kGuideSurface]).Load(int3(px, 0));
+            if (centerSurf.x == 0u)
+            {
+                return float3(0.0, 0.0, 0.0);
+            }
+            const float centerDepth = asfloat(centerSurf.x);
+            const float3 centerNormal = unpackOct16(centerSurf.y);
+            const float invDepth = 1.0 / max(centerDepth, 1.0e-4);
+            static const int2 kOffsets[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+            float3 sum = float3(0.0, 0.0, 0.0);
+            float wSum = 0.0;
+            float3 fallbackSum = float3(0.0, 0.0, 0.0);
+            float fallbackCount = 0.0;
+            [unroll]
+            for (uint i = 0u; i < 4u; ++i)
+            {
+                const int2 nb = clamp(px + kOffsets[i], int2(0, 0), maxPx);
+                const float4 nbInd = tex2D(targets.indirectRadianceSampled).Load(int3(nb, 0));
+                if (nbInd.a < 0.5 || !all(isfinite(nbInd.rgb)))
+                {
+                    continue;
+                }
+                fallbackSum += nbInd.rgb;
+                fallbackCount += 1.0;
+                const uint4 nbSurf = uint4Tex2D(targets.current.sampled[kGuideSurface]).Load(int3(nb, 0));
+                if (nbSurf.x == 0u)
+                {
+                    continue;
+                }
+                const float relD = abs(asfloat(nbSurf.x) - centerDepth) * invDepth;
+                const float nDot = saturate(dot(unpackOct16(nbSurf.y), centerNormal));
+                const float w = exp2(-relD * 24.0) * (nDot * nDot) * (nDot * nDot);
+                sum += nbInd.rgb * w;
+                wSum += w;
+            }
+            if (wSum > 1.0e-5)
+            {
+                return sum / wSum;
+            }
+            return fallbackCount > 0.0 ? (fallbackSum / fallbackCount) : float3(0.0, 0.0, 0.0);
+        }
+        return indSample.rgb;
+    }
     case kDebugViewSpecularHitDistance:
     {
         if (targets.specularHitDistanceStorage == kNoneIndex)
@@ -355,11 +407,13 @@ float3 guideViewColor(uint mode, GpuFrameRoot root, GpuTargets targets, GpuCamer
         {
             return float3(0.0, 0.0, 0.0);
         }
+        const bool isAntiLeak = (root.gameFlags & kGameFlagSharcAntiLeak) != 0;
+        const float3 queryPos = sharcApplyAntiLeakOffset(sharcParams, primary.position, primary.geoNormal, isAntiLeak);
         switch (sharcMode)
         {
         case kSharcDebugCachedRadiance:
         {
-            const SharcSdkHit hitData = sharcMakeHitData(sharc, primary.position, primary.geoNormal,
+            const SharcSdkHit hitData = sharcMakeHitData(sharc, queryPos, primary.geoNormal,
                                                          primary.diffuseAlbedo, primary.specularF0,
                                                          float3(0.0, 0.0, 0.0));
             float3 cached = float3(0.0, 0.0, 0.0);
@@ -370,16 +424,16 @@ float3 guideViewColor(uint mode, GpuFrameRoot root, GpuTargets targets, GpuCamer
             return float3(0.0, 0.0, 0.0);
         }
         case kSharcDebugColoredHash:
-            return sharcDebugColoredHash(primary.position, primary.geoNormal, sharcParams);
+            return sharcDebugColoredHash(queryPos, primary.geoNormal, sharcParams);
         case kSharcDebugHashCollisions:
-            return sharcDebugHashCollisions(primary.position, primary.geoNormal, sharcParams);
+            return sharcDebugHashCollisions(queryPos, primary.geoNormal, sharcParams);
         case kSharcDebugVoxelSize:
         {
-            const float voxelSize = sharcGetVoxelSize(primary.position, sharcParams);
+            const float voxelSize = sharcGetVoxelSize(queryPos, sharcParams);
             return (voxelSize / (voxelSize + 1.0)).xxx;
         }
         case kSharcDebugGridLevel:
-            return idColor(sharcGetGridLevel(primary.position, sharcParams));
+            return idColor(sharcGetGridLevel(queryPos, sharcParams));
         default:
             return float3(0.0, 0.0, 0.0);
         }

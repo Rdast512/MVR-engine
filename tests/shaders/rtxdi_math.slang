@@ -14,9 +14,9 @@ struct RtxdiMathPush
     float4* radianceInputs;   // radianceCount rows: rgb = input radiance, w = weightSum
     float4* radianceOutputs;  // radianceCount rows: rgb = unpacked radiance, w = unpacked weightSum
     float* jacobianInputs;    // jacobianCount values
-    float4* jacobianOutputs;  // jacobianCount rows: x = valid (0/1), y = clamped jacobian
+    float4* jacobianOutputs;  // jacobianCount rows: x = valid (0/1), y = jacobian
     float4* shadeOutputs;     // 4 rows: [0]=lit rgb + targetPdf, [1]=backfacing, [2]=unlit, [3]=bounds guard results
-    uint* guardedBuffer;      // 4 uints for CheckedBuffer test
+    uint* guardedBuffer;      // 8 uints (4 in-bounds + 4 sentinel slots for CheckedBuffer OOB-write verification)
     uint radianceCount;
     uint jacobianCount;
     GpuLight* lightInputs;    // lightCount world rows
@@ -45,7 +45,11 @@ void rtxdiMathMain(uint3 id : SV_DispatchThreadID)
         r.age = 7;
         const RTXDI_PackedGIReservoir packed = RTXDI_PackGIReservoir(r, 0);
         const RTXDI_GIReservoir unpacked = RTXDI_UnpackGIReservoir(packed);
-        push.radianceOutputs[id.x] = float4(unpacked.radiance, unpacked.weightSum);
+        const bool isZero = all(inp.rgb == 0.0) && inp.w == 0.0;
+        const bool fieldsOk = isZero ||
+            (length(unpacked.position - r.position) < 1e-4 && dot(unpacked.normal, r.normal) > 0.999 &&
+             unpacked.M == r.M && unpacked.age == r.age);
+        push.radianceOutputs[id.x] = float4(unpacked.radiance, fieldsOk ? unpacked.weightSum : -1.0);
     }
 
     if (id.x < push.jacobianCount)
@@ -103,10 +107,10 @@ void rtxdiMathMain(uint3 id : SV_DispatchThreadID)
         checked.count = 4;
         checked[2] = 0x12345678u;
         checked[4] = 0xdeadbeefu;
-        checked[9999u] = 0xdeadbeefu;
+        checked[7] = 0xdeadbeefu;
         const uint inBounds = checked[2];
         const uint oobAtEnd = checked[4];
-        const uint oobFar = checked[9999u];
+        const uint oobFar = checked[7];
         const uint intact = checked[3];
         push.shadeOutputs[3] = float4(float(inBounds == 0x12345678u), float(oobAtEnd == 0u), float(oobFar == 0u),
                                       float(intact == 42u));

@@ -17,13 +17,14 @@ enum class LabKind : uint8_t
     GiBias,
     LightChange,
     ScreenEdge,
+    Motion,
     // bench-mode runs in their own process: the lab writes their commands, it never times its own frames
     Cost,
     Count,
 };
 
 inline constexpr std::array<const char*, static_cast<size_t>(LabKind::Count)> kLabKindNames{
-    "stability", "diBias", "giBias", "lightChange", "screenEdge", "cost"};
+    "stability", "diBias", "giBias", "lightChange", "screenEdge", "motion", "cost"};
 
 [[nodiscard]] constexpr uint32_t labKindBit(LabKind kind) { return 1u << static_cast<uint32_t>(kind); }
 
@@ -80,13 +81,16 @@ inline constexpr std::array<LabCase, 13> kLabCases = {{
     {"sponza.courtyard", "models/Sponza", LabFraming::Pose, kCourtyardPose.position, kCourtyardPose.target, {},
      kAllLabKinds, "direct sun, hard shadows"},
     {"bistro.street", "models/bistro/bistro.gltf", LabFraming::Startup, {}, {}, {},
-     labKindBit(LabKind::Stability) | labKindBit(LabKind::DiBias) | labKindBit(LabKind::Cost),
+     labKindBit(LabKind::Stability) | labKindBit(LabKind::DiBias) | labKindBit(LabKind::Motion) |
+         labKindBit(LabKind::Cost),
      "76K emissive triangles plus sun, many lights"},
     {"cafe.tables", "models/bistro/bistro.gltf", LabFraming::Pose, kBistroCafeCheckPoses[0].position,
-     kBistroCafeCheckPoses[0].target, {}, labCases::kStabilityBiasKinds | labKindBit(LabKind::ScreenEdge),
+     kBistroCafeCheckPoses[0].target, {},
+     labCases::kStabilityBiasKinds | labKindBit(LabKind::ScreenEdge) | labKindBit(LabKind::Motion),
      "emissive-only interior, bar, mixed depth"},
     {"cafe.dining", "models/bistro/bistro.gltf", LabFraming::Pose, kBistroCafeCheckPoses[1].position,
-     kBistroCafeCheckPoses[1].target, {}, labCases::kStabilityBiasKinds | labKindBit(LabKind::ScreenEdge),
+     kBistroCafeCheckPoses[1].target, {},
+     labCases::kStabilityBiasKinds | labKindBit(LabKind::ScreenEdge) | labKindBit(LabKind::Motion),
      "emissive-only interior, small wall lights, frosted glass"},
     {"cafe.door", "models/bistro/bistro.gltf", LabFraming::Pose, {}, {}, {},
      labKindBit(LabKind::DiBias) | labKindBit(LabKind::GiBias),

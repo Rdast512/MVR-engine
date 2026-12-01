@@ -87,8 +87,19 @@ public bool traceClosest(RayScene scene, RayDesc ray, uint instanceMask, out Ray
         return false;
     }
     hit.rayInstance = query.CommittedInstanceIndex();
-    hit.meshletRow = query.CommittedClusterID();
-    hit.triangle = query.CommittedPrimitiveIndex();
+    if (scene.triToMeshlet != 0)
+    {
+        // M9F SO-8 (V2): compacted KHR Triangle BLAS maps PrimitiveIndex() -> (meshletRow, localTri) via triToMeshlet
+        const uint firstTri = bdaPtr<GpuRayInstance>(scene.rayInstances)[hit.rayInstance].firstTriangle;
+        const uint packed = bdaPtr<uint>(scene.triToMeshlet)[firstTri + query.CommittedPrimitiveIndex()];
+        hit.meshletRow = packed >> 8u;
+        hit.triangle = packed & 0xffu;
+    }
+    else
+    {
+        hit.meshletRow = query.CommittedClusterID();
+        hit.triangle = query.CommittedPrimitiveIndex();
+    }
     hit.barycentrics = query.CommittedTriangleBarycentrics();
     hit.t = query.CommittedRayT();
     hit.objectPos = query.CommittedGetIntersectionTriangleVertexPositions();

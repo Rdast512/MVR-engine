@@ -96,6 +96,13 @@ bool EngineBench::onFrame(const GpuTimer& timer, const MeshletCullStats& cullSta
                           const GpuGlassCounters& glassCounters, uint32_t sharcCapacity,
                           const GpuSharcCounters& sharcCounters)
 {
+    if (!timer.isSupported()) {
+        if (++unsupportedFrames >= static_cast<uint64_t>(kWarmupFrames) + config.measuredFrames) {
+            logError("Bench aborted: GPU timestamps are not supported on the graphics queue", "Bench");
+            return true;
+        }
+        return false;
+    }
     // windows count collected timer frames: a frame whose results were lost leaves no stale sample in a window
     const uint64_t collected = timer.collectedFrameCount();
     if (collected <= kWarmupFrames || collected == windowEnd || (collected - kWarmupFrames) % GpuTimer::kHistorySize != 0) {
@@ -108,6 +115,21 @@ bool EngineBench::onFrame(const GpuTimer& timer, const MeshletCullStats& cullSta
         sums[i] += ms;
         minimums[i] = std::min(minimums[i], ms);
     }
+    lightPrepWorldSum += lightPrep.worldLightsMs;
+    lightPrepMipsSum += lightPrep.pdfMipsMs;
+    lightPrepPresampleSum += lightPrep.presampleMs;
+    lightPrepTotalSum += lightPrep.totalMs;
+    dominantSelectSum += dominantStats.selectMs;
+    dominantAssignSum += dominantStats.assignMs;
+    dominantNeeAtSum += dominantStats.neeAtMs;
+    dominantTotalSum += dominantStats.totalMs;
+    rtInstanceWriteSum += rtStats.instanceWriteMs;
+    rtTlasBuildSum += rtStats.tlasBuildMs;
+    cpuDrawFrameSum += cpuStats.drawFrameMs;
+    cpuWaitsSum += cpuStats.waitsMs;
+    cpuRecordSum += cpuStats.recordCmdsMs;
+    cpuFrameDataWriteSum += cpuStats.frameDataWriteMs;
+    cpuSubmitSum += cpuStats.submitMs;
     ++windowCount;
     if (windowCount * GpuTimer::kHistorySize < config.measuredFrames) {
         return false;
@@ -119,7 +141,7 @@ bool EngineBench::onFrame(const GpuTimer& timer, const MeshletCullStats& cullSta
 
 void EngineBench::logResults(const GpuTimer& timer, const MeshletCullStats& cullStats,
                              const RayTracingScene::Stats& rtStats, const RtxdiContext::LightPrepStats& lightPrep,
-                             const DominantLights::Stats& dominantStats, const Renderer::CpuStats& cpuStats,
+                             const DominantLights::Stats& dominantStats, const Renderer::CpuStats& /*cpuStats*/,
                              const GpuGlassCounters& glassCounters, uint32_t sharcCapacity,
                              const GpuSharcCounters& sharcCounters) const
 {
@@ -132,14 +154,18 @@ void EngineBench::logResults(const GpuTimer& timer, const MeshletCullStats& cull
                              timer.missedFrameCount()),
                  "Bench");
     }
+    const double windows = static_cast<double>(windowCount);
     double total = 0.0;
     double rayStartWait = 0.0;
+    double sdkSubmitWait = 0.0;
     for (size_t i = 0; i < kGpuTimerScopeCount; ++i) {
         const auto scope = static_cast<GpuTimerScope>(i);
-        const double mean = sums[i] / windowCount;
-        // GPU idle (acquire, ray submit and compute wait) and the checks' own passes are not the frame's work
+        const double mean = sums[i] / windows;
+        // GPU idle (acquire, ray/SDK submit wait) and the checks' own passes are not the frame's work
         if (scope == GpuTimerScope::RayStartWait) {
             rayStartWait = mean;
+        } else if (scope == GpuTimerScope::SdkSubmitWait) {
+            sdkSubmitWait = mean;
         } else if (scope != GpuTimerScope::AcquireWait && scope != GpuTimerScope::FrameHook) {
             total += mean;
         }
@@ -147,41 +173,53 @@ void EngineBench::logResults(const GpuTimer& timer, const MeshletCullStats& cull
                             minimums[i]),
                 "Bench");
     }
-    logInfo(std::format("  {:<22} mean {:8.4f} ms (no ray start wait, acquire wait or self-tests)", "GPU total", total),
+    logInfo(std::format("  {:<22} mean {:8.4f} ms (no ray/SDK submit wait, acquire wait or self-tests)", "GPU total",
+                        total),
             "Bench");
     // the total logged before 2026-11-27 (it also held the self-tests' passes, zero without a check)
-    logInfo(std::format("  {:<22} mean {:8.4f} ms (GPU total + ray start wait)", "GPU span", total + rayStartWait),
+    logInfo(std::format("  {:<22} mean {:8.4f} ms (GPU total + ray/SDK submit wait)", "GPU span",
+                        total + rayStartWait + sdkSubmitWait),
             "Bench");
-    // async compute overlaps the frame: last rolling window, not in the total
+    // async compute overlaps the frame: averaged over the same windows, not in GPU total
     logInfo(std::format("  async compute: light prep {:.4f} ms (world {:.4f}, mips {:.4f}, presample {:.4f}), "
-                        "dominant {:.4f} ms (select {:.4f}, assign {:.4f}), "
+                        "dominant {:.4f} ms (fixtures {:.4f}, cascade {:.4f}, neeAt {:.4f}, {} fixtures), "
                         "RT instances {:.4f} ms, PTLAS build {:.4f} ms, {} instances, {} partitions, {} written",
-                        lightPrep.totalMs, lightPrep.worldLightsMs, lightPrep.pdfMipsMs, lightPrep.presampleMs,
-                        dominantStats.totalMs, dominantStats.selectMs, dominantStats.assignMs, rtStats.instanceWriteMs,
-                        rtStats.tlasBuildMs, rtStats.instances, rtStats.partitions, rtStats.writtenInstances),
+                        lightPrepTotalSum / windows, lightPrepWorldSum / windows, lightPrepMipsSum / windows,
+                        lightPrepPresampleSum / windows, dominantTotalSum / windows, dominantSelectSum / windows,
+                        dominantAssignSum / windows, dominantNeeAtSum / windows, dominantStats.fixtureCount,
+                        rtInstanceWriteSum / windows, rtTlasBuildSum / windows, rtStats.instances, rtStats.partitions,
+                        rtStats.writtenInstances),
             "Bench");
     logInfo(std::format("  CPU frame: drawFrame {:.4f} ms (waits {:.4f}, record {:.4f}, FrameData::write {:.4f}, "
                         "submit {:.4f})",
-                        cpuStats.drawFrameMs, cpuStats.waitsMs, cpuStats.recordCmdsMs, cpuStats.frameDataWriteMs,
-                        cpuStats.submitMs),
+                        cpuDrawFrameSum / windows, cpuWaitsSum / windows, cpuRecordSum / windows,
+                        cpuFrameDataWriteSum / windows, cpuSubmitSum / windows),
             "Bench");
-    if (timer.isSupported() && lightPrep.lastStartTick != 0 && rtStats.lastEndTick != 0) {
-        const double tickMs = static_cast<double>(timer.timestampPeriod()) * 1e-6;
+    if (timer.isSupported()) {
         const uint64_t gfxStart = timer.lastBeginTick();
         const uint64_t gfxResolveEnd = timer.lastEndTick(GpuTimerScope::Resolve);
-        const uint64_t cmpStart = std::min(lightPrep.lastStartTick, rtStats.lastStartTick);
+        uint64_t cmpStart = UINT64_MAX;
+        for (const uint64_t start : {lightPrep.lastStartTick, dominantStats.lastStartTick, rtStats.lastStartTick}) {
+            if (start != 0) {
+                cmpStart = std::min(cmpStart, start);
+            }
+        }
         const uint64_t cmpEnd = std::max({lightPrep.lastEndTick, dominantStats.lastEndTick, rtStats.lastEndTick});
-        const double cmpDurationMs = cmpEnd > cmpStart ? static_cast<double>(cmpEnd - cmpStart) * tickMs : 0.0;
-        const double preRayMs = static_cast<double>(gfxResolveEnd - gfxStart) * tickMs;
-        const double startOffsetMs = static_cast<double>(static_cast<int64_t>(cmpStart - gfxStart)) * tickMs;
-        const uint64_t overlapStart = std::max(gfxStart, cmpStart);
-        const uint64_t overlapEnd = std::min(gfxResolveEnd, cmpEnd);
-        const double overlapMs = overlapEnd > overlapStart ? static_cast<double>(overlapEnd - overlapStart) * tickMs : 0.0;
-        const double spillMs = cmpEnd > gfxResolveEnd ? static_cast<double>(cmpEnd - gfxResolveEnd) * tickMs : 0.0;
-        logInfo(std::format("  async overlap (last frame): compute {:.4f} ms (offset {:+.4f} ms vs gfxStart), "
-                            "pre-ray gfx {:.4f} ms, overlap {:.4f} ms, spill past resolve {:.4f} ms",
-                            cmpDurationMs, startOffsetMs, preRayMs, overlapMs, spillMs),
-                "Bench");
+        if (gfxStart != 0 && gfxResolveEnd > gfxStart && cmpStart != UINT64_MAX && cmpEnd > cmpStart) {
+            const double tickMs = static_cast<double>(timer.timestampPeriod()) * 1e-6;
+            const double cmpDurationMs = static_cast<double>(cmpEnd - cmpStart) * tickMs;
+            const double preRayMs = static_cast<double>(gfxResolveEnd - gfxStart) * tickMs;
+            const double startOffsetMs = static_cast<double>(static_cast<int64_t>(cmpStart - gfxStart)) * tickMs;
+            const uint64_t overlapStart = std::max(gfxStart, cmpStart);
+            const uint64_t overlapEnd = std::min(gfxResolveEnd, cmpEnd);
+            const double overlapMs =
+                overlapEnd > overlapStart ? static_cast<double>(overlapEnd - overlapStart) * tickMs : 0.0;
+            const double spillMs = cmpEnd > gfxResolveEnd ? static_cast<double>(cmpEnd - gfxResolveEnd) * tickMs : 0.0;
+            logInfo(std::format("  async overlap (last frame): compute {:.4f} ms (offset {:+.4f} ms vs gfxStart), "
+                                "pre-ray gfx {:.4f} ms, overlap {:.4f} ms, spill past resolve {:.4f} ms",
+                                cmpDurationMs, startOffsetMs, preRayMs, overlapMs, spillMs),
+                    "Bench");
+        }
     }
     // a static view gives the same counts every frame
     const GpuCullCounters& early = cullStats.phase(CullPhase::Early);

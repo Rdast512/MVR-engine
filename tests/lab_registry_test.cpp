@@ -8,9 +8,12 @@
 #include "render/settings_registry.hpp"
 #include "ui/settings_rows.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <exception>
+#include <filesystem>
 #include <format>
 #include <set>
 #include <string>
@@ -20,70 +23,23 @@
 
 namespace
 {
-    // built-in plans, then the tests/lab plan files
-    constexpr std::array kPlanNames{"sets",
-                                    "di-ofat",
-                                    "gi-ofat",
-                                    "cafe",
-                                    "leak",
-                                    "stability-levers",
-                                    "i15_di",
-                                    "i15_di_a",
-                                    "i15_di_b",
-                                    "i15_guide_a",
-                                    "i15_guide_b",
-                                    "i15_gi",
-                                    "i15_gi_age",
-                                    "i15_nrc_di0",
-                                    "i15_nrc_dia",
-                                    "i15_nrc_dib",
-                                    "i15_nrc_gi",
-                                    "boiling",
-                                    "i16_permutation",
-                                    "i16_perm_noboil",
-                                    "i16_noboil",
-                                    "i16_sun",
-                                    "i16_variance",
-                                    "i16_gi_variance",
-                                    "i16_gi_o2",
-                                    "i16_gi_o2_32",
-                                    "i16_gi_exact",
-                                    "i16_nrc_training",
-                                    "i16_cv_maps",
-                                    "i16_cv_nojitter",
-                                    "i16_guide_base",
-                                    "i16_guide_spec",
-                                    "i16_raw_edges",
-                                    "i16_pops",
-                                    "i16_pop_levers",
-                                    "i16_pop_history",
-                                    "i16_pop_base",
-                                    "i16_pop_dih4",
-                                    "i16_pop_dih8",
-                                    "i16_attrib",
-                                    "i16_di_sampling",
-                                    "i16_gi_levers",
-                                    "i16_floor",
-                                    "i16_clamp",
-                                    "i16_input_history",
-                                    "i16_input_history_check",
-                                    "i16_input_structure",
-                                    "i16_light_tiles",
-                                    "i16_regir_tiles",
-                                    "i16_di_spatial_only",
-                                    "i16_preset_samples",
-                                    "i16_dlaa",
-                                    "i16_val_base",
-                                    "i16_val_regir",
-                                    "i16_val_regir32",
-                                    "i16_bias_tiles",
-                                    "i16_bias_regir",
-                                    "i16_val_cost",
-                                    "i16_val_tiles",
-                                    "i16_val_tiles32",
-                                    "i16_val_tiles16",
-                                    "i16_tiles_cost",
-                                    "m9_game_mode"};
+    constexpr std::array kBuiltInPlanNames{"sets", "di-ofat", "gi-ofat", "cafe", "leak", "stability-levers"};
+
+    std::vector<std::string> allPlanNames()
+    {
+        std::vector<std::string> names(kBuiltInPlanNames.begin(), kBuiltInPlanNames.end());
+        const std::filesystem::path labDir = std::filesystem::path(ENGINE_MODELS_DIR).parent_path() / "tests" / "lab";
+        std::vector<std::string> filePlans;
+        std::error_code ec;
+        for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(labDir, ec)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".lab") {
+                filePlans.push_back(entry.path().stem().string());
+            }
+        }
+        std::ranges::sort(filePlans);
+        names.insert(names.end(), filePlans.begin(), filePlans.end());
+        return names;
+    }
 
     bool roundTrips(const LabConfig& config)
     {
@@ -92,16 +48,16 @@ namespace
         return parse.config && isSameConfig(*parse.config, config) && formatLabConfig(*parse.config) == text;
     }
 
-    // a value other than the current one, within the switch's range
+    // a value guaranteed distinct from the current one, within valid switch ranges
     double otherValue(const LabSwitch& entry, double value)
     {
         switch (entry.type) {
         case LabSwitchType::Bool:
             return value != 0.0 ? 0.0 : 1.0;
         case LabSwitchType::Uint:
-            return value + 3.0;
+            return value > 1.0 ? value - 1.0 : value + 1.0;
         case LabSwitchType::Float:
-            return value * 0.5 + 0.25;
+            return std::abs(value - 0.5) < 0.01 ? 0.75 : value * 0.5 + 0.25;
         case LabSwitchType::Enum:
             for (size_t index = 0; index < entry.valueNames.size(); ++index) {
                 const bool isPlanned =
@@ -124,7 +80,8 @@ int main()
           "frame.denoiser=off frame.aa=accumulation frame.accumulationFrames=64", "di.temporalOnly=1", "di=tuned gi=tuned",
           "pipeline=targetRis", "pipeline=targetTemporal", "pipeline=target", "pipeline=rtxpt", "pipeline=rtxdi",
           "pipeline=rtxgi", "pipeline=gameBalanced", "pipeline=game", "pipeline=gameSharc", "pipeline=gameRestir",
-          "pipeline=gameUltra", "frame.directMode=off frame.indirectBounce=off frame.radianceCache=off",
+          "pipeline=gameUltra", "pipeline=gameClean", "pipeline=gameSmooth", "pipeline=gamePerformance",
+          "pipeline=gameCompetitive", "frame.directMode=off frame.indirectBounce=off frame.radianceCache=off",
           "frame.radianceCache=sharc", "frame.radianceCache=sharc sharc.capacityShift=20 sharc.debugMode=occupancy"}) {
         const LabConfigParse parse = parseLabConfig(text);
         test::check(parse.config.has_value() && roundTrips(*parse.config),
@@ -147,7 +104,8 @@ int main()
         test::check(overridePipeline.config &&
                         overridePipeline.config->directMode == DirectMode::RestirDi &&
                         overridePipeline.config->di == RtxdiContext::nvidiaSettings() &&
-                        overridePipeline.config->indirectBounce == IndirectBounceMode::RawPt,
+                        overridePipeline.config->indirectBounce == IndirectBounceMode::RawPt &&
+                        overridePipeline.config->radianceCache == RadianceCacheMode::Sharc,
                     "pipeline= applies before di= domain sets");
         const std::array kPresets{
             std::pair{"targetRis", PipelinePreset::EngineTargetRis},
@@ -159,6 +117,10 @@ int main()
             std::pair{"gameSharc", PipelinePreset::GamePureVulkanSharc},
             std::pair{"gameRestir", PipelinePreset::GameRestir},
             std::pair{"gameUltra", PipelinePreset::GameCleanestUltra},
+            std::pair{"gameClean", PipelinePreset::GameCleanMotion},
+            std::pair{"gameSmooth", PipelinePreset::GameSmoothQuality},
+            std::pair{"gamePerformance", PipelinePreset::GameHighFps},
+            std::pair{"gameCompetitive", PipelinePreset::GameCompetitive},
         };
         for (size_t i = 0; i < kPresets.size(); ++i) {
             const auto& [name, preset] = kPresets[i];
@@ -201,11 +163,13 @@ int main()
             continue;
         }
         LabConfig config;
-        const double value = otherValue(entry, entry.get(config));
+        const double before = entry.get(config);
+        const double value = otherValue(entry, before);
         entry.set(config, value);
         const std::string text = formatLabConfig(config);
         const LabConfigParse parse = parseLabConfig(text);
-        test::check(parse.config && entry.get(*parse.config) == entry.get(config) && roundTrips(config),
+        test::check(entry.get(config) != before && parse.config && entry.get(*parse.config) == entry.get(config) &&
+                        roundTrips(config),
                     std::format("{}: '{}' round-trips", entry.name, text).c_str());
     }
 
@@ -278,7 +242,9 @@ int main()
     for (const PipelinePreset preset :
          {PipelinePreset::EngineTargetRis, PipelinePreset::EngineTargetTemporal, PipelinePreset::RtxptAnalog,
           PipelinePreset::RtxdiAnalog, PipelinePreset::RtxgiAnalog, PipelinePreset::GameBalancedNrc,
-          PipelinePreset::GamePureVulkanSharc, PipelinePreset::GameRestir, PipelinePreset::GameCleanestUltra}) {
+          PipelinePreset::GamePureVulkanSharc, PipelinePreset::GameRestir, PipelinePreset::GameCleanestUltra,
+          PipelinePreset::GameCleanMotion, PipelinePreset::GameSmoothQuality, PipelinePreset::GameHighFps,
+          PipelinePreset::GameCompetitive}) {
         comparisons.push_back(pipelinePresetConfig(preset));
     }
     comparisons.emplace_back();
@@ -355,18 +321,20 @@ int main()
         test::check(caseNames.insert(labCase.name).second && labCase.kinds != 0,
                     std::format("case {} is unique and has kinds", labCase.name).c_str());
     }
-    for (const char* name : kPlanNames) {
+    const std::vector<std::string> planNames = allPlanNames();
+    test::check(planNames.size() > kBuiltInPlanNames.size(), "discovered .lab plan files under tests/lab");
+    for (const std::string& name : planNames) {
         const LabPlanParse parse = loadLabPlan(name);
         test::check(parse.plan.has_value() && !parse.plan->entries.empty(),
                     std::format("plan {} parses{}{}", name, parse.error.empty() ? "" : ": ", parse.error).c_str());
         if (parse.plan) {
             for (const std::string& skipped : parse.plan->skipped) {
-                std::printf("       %s skips %s\n", name, skipped.c_str());
+                std::printf("       %s skips %s\n", name.c_str(), skipped.c_str());
             }
         }
     }
     // the runner's expansion without a device: every run, floor, comparison and cost request of each plan
-    for (const char* name : kPlanNames) {
+    for (const std::string& name : planNames) {
         bool isExpanded = true;
         try {
             const EngineLab lab(name);

@@ -1,0 +1,14 @@
+# M9F Motion-Stability & Curated Mode Evaluation (spec/m9/m9_followup.md §6)
+base    pipeline=targetRis
+seeds   2
+cases   cafe.tables sponza.gallery
+views   Lit
+kinds   stability diBias giBias screenEdge motion
+sets    pipeline=rtxpt
+sets    pipeline=rtxdi
+sets    pipeline=gameBalanced
+sets    pipeline=gameSharc
+sets    pipeline=gameClean
+sets    pipeline=gameSmooth
+sets    pipeline=gamePerformance
+sets    pipeline=gameCompetitive

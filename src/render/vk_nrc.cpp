@@ -171,7 +171,7 @@ void NrcCache::resetHealth() noexcept
 }
 
 void NrcCache::prepareFrame(uint32_t frameSlot, const BoundingBox& sceneBounds, bool isPaused, bool isSceneChanged,
-                            uint32_t maxIdleTrainingFrames)
+                            uint32_t maxIdleTrainingFrames, bool isHardCut)
 {
     if (isPaused) {
         wasPaused = true;
@@ -216,11 +216,26 @@ void NrcCache::prepareFrame(uint32_t frameSlot, const BoundingBox& sceneBounds, 
                                             : std::min(settings.idleTrainingFrames, maxIdleTrainingFrames))
         : settings.idleTrainingFrames;
     const bool shouldReloadTraining = isNewScene || isTrainingBounceChanged || wasPaused || isSceneChanged ||
-        (settings.isTrainingEnabled && !lastIsTrainingEnabled) ||
+        isHardCut || (settings.isTrainingEnabled && !lastIsTrainingEnabled) ||
         settings.trainingIterations != lastTrainingIterations ||
         effectiveIdleFrames != lastIdleTrainingFrames;
     if (shouldReloadTraining) {
         trainingFramesRemaining = effectiveIdleFrames;
+    }
+    // M9F.4 3-state motion-aware cadence when Game Mode steady-quiet is active:
+    //   cut / light-change / new scene -> 2 training iters (rapid convergence),
+    //   smooth motion                  -> 1 training iter (tracks motion at 1x cost),
+    //   static settled (> 128 frames)  -> 0 training iters (frozen weights, 0% flicker)
+    if (maxIdleTrainingFrames > 0) {
+        if (isNewScene || isHardCut) {
+            activeTrainingIterations = std::max(settings.trainingIterations, 2u);
+        } else if (isSceneChanged) {
+            activeTrainingIterations = 1u;
+        } else {
+            activeTrainingIterations = std::max(settings.trainingIterations, 1u);
+        }
+    } else {
+        activeTrainingIterations = std::max(settings.trainingIterations, 1u);
     }
     wasPaused = false;
     lastIsTrainingEnabled = settings.isTrainingEnabled;
@@ -425,7 +440,7 @@ nrc::FrameSettings NrcCache::frameSettings() const
     frame.trainTheCache = isTrainingFrame;
     frame.proportionPrimarySegmentsToTrainOn = kPrimarySegmentsToTrainOn;
     frame.skipDeltaVertices = settings.areDeltaVerticesSkipped;
-    frame.numTrainingIterations = std::max(settings.trainingIterations, 1u);
+    frame.numTrainingIterations = std::max(activeTrainingIterations, 1u);
     frame.resolveMode = settings.resolveMode;
     // NP2: anneal Adam learning rate over the final <= 128 frames of the idle countdown so the frozen snapshot
     // settles into the mean instead of locking in a noisy 1e-2 mini-batch bounce (NrcCommon.h: [0.0001, 0.01])

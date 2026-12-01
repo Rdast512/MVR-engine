@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <span>
 #include <optional>
 #include <thread>
@@ -2657,6 +2658,250 @@ namespace
                 "AssetLoader");
     }
 
+    // M9F.1: partition each emissive primitive's active triangles into connected physical light fixtures
+    // (shared quantized vertices -> connected islands, recursively split if bounding sphere radius > 1.5 m).
+    void clusterGltfEmissiveFixtures(GltfLoadCtx& ctx, uint32_t firstPrimitive)
+    {
+        ZoneScopedN("AssetsLoader::clusterGltfEmissiveFixtures");
+        const auto start = std::chrono::steady_clock::now();
+        GeometryStore& geometry = ctx.geometry;
+        const MaterialStore& materials = ctx.materials;
+
+        struct QuantPos
+        {
+            int64_t x = 0;
+            int64_t y = 0;
+            int64_t z = 0;
+            bool operator==(const QuantPos&) const = default;
+        };
+        struct QuantPosHash
+        {
+            size_t operator()(const QuantPos& p) const noexcept
+            {
+                const uint64_t a = static_cast<uint64_t>(p.x) * 73856093ull;
+                const uint64_t b = static_cast<uint64_t>(p.y) * 19349663ull;
+                const uint64_t c = static_cast<uint64_t>(p.z) * 83492791ull;
+                return static_cast<size_t>(a ^ b ^ c);
+            }
+        };
+        struct ActiveTri
+        {
+            uint32_t localTri = 0;
+            glm::vec3 v[3]{};
+            glm::vec3 centroid{0.0f};
+        };
+
+        constexpr float kMaxFixtureRadius = 1.5f;
+        uint32_t totalEmissivePrims = 0;
+        uint32_t totalEmissiveTris = 0;
+        uint32_t totalFixtures = 0;
+
+        for (size_t p = firstPrimitive; p < geometry.primitiveDraws.size(); ++p) {
+            PrimitiveDraw& draw = geometry.primitiveDraws[p];
+            if (draw.materialId == kNoneIndex) {
+                continue;
+            }
+            const MaterialStore::MaterialInfo& matInfo = materials.infos[draw.materialId];
+            if (!isLightEmitter(packMaterial(matInfo.material, matInfo.extension))) {
+                continue;
+            }
+            const uint32_t activeCount =
+                draw.hasEmissiveFilter ? draw.emissiveTriangleCount : draw.meshlets.triangleCount;
+            if (activeCount == 0) {
+                continue;
+            }
+            ++totalEmissivePrims;
+            totalEmissiveTris += activeCount;
+
+            // Collect triangle vertex positions in primitive meshlet order
+            std::vector<ActiveTri> activeTris;
+            activeTris.reserve(activeCount);
+            std::vector<uint8_t> activeMask;
+            if (draw.hasEmissiveFilter) {
+                activeMask.assign(draw.meshlets.triangleCount, 0);
+                for (uint32_t i = 0; i < draw.emissiveTriangleCount; ++i) {
+                    const uint32_t lt = geometry.emissiveActiveTriangles[draw.firstEmissiveTriangle + i];
+                    if (lt < activeMask.size()) {
+                        activeMask[lt] = 1;
+                    }
+                }
+            }
+            glm::vec3 primMin(std::numeric_limits<float>::max());
+            glm::vec3 primMax(std::numeric_limits<float>::lowest());
+            uint32_t localTri = 0;
+            for (uint32_t m = draw.meshlets.firstMeshlet; m < draw.meshlets.firstMeshlet + draw.meshlets.meshletCount;
+                 ++m) {
+                const GpuMeshletDesc& meshlet = geometry.meshlets[m];
+                for (uint32_t t = 0; t < meshlet.triangleCount; ++t, ++localTri) {
+                    if (!activeMask.empty() && activeMask[localTri] == 0) {
+                        continue;
+                    }
+                    const uint32_t base = meshlet.triangleOffset + t * 3u;
+                    const glm::vec3 p0 =
+                        geometry.positions[geometry.meshletVertices[meshlet.vertexOffset + geometry.meshletTriangles[base]]];
+                    const glm::vec3 p1 =
+                        geometry.positions[geometry.meshletVertices[meshlet.vertexOffset + geometry.meshletTriangles[base + 1]]];
+                    const glm::vec3 p2 =
+                        geometry.positions[geometry.meshletVertices[meshlet.vertexOffset + geometry.meshletTriangles[base + 2]]];
+                    primMin = glm::min(primMin, glm::min(p0, glm::min(p1, p2)));
+                    primMax = glm::max(primMax, glm::max(p0, glm::max(p1, p2)));
+                    activeTris.push_back(ActiveTri{
+                        .localTri = localTri,
+                        .v = {p0, p1, p2},
+                        .centroid = (p0 + p1 + p2) * (1.0f / 3.0f),
+                    });
+                }
+            }
+            if (activeTris.empty()) {
+                continue;
+            }
+
+            // Connected components by shared quantized vertex position (merges UV seams on a single bulb)
+            const float diag = glm::length(primMax - primMin);
+            const float quantStep = std::clamp(diag * 0.002f, 1.0e-4f, 0.01f);
+            const float invStep = 1.0f / quantStep;
+            std::vector<uint32_t> parent(activeTris.size());
+            std::iota(parent.begin(), parent.end(), 0u);
+            const auto findRoot = [&parent](uint32_t x) {
+                while (parent[x] != x) {
+                    parent[x] = parent[parent[x]];
+                    x = parent[x];
+                }
+                return x;
+            };
+            const auto unite = [&parent, &findRoot](uint32_t a, uint32_t b) {
+                a = findRoot(a);
+                b = findRoot(b);
+                if (a != b) {
+                    if (a < b) {
+                        parent[b] = a;
+                    } else {
+                        parent[a] = b;
+                    }
+                }
+            };
+
+            std::unordered_map<QuantPos, uint32_t, QuantPosHash> vertOwner;
+            vertOwner.reserve(activeTris.size() * 2);
+            for (uint32_t i = 0; i < static_cast<uint32_t>(activeTris.size()); ++i) {
+                for (uint32_t c = 0; c < 3; ++c) {
+                    const glm::vec3& pos = activeTris[i].v[c];
+                    const QuantPos key{
+                        .x = static_cast<int64_t>(std::llround(pos.x * invStep)),
+                        .y = static_cast<int64_t>(std::llround(pos.y * invStep)),
+                        .z = static_cast<int64_t>(std::llround(pos.z * invStep)),
+                    };
+                    const auto [it, inserted] = vertOwner.emplace(key, i);
+                    if (!inserted) {
+                        unite(i, it->second);
+                    }
+                }
+            }
+
+            std::unordered_map<uint32_t, std::vector<uint32_t>> islandMap;
+            for (uint32_t i = 0; i < static_cast<uint32_t>(activeTris.size()); ++i) {
+                islandMap[findRoot(i)].push_back(i);
+            }
+
+            // Recursively subdivide islands whose bounding radius exceeds kMaxFixtureRadius
+            std::vector<std::vector<uint32_t>> workQueue;
+            workQueue.reserve(islandMap.size());
+            for (auto& [rootId, members] : islandMap) {
+                workQueue.push_back(std::move(members));
+            }
+            std::vector<std::vector<uint32_t>> finalClusters;
+            finalClusters.reserve(workQueue.size());
+            while (!workQueue.empty()) {
+                std::vector<uint32_t> cluster = std::move(workQueue.back());
+                workQueue.pop_back();
+                if (cluster.size() <= 1) {
+                    finalClusters.push_back(std::move(cluster));
+                    continue;
+                }
+                glm::vec3 bMin(std::numeric_limits<float>::max());
+                glm::vec3 bMax(std::numeric_limits<float>::lowest());
+                glm::vec3 cMin(std::numeric_limits<float>::max());
+                glm::vec3 cMax(std::numeric_limits<float>::lowest());
+                for (const uint32_t idx : cluster) {
+                    const ActiveTri& tri = activeTris[idx];
+                    for (uint32_t c = 0; c < 3; ++c) {
+                        bMin = glm::min(bMin, tri.v[c]);
+                        bMax = glm::max(bMax, tri.v[c]);
+                    }
+                    cMin = glm::min(cMin, tri.centroid);
+                    cMax = glm::max(cMax, tri.centroid);
+                }
+                const float radius = 0.5f * glm::length(bMax - bMin);
+                if (radius <= kMaxFixtureRadius) {
+                    finalClusters.push_back(std::move(cluster));
+                    continue;
+                }
+                const glm::vec3 cExtent = cMax - cMin;
+                int axis = 0;
+                if (cExtent.y > cExtent.x && cExtent.y >= cExtent.z) {
+                    axis = 1;
+                } else if (cExtent.z > cExtent.x && cExtent.z > cExtent.y) {
+                    axis = 2;
+                }
+                const float mid = 0.5f * (cMin[axis] + cMax[axis]);
+                std::vector<uint32_t> left;
+                std::vector<uint32_t> right;
+                left.reserve(cluster.size() / 2);
+                right.reserve(cluster.size() / 2);
+                for (const uint32_t idx : cluster) {
+                    if (activeTris[idx].centroid[axis] < mid) {
+                        left.push_back(idx);
+                    } else {
+                        right.push_back(idx);
+                    }
+                }
+                if (left.empty() || right.empty()) {
+                    // Degenerate coinciding centroids: split evenly by index
+                    const size_t half = cluster.size() / 2;
+                    left.assign(cluster.begin(), cluster.begin() + static_cast<ptrdiff_t>(half));
+                    right.assign(cluster.begin() + static_cast<ptrdiff_t>(half), cluster.end());
+                }
+                workQueue.push_back(std::move(left));
+                workQueue.push_back(std::move(right));
+            }
+
+            // Convert cluster indices to sorted localTri lists and sort clusters deterministically
+            std::vector<std::vector<uint32_t>> fixtureTris;
+            fixtureTris.reserve(finalClusters.size());
+            for (const std::vector<uint32_t>& cluster : finalClusters) {
+                std::vector<uint32_t> tris;
+                tris.reserve(cluster.size());
+                for (const uint32_t idx : cluster) {
+                    tris.push_back(activeTris[idx].localTri);
+                }
+                std::ranges::sort(tris);
+                fixtureTris.push_back(std::move(tris));
+            }
+            std::ranges::sort(fixtureTris, [](const auto& a, const auto& b) { return a.front() < b.front(); });
+
+            draw.firstEmissiveFixture = static_cast<uint32_t>(geometry.emissiveFixtures.size());
+            draw.emissiveFixtureCount = static_cast<uint32_t>(fixtureTris.size());
+            for (const std::vector<uint32_t>& tris : fixtureTris) {
+                const auto firstTri = static_cast<uint32_t>(geometry.emissiveFixtureTriangles.size());
+                geometry.emissiveFixtures.push_back(EmissiveFixtureDesc{
+                    .firstTriangle = firstTri,
+                    .triangleCount = static_cast<uint32_t>(tris.size()),
+                });
+                geometry.emissiveFixtureTriangles.insert(geometry.emissiveFixtureTriangles.end(), tris.begin(),
+                                                         tris.end());
+            }
+            totalFixtures += draw.emissiveFixtureCount;
+        }
+
+        if (totalEmissivePrims > 0) {
+            const double ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            logInfo(std::format("Emissive fixture clustering: {} tris -> {} fixtures across {} primitives in {:.1f} ms",
+                                totalEmissiveTris, totalFixtures, totalEmissivePrims, ms),
+                    "AssetLoader");
+        }
+    }
+
     // Textures a load picked up. Until commit, a failed load frees the ones no other model retains.
     struct ModelTextureRefs
     {
@@ -2841,6 +3086,7 @@ std::optional<EntityId> AssetsLoader::loadGltfModel(const std::string& modelPath
     bakeGltfOmms(ctx, model, std::filesystem::path(modelPath), ommSettings,
                  textureManager.deviceWrapper.capabilities.opacityMicromap);
     cullGltfEmissiveTriangles(ctx, model);
+    clusterGltfEmissiveFixtures(ctx, firstPrimitive);
     const uint32_t primitiveCount = static_cast<uint32_t>(geometryStore.primitiveDraws.size()) - firstPrimitive;
 
     MeshletDraw unionDraw{};

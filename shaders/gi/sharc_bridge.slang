@@ -28,6 +28,8 @@ float3 sharcMaterialDemodulation(float3 diffuseAlbedo, float3 specularF0)
     return max(diffuseAlbedo, 0.05) + max(specularF0, 0.02) * luminance(specularFAvg);
 }
 
+static const float kSharcAntiLeakMaxOffset = 0.05;
+
 #ifdef SHARC_UPDATE
 SharcUpdateParams sharcUpdateParamsFrom(GpuSharcConstants c)
 {
@@ -40,6 +42,17 @@ SharcUpdateParams sharcUpdateParamsFrom(GpuSharcConstants c)
     params.radianceScale = c.radianceScale;
     params.capacity = c.capacity;
     return params;
+}
+
+// M9F N6: shared thin-wall anti-leak normal offset (identical across update, query, and debug_view)
+float3 sharcApplyAntiLeakOffset(SharcUpdateParams params, float3 worldPos, float3 geoNormal, bool isEnabled)
+{
+    if (!isEnabled)
+    {
+        return worldPos;
+    }
+    const float vox = sharcUpdateVoxelSizeAt(params, worldPos);
+    return worldPos + geoNormal * min(vox * 0.25, kSharcAntiLeakMaxOffset);
 }
 
 SharcUpdateHitData sharcMakeUpdateHitData(GpuSharcConstants c, float3 positionWorld, float3 geoNormal,
@@ -66,6 +79,17 @@ SharcSdkParams sharcSdkParamsFrom(GpuSharcConstants c)
     params.radianceScale = c.radianceScale;
     params.capacity = c.capacity;
     return params;
+}
+
+// M9F N6: shared thin-wall anti-leak normal offset (identical across update, query, and debug_view)
+float3 sharcApplyAntiLeakOffset(SharcSdkParams params, float3 worldPos, float3 geoNormal, bool isEnabled)
+{
+    if (!isEnabled)
+    {
+        return worldPos;
+    }
+    const float vox = sharcVoxelSizeAt(params, worldPos);
+    return worldPos + geoNormal * min(vox * 0.25, kSharcAntiLeakMaxOffset);
 }
 
 SharcSdkHit sharcMakeHitData(GpuSharcConstants c, float3 positionWorld, float3 geoNormal, float3 diffuseAlbedo,

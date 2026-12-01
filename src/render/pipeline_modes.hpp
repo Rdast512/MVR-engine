@@ -81,6 +81,11 @@ enum class PipelinePreset : uint8_t
     GamePureVulkanSharc,
     GameRestir,
     GameCleanestUltra,
+    // M9F Phase D curated presets (spec/m9/m9_followup.md §4): Target 1 (Clean Motion) + Target 2 compromise tiers
+    GameCleanMotion,
+    GameSmoothQuality,
+    GameHighFps,
+    GameCompetitive,
     Count,
 };
 inline constexpr size_t kPipelinePresetCount = std::to_underlying(PipelinePreset::Count);
@@ -88,7 +93,9 @@ inline constexpr size_t kPipelinePresetCount = std::to_underlying(PipelinePreset
 [[nodiscard]] constexpr bool isGameModePreset(PipelinePreset preset) noexcept
 {
     return preset == PipelinePreset::GameBalancedNrc || preset == PipelinePreset::GamePureVulkanSharc ||
-        preset == PipelinePreset::GameRestir || preset == PipelinePreset::GameCleanestUltra;
+        preset == PipelinePreset::GameRestir || preset == PipelinePreset::GameCleanestUltra ||
+        preset == PipelinePreset::GameCleanMotion || preset == PipelinePreset::GameSmoothQuality ||
+        preset == PipelinePreset::GameHighFps || preset == PipelinePreset::GameCompetitive;
 }
 
 // Shipped startup toggles until M8.5 selects the 1.0 default between EngineTargetRis and EngineTargetTemporal
@@ -187,6 +194,14 @@ inline constexpr RadianceCacheMode kDefaultRadianceCacheMode = RadianceCacheMode
         return "Game: ReSTIR (DI + GI)";
     case PipelinePreset::GameCleanestUltra:
         return "Game: Cleanest Ultra";
+    case PipelinePreset::GameCleanMotion:
+        return "Game: Clean Motion (Full)";
+    case PipelinePreset::GameSmoothQuality:
+        return "Game: Smooth Quality";
+    case PipelinePreset::GameHighFps:
+        return "Game: High FPS";
+    case PipelinePreset::GameCompetitive:
+        return "Game: Competitive (Pure Vulkan)";
     case PipelinePreset::Count:
         return "";
     }

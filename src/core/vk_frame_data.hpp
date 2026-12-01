@@ -60,10 +60,19 @@ struct FrameRootInputs {
     float dlssInputScale = 1.0f;
     float preDenoiserClamp = 0.0f;
     float inputHistoryWeight = 0.0f;
-    // M9 Game Mode flags, packed scalar params, and 3D dominant-light cluster grid BDA
+    // M9 Game Mode flags, packed scalar params, dominant-fixture cascade, and NEE-AT buffers
     uint32_t gameFlags = 0;
     uint32_t gameParams = 0;
     vk::DeviceAddress dominantLightGrid = 0;
+    vk::DeviceAddress lightFixtures = 0;
+    vk::DeviceAddress lightFixtureIds = 0;
+    vk::DeviceAddress lightFixtureCdf = 0;
+    vk::DeviceAddress neeAtCells = 0;
+    vk::DeviceAddress neeAtFeedback = 0;
+    vk::DeviceAddress neeAtVisCounters = 0;
+    uint32_t lightFixtureCount = 0;
+    uint32_t gameParams2 = 0;
+    vk::DeviceAddress triToMeshlet = 0;
 };
 
 // Per-frame-slot host-visible data rewritten by the CPU every frame: the GpuFrameRoot, the GpuObjectUB rows and the

@@ -79,23 +79,34 @@ void brdfMain(uint3 id : SV_DispatchThreadID)
     {
         const float3 u = float3(nextRandom(state), nextRandom(state), nextRandom(state));
         const BrdfSample s = sampleBrdf(c.n, c.cDiff, c.f0, c.roughness, c.v, u);
-        if (s.pdf > 0.0)
+        if (!isfinite(s.pdf) || any(!isfinite(s.l)) || any(!isfinite(s.weight)))
+        {
+            ++nonFiniteCount;
+        }
+        else if (s.pdf > 0.0)
         {
             const float nDotL = dot(c.n, s.l);
             const float pdf = pdfBrdf(c.n, c.cDiff, c.f0, c.roughness, c.v, s.l);
-            worstPdfError = max(worstPdfError, abs(pdf - s.pdf) / s.pdf);
+            const float pdfErr = abs(pdf - s.pdf) / s.pdf;
             const float3 forward = evalBrdf(c.n, c.cDiff, c.f0, c.roughness, c.v, s.l);
             const float3 expected = forward * nDotL / s.pdf;
-            worstWeightError = max(worstWeightError, maxRelError(s.weight, expected));
+            const float weightErr = maxRelError(s.weight, expected);
+            float recipErr = 0.0;
             // helmholtz reciprocity holds when both v and l sit above the shading normal
             if (isViewAbove && nDotL >= 1e-4)
             {
                 const float3 reverse = evalBrdf(c.n, c.cDiff, c.f0, c.roughness, s.l, c.v);
-                worstReciprocityError = max(worstReciprocityError, maxRelError(forward, reverse));
+                recipErr = maxRelError(forward, reverse);
             }
-            if (any(isnan(s.weight)) || any(isinf(s.weight)) || isnan(s.pdf) || isinf(s.pdf) || nDotL <= 0.0)
+            if (!isfinite(pdfErr) || !isfinite(weightErr) || !isfinite(recipErr) || nDotL <= 0.0)
             {
                 ++nonFiniteCount;
+            }
+            else
+            {
+                worstPdfError = max(worstPdfError, pdfErr);
+                worstWeightError = max(worstWeightError, weightErr);
+                worstReciprocityError = max(worstReciprocityError, recipErr);
             }
             sampledSum += s.weight;
         }

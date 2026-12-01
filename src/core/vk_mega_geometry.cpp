@@ -204,7 +204,7 @@ MegaGeometry::OwnedBuffer MegaGeometry::createOwnedBuffer(vk::DeviceSize bytes, 
 }
 
 template <typename Record>
-void MegaGeometry::submit(Record&& record)
+void MegaGeometry::submit(Record&& record) const
 {
     const FrameSync::OneTimeCommands commands = frameSync.computeCommands();
     commands.cmd.begin(vk::CommandBufferBeginInfo{.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
@@ -717,6 +717,98 @@ void MegaGeometry::buildModel(const ModelGeometry& geometry)
     for (uint32_t i = 0; i < blasCount; ++i) {
         model.blasAddresses[blasPrimitives[i]] = builtBlasAddresses[i];
     }
+
+    // M9F SO-8 (V2): stash compact CPU recipe for lazy compacted KHR Triangle BLAS build (0 VRAM unless toggled on)
+    {
+        TriBlasRecipe recipe;
+        recipe.positions.resize(geometry.vertices.size());
+        for (size_t v = 0; v < geometry.vertices.size(); ++v) {
+            recipe.positions[v] = geometry.vertices[v].pos;
+        }
+        std::vector<int32_t> primToMicromap(geometry.primitives.size(), -1);
+        for (size_t i = 0; i < micromapPlans.size(); ++i) {
+            primToMicromap[micromapPlans[i].primitive] = static_cast<int32_t>(i);
+        }
+        model.primFirstTriangle.assign(geometry.primitives.size(), 0);
+        uint32_t totalModelTris = 0;
+        for (const uint32_t row : blasPrimitives) {
+            const GpuPrimitive& prim = geometry.primitives[row];
+            for (uint32_t m = prim.firstMeshlet; m < prim.firstMeshlet + prim.meshletCount; ++m) {
+                totalModelTris += geometry.meshlets[m].triangleCount;
+            }
+        }
+        recipe.triIndices.reserve(static_cast<size_t>(totalModelTris) * 3);
+        model.triToMeshlet.reserve(totalModelTris);
+        recipe.slices.reserve(blasCount);
+        for (const uint32_t row : blasPrimitives) {
+            const GpuPrimitive& prim = geometry.primitives[row];
+            const uint32_t firstTri = static_cast<uint32_t>(model.triToMeshlet.size());
+            model.primFirstTriangle[row] = firstTri;
+            uint32_t maxVert = 0;
+            uint32_t primTris = 0;
+            for (uint32_t m = prim.firstMeshlet; m < prim.firstMeshlet + prim.meshletCount; ++m) {
+                const GpuMeshletDesc& mlet = geometry.meshlets[m];
+                for (uint32_t t = 0; t < mlet.triangleCount; ++t) {
+                    const uint32_t triBase = mlet.triangleOffset + t * 3u;
+                    for (uint32_t c = 0; c < 3u; ++c) {
+                        const uint32_t vIdx = geometry.meshletVertices[mlet.vertexOffset + geometry.meshletTriangles[triBase + c]];
+                        recipe.triIndices.push_back(vIdx);
+                        maxVert = std::max(maxVert, vIdx);
+                    }
+                    model.triToMeshlet.push_back((m << 8u) | (t & 0xffu));
+                    ++primTris;
+                }
+            }
+            TriBlasPrimSlice slice{
+                .primitiveRow = row,
+                .firstTriangle = firstTri,
+                .triangleCount = primTris,
+                .maxVertex = maxVert,
+                .micromapIndex = primToMicromap[row],
+                .ommIndexType = VK_INDEX_TYPE_NONE_KHR,
+                .ommIndices = {},
+                .ommTriUsages = {},
+            };
+            if (slice.micromapIndex >= 0) {
+                const OmmBake& bake = geometry.ommBakes[row];
+                slice.ommIndexType = bake.indexType;
+                slice.ommIndices = bake.indices;
+                // Compute exact triangle-usage histogram over non-negative OMM indices
+                std::vector<VkMicromapUsageEXT> triUsages;
+                const uint32_t stride = indexStride(bake.indexType);
+                for (uint32_t t = 0; t < primTris; ++t) {
+                    int32_t ommIdx = 0;
+                    if (stride == 2) {
+                        int16_t raw = 0;
+                        std::memcpy(&raw, bake.indices.data() + static_cast<size_t>(t) * 2, 2);
+                        ommIdx = raw;
+                    } else {
+                        std::memcpy(&ommIdx, bake.indices.data() + static_cast<size_t>(t) * 4, 4);
+                    }
+                    if (ommIdx < 0 || static_cast<size_t>(ommIdx) >= bake.triangles.size()) {
+                        continue;
+                    }
+                    const VkMicromapTriangleEXT& triDesc = bake.triangles[static_cast<size_t>(ommIdx)];
+                    auto it = std::ranges::find_if(triUsages, [&](const VkMicromapUsageEXT& u) {
+                        return u.subdivisionLevel == triDesc.subdivisionLevel && u.format == triDesc.format;
+                    });
+                    if (it != triUsages.end()) {
+                        ++it->count;
+                    } else {
+                        triUsages.push_back(VkMicromapUsageEXT{
+                            .count = 1,
+                            .subdivisionLevel = triDesc.subdivisionLevel,
+                            .format = triDesc.format,
+                        });
+                    }
+                }
+                slice.ommTriUsages = std::move(triUsages);
+            }
+            recipe.slices.push_back(std::move(slice));
+        }
+        model.triRecipe = std::move(recipe);
+    }
+
     // host preparation and the waited submits
     const double buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     logInfo(std::format("model {}: {} CLAS in {} (host estimate {}), {} cluster BLAS for {} primitives in {}, "
@@ -731,6 +823,216 @@ void MegaGeometry::buildModel(const ModelGeometry& geometry)
     models.push_back(std::move(model));
 }
 
+void MegaGeometry::ensureTriangleBlas() const
+{
+    for (size_t modelIdx = 0; modelIdx < models.size(); ++modelIdx) {
+        ModelStructures& model = models[modelIdx];
+        if (!model.triBlasAddresses.empty() || !model.triRecipe.has_value()) {
+            continue;
+        }
+        ZoneScopedN("MegaGeometry::ensureTriangleBlas");
+        const auto start = std::chrono::steady_clock::now();
+        const TriBlasRecipe& recipe = *model.triRecipe;
+        model.triBlasAddresses.assign(model.blasAddresses.size(), 0);
+        if (recipe.slices.empty()) {
+            model.triRecipe.reset();
+            continue;
+        }
+
+        // Stage positions, 32-bit meshlet-ordered triangle indices, and per-primitive OMM indices
+        InputLayout layout;
+        const vk::DeviceSize posOffset = layout.add(std::span(recipe.positions).size_bytes(), 16);
+        const vk::DeviceSize idxOffset = layout.add(std::span(recipe.triIndices).size_bytes(), 16);
+        std::vector<vk::DeviceSize> ommIdxOffsets(recipe.slices.size(), 0);
+        for (size_t i = 0; i < recipe.slices.size(); ++i) {
+            if (recipe.slices[i].micromapIndex >= 0 && !recipe.slices[i].ommIndices.empty()) {
+                ommIdxOffsets[i] = layout.add(recipe.slices[i].ommIndices.size(), 16);
+            }
+        }
+        OwnedBuffer staging = createOwnedBuffer(layout.bytes(), kInputAlignment,
+                                                vk::BufferUsageFlagBits2::eTransferSrc, BufferMemory::HostWrite,
+                                                "TriBlasStaging");
+        OwnedBuffer inputs = createOwnedBuffer(
+            layout.bytes(), kInputAlignment,
+            vk::BufferUsageFlagBits2::eTransferDst | vk::BufferUsageFlagBits2::eShaderDeviceAddress |
+                vk::BufferUsageFlagBits2::eAccelerationStructureBuildInputReadOnlyKHR,
+            BufferMemory::DeviceLocal, "TriBlasInputs");
+        std::memcpy(staging.mapped + posOffset, recipe.positions.data(), std::span(recipe.positions).size_bytes());
+        std::memcpy(staging.mapped + idxOffset, recipe.triIndices.data(), std::span(recipe.triIndices).size_bytes());
+        for (size_t i = 0; i < recipe.slices.size(); ++i) {
+            if (recipe.slices[i].micromapIndex >= 0 && !recipe.slices[i].ommIndices.empty()) {
+                std::memcpy(staging.mapped + ommIdxOffsets[i], recipe.slices[i].ommIndices.data(),
+                            recipe.slices[i].ommIndices.size());
+            }
+        }
+
+        const size_t count = recipe.slices.size();
+        constexpr vk::DeviceSize kBlasAlign = 256;
+        const vk::BuildAccelerationStructureFlagsKHR buildFlags =
+            vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastTrace |
+            vk::BuildAccelerationStructureFlagBitsKHR::eAllowDataAccess |
+            vk::BuildAccelerationStructureFlagBitsKHR::eAllowCompaction;
+
+        std::vector<vk::AccelerationStructureTrianglesOpacityMicromapEXT> ommGeoms(count);
+        std::vector<vk::AccelerationStructureGeometryKHR> geometries(count);
+        std::vector<vk::AccelerationStructureBuildGeometryInfoKHR> buildInfos(count);
+        std::vector<vk::AccelerationStructureBuildRangeInfoKHR> rangeInfos(count);
+        std::vector<vk::DeviceSize> uncompOffsets(count, 0);
+        std::vector<vk::DeviceSize> uncompSizes(count, 0);
+        vk::DeviceSize totalUncompBytes = 0;
+        vk::DeviceSize maxScratchBytes = 0;
+
+        for (size_t i = 0; i < count; ++i) {
+            const TriBlasPrimSlice& s = recipe.slices[i];
+            vk::AccelerationStructureGeometryTrianglesDataKHR tri{
+                .vertexFormat = vk::Format::eR32G32B32Sfloat,
+                .vertexData = vk::DeviceOrHostAddressConstKHR(inputs.address + posOffset),
+                .vertexStride = sizeof(glm::vec3),
+                .maxVertex = s.maxVertex,
+                .indexType = vk::IndexType::eUint32,
+                .indexData = vk::DeviceOrHostAddressConstKHR(inputs.address + idxOffset +
+                                                             vk::DeviceSize{s.firstTriangle} * 3u * sizeof(uint32_t)),
+            };
+            vk::GeometryFlagsKHR geomFlags = vk::GeometryFlagBitsKHR::eOpaque;
+            if (s.micromapIndex >= 0) {
+                geomFlags = {};
+                ommGeoms[i] = vk::AccelerationStructureTrianglesOpacityMicromapEXT{
+                    .indexType = static_cast<vk::IndexType>(s.ommIndexType),
+                    .indexBuffer = vk::DeviceOrHostAddressConstKHR(inputs.address + ommIdxOffsets[i]),
+                    .indexStride = indexStride(s.ommIndexType),
+                    .baseTriangle = 0,
+                    .usageCountsCount = static_cast<uint32_t>(s.ommTriUsages.size()),
+                    .pUsageCounts = s.ommTriUsages.empty()
+                        ? nullptr
+                        : reinterpret_cast<const vk::MicromapUsageEXT*>(s.ommTriUsages.data()),
+                    .micromap = *model.micromaps[static_cast<size_t>(s.micromapIndex)],
+                };
+                tri.pNext = &ommGeoms[i];
+            }
+            geometries[i] = vk::AccelerationStructureGeometryKHR{
+                .geometryType = vk::GeometryTypeKHR::eTriangles,
+                .geometry = vk::AccelerationStructureGeometryDataKHR(tri),
+                .flags = geomFlags,
+            };
+            buildInfos[i] = vk::AccelerationStructureBuildGeometryInfoKHR{
+                .type = vk::AccelerationStructureTypeKHR::eBottomLevel,
+                .flags = buildFlags,
+                .mode = vk::BuildAccelerationStructureModeKHR::eBuild,
+                .geometryCount = 1,
+                .pGeometries = &geometries[i],
+            };
+            const vk::AccelerationStructureBuildSizesInfoKHR sizes =
+                device.getAccelerationStructureBuildSizesKHR(vk::AccelerationStructureBuildTypeKHR::eDevice,
+                                                             buildInfos[i], s.triangleCount);
+            uncompOffsets[i] = alignUp(totalUncompBytes, kBlasAlign);
+            uncompSizes[i] = sizes.accelerationStructureSize;
+            totalUncompBytes = uncompOffsets[i] + sizes.accelerationStructureSize;
+            maxScratchBytes = std::max(maxScratchBytes, sizes.buildScratchSize);
+            rangeInfos[i] = vk::AccelerationStructureBuildRangeInfoKHR{.primitiveCount = s.triangleCount};
+        }
+
+        OwnedBuffer uncompStorage = createOwnedBuffer(
+            totalUncompBytes, kBlasAlign,
+            vk::BufferUsageFlagBits2::eAccelerationStructureStorageKHR | vk::BufferUsageFlagBits2::eShaderDeviceAddress,
+            BufferMemory::DeviceLocal, "TriBlasUncompacted");
+        OwnedBuffer scratch = createOwnedBuffer(
+            std::max<vk::DeviceSize>(maxScratchBytes, 256), scratchOffsetAlignment,
+            vk::BufferUsageFlagBits2::eStorageBuffer | vk::BufferUsageFlagBits2::eShaderDeviceAddress,
+            BufferMemory::DeviceLocal, "TriBlasScratch");
+
+        std::vector<vk::raii::AccelerationStructureKHR> uncompHandles;
+        uncompHandles.reserve(count);
+        std::vector<vk::AccelerationStructureKHR> rawUncomp(count);
+        for (size_t i = 0; i < count; ++i) {
+            uncompHandles.emplace_back(device, vk::AccelerationStructureCreateInfoKHR{
+                                                   .buffer = *uncompStorage.buffer,
+                                                   .offset = uncompOffsets[i],
+                                                   .size = uncompSizes[i],
+                                                   .type = vk::AccelerationStructureTypeKHR::eBottomLevel,
+                                               });
+            rawUncomp[i] = *uncompHandles.back();
+            buildInfos[i].dstAccelerationStructure = rawUncomp[i];
+            buildInfos[i].scratchData.deviceAddress = scratch.address;
+        }
+
+        vk::raii::QueryPool compactPool(device, vk::QueryPoolCreateInfo{
+                                                    .queryType = vk::QueryType::eAccelerationStructureCompactedSizeKHR,
+                                                    .queryCount = static_cast<uint32_t>(count),
+                                                });
+
+        // Build uncompacted Triangle BLAS sequentially reusing single max-sized scratch, then query compacted sizes
+        submit([&](const vk::raii::CommandBuffer& cmd) {
+            const vk::BufferCopy2 fullCopy{.srcOffset = 0, .dstOffset = 0, .size = layout.bytes()};
+            cmd.copyBuffer2(vk::CopyBufferInfo2{.srcBuffer = *staging.buffer,
+                                                .dstBuffer = *inputs.buffer,
+                                                .regionCount = 1,
+                                                .pRegions = &fullCopy});
+            copyToBuildBarrier(cmd, false);
+            cmd.resetQueryPool(*compactPool, 0, static_cast<uint32_t>(count));
+            for (size_t i = 0; i < count; ++i) {
+                const vk::AccelerationStructureBuildRangeInfoKHR* pRange = &rangeInfos[i];
+                cmd.buildAccelerationStructuresKHR(buildInfos[i], pRange);
+                buildBarrier(cmd, vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
+                             vk::AccessFlagBits2::eAccelerationStructureReadKHR |
+                                 vk::AccessFlagBits2::eAccelerationStructureWriteKHR);
+            }
+            cmd.writeAccelerationStructuresPropertiesKHR(
+                rawUncomp, vk::QueryType::eAccelerationStructureCompactedSizeKHR, *compactPool, 0);
+        });
+
+        const auto [qRes, compactSizes] = compactPool.getResults<vk::DeviceSize>(
+            0, static_cast<uint32_t>(count), count * sizeof(vk::DeviceSize), sizeof(vk::DeviceSize),
+            vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
+        if (qRes != vk::Result::eSuccess) {
+            throw std::runtime_error("failed to read compacted Triangle BLAS sizes");
+        }
+
+        std::vector<vk::DeviceSize> compOffsets(count, 0);
+        vk::DeviceSize totalCompBytes = 0;
+        for (size_t i = 0; i < count; ++i) {
+            compOffsets[i] = alignUp(totalCompBytes, kBlasAlign);
+            totalCompBytes = compOffsets[i] + compactSizes[i];
+        }
+        model.triBlasStorage = createOwnedBuffer(
+            totalCompBytes, kBlasAlign,
+            vk::BufferUsageFlagBits2::eAccelerationStructureStorageKHR | vk::BufferUsageFlagBits2::eShaderDeviceAddress,
+            BufferMemory::DeviceLocal, "TriBlasCompacted");
+        model.triBlasHandles.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            model.triBlasHandles.emplace_back(device, vk::AccelerationStructureCreateInfoKHR{
+                                                          .buffer = *model.triBlasStorage.buffer,
+                                                          .offset = compOffsets[i],
+                                                          .size = compactSizes[i],
+                                                          .type = vk::AccelerationStructureTypeKHR::eBottomLevel,
+                                                      });
+        }
+        submit([&](const vk::raii::CommandBuffer& cmd) {
+            for (size_t i = 0; i < count; ++i) {
+                cmd.copyAccelerationStructureKHR(vk::CopyAccelerationStructureInfoKHR{
+                    .src = rawUncomp[i],
+                    .dst = *model.triBlasHandles[i],
+                    .mode = vk::CopyAccelerationStructureModeKHR::eCompact,
+                });
+            }
+            buildBarrier(cmd,
+                         vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR |
+                             vk::PipelineStageFlagBits2::eComputeShader |
+                             vk::PipelineStageFlagBits2::eRayTracingShaderKHR,
+                         vk::AccessFlagBits2::eAccelerationStructureReadKHR);
+        });
+        for (size_t i = 0; i < count; ++i) {
+            model.triBlasAddresses[recipe.slices[i].primitiveRow] =
+                device.getAccelerationStructureAddressKHR({.accelerationStructure = *model.triBlasHandles[i]});
+        }
+        const double buildMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        logInfo(std::format("model {} static Triangle BLAS (SO-8 V2): {} compacted in {} (from {}) in {:.1f} ms",
+                            modelIdx, count, formatBytes(totalCompBytes), formatBytes(totalUncompBytes), buildMs),
+                "MegaGeometry");
+        model.triRecipe.reset();
+    }
+}
+
 void MegaGeometry::eraseModel(ModelId modelId)
 {
     models.erase(models.begin() + modelId);
@@ -741,6 +1043,7 @@ vk::DeviceSize MegaGeometry::totalBytes() const noexcept
 {
     return std::accumulate(models.begin(), models.end(), vk::DeviceSize{0},
                            [](vk::DeviceSize sum, const ModelStructures& model) {
-                               return sum + model.clas.bytes + model.blas.bytes + model.micromapStorage.bytes;
+                               return sum + model.clas.bytes + model.blas.bytes + model.triBlasStorage.bytes +
+                                   model.micromapStorage.bytes;
                            });
 }

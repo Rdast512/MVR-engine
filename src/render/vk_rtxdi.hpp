@@ -367,7 +367,9 @@ public:
     // writes the slot's constants and prepares DI/GI reservoirs; needsDiInitialCopy allocates a 4th DI reservoir slot
     // for M9.1 unbiased DI stagnancy decorrelation
     void prepareFrame(uint32_t frameSlot, uint32_t frameIndex, bool isGiActive, const glm::vec3& cameraPosition,
-                      uint64_t lastSubmittedFrame, bool needsDiInitialCopy = false);
+                      uint64_t lastSubmittedFrame, bool needsDiInitialCopy = false,
+                      std::optional<ReSTIRDI_LocalLightSamplingMode> samplingModeOverride = std::nullopt,
+                      bool isRegirBiasFixEnabled = false);
     // async compute, heaps bound, the slot's frame root written: light_world (world rows, PDF mip 0), then the PDF
     // mips and the presampling passes the applied local light sampling mode reads. The ray passes see every write
     // through the compute timeline
@@ -417,7 +419,7 @@ public:
     [[nodiscard]] ReSTIRDI_LocalLightSamplingMode getAppliedLocalLightSamplingMode() const noexcept
     {
         return isDirectReferenceApplied() ? ReSTIRDI_LocalLightSamplingMode::Power_RIS
-                                          : appliedSettings.localLightSamplingMode;
+                                          : appliedSamplingModeOverride.value_or(appliedSettings.localLightSamplingMode);
     }
     [[nodiscard]] bool hasAppliedBrdfSamples() const noexcept
     {
@@ -546,6 +548,7 @@ private:
     DirectMode appliedDirectMode = kDefaultDirectMode;
     DirectResamplingMode appliedDirectResampling = kDefaultDirectResamplingMode;
     Settings appliedSettings;
+    std::optional<ReSTIRDI_LocalLightSamplingMode> appliedSamplingModeOverride;
     bool isGiReuseApplied = false;
     bool isGiDuplicationMapApplied = false;
     GiSettings appliedGiSettings;
@@ -584,6 +587,7 @@ private:
     vk::raii::QueryPool lightPrepTimestamps = nullptr;
     float lightPrepTimestampPeriodNs = 0.0f;
     std::array<bool, MAX_FRAMES_IN_FLIGHT> isLightPrepTimed{};
+    std::array<bool, MAX_FRAMES_IN_FLIGHT> isLightPrepSkipped{};
     std::array<std::array<float, kLightPrepHistorySize>, 3> lightPrepHistories{};
     uint64_t lastLightPrepStartTick = 0;
     uint64_t lastLightPrepEndTick = 0;

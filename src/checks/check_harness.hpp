@@ -77,7 +77,7 @@ public:
     [[nodiscard]] bool isJitterEnabledByDefault() const noexcept;
     // check scene > ENGINE_MODEL > bench model > defaultModel
     [[nodiscard]] std::filesystem::path chooseStartupModel(const std::optional<std::filesystem::path>& engineModel,
-                                                           const std::filesystem::path& defaultModel) const;
+                                                           const std::filesystem::path& defaultModel);
 
     // after the renderer exists, before its swapchain resources: startup pose and sun, ENGINE_CONFIG, check passes,
     // frame hook. The returned request carries the bench's instance field

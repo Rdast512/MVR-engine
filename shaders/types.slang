@@ -433,6 +433,48 @@ public struct GpuTriangleLight
 public static const uint kTriangleLightFlagDoubleSided = 1u << 0;
 public static const uint kTriangleLightFlagMirrored = 1u << 1;
 
+// M9F.1 physical light fixture (64 B); matches GpuLightFixture in src/core/types.hpp
+public static const uint kLightFixtureFlagPunctual = 1u << 0;
+
+public struct GpuLightFixture
+{
+    public float4 boundingSphere; // xyz = world center, w = radius
+    public float4 normalCone;     // xyz = mean normal, w = cosHalfAngle (-1 = omni)
+    public uint firstLightIndex;  // contiguous start in worldLights [0, localLightCount)
+    public uint lightCount;
+    public uint cdfOffset;        // start offset into lightFixtureCdf
+    public float totalFlux;       // sum of lightPower over [firstLightIndex, +lightCount)
+    public uint flags;            // kLightFixtureFlag*
+    public uint pad0;
+    public uint pad1;
+    public uint pad2;
+};
+
+// M9F.1 header at offset 0 of dominantLightGrid (32 B); matches src/core/types.hpp
+public struct GpuDominantCascadeHeader
+{
+    public float3 fineOrigin;
+    public float fineCellSize;
+    public float3 coarseOrigin;
+    public float coarseCellSize;
+};
+
+// M9F.2 NEE-AT visibility-guided fixture distribution per cascade cell (256 B); matches src/core/types.hpp
+public static const uint kNeeAtSlotsPerCell = 32u;
+public static const uint kNeeAtFeedbackBuckets = 8u;
+
+public struct GpuNeeAtCell
+{
+    public uint fixtureIds[kNeeAtSlotsPerCell];
+    public float cdf[kNeeAtSlotsPerCell];
+};
+
+public struct GpuNeeAtCellState
+{
+    public uint fixtureIds[kNeeAtSlotsPerCell];
+    public float emaVis[kNeeAtSlotsPerCell];
+};
+
 public struct GpuUvTransform
 {
     public float2 offset;
@@ -602,20 +644,40 @@ public struct LightWorldPushData
 public struct DominantLightsPushData
 {
     public uint64_t frameRoot;
-    public uint64_t candidates; // uint[256] brightest local light indices
-    public uint64_t grid;       // uint4[16*9*16] top-4 dominant local light indices per frustum cluster
-    public uint dominantCount;  // 1..4
-    public uint pad0;
+    public uint64_t grid; // GpuDominantCascadeHeader (32 B) + uint4[kDominantClusterCount]
+    public float3 fineOrigin;
+    public float fineCellSize;
+    public float3 coarseOrigin;
+    public float coarseCellSize;
+    public uint dominantCount; // 1..4
+    public uint fixtureCount;
 };
 
-// M9.3 frustum cluster grid constants (matches src/render/game_mode.hpp)
+// 96 B, matches src/render/push_data.hpp: passes/light_nee_at.slang (M9F.2)
+public struct NeeAtPushData
+{
+    public uint64_t frameRoot;
+    public uint64_t prevState;
+    public uint64_t curState;
+    public uint64_t curCells;
+    public uint64_t prevFeedback;
+    public uint64_t prevVisCounters;
+    public uint64_t curFeedback;
+    public uint64_t curVisCounters;
+    public int3 fineShift;
+    public uint isHistoryReset;
+    public int3 coarseShift;
+    public uint dominantCount;
+};
+
+// M9F.1 world-space 2-level dominant cascade constants (matches src/render/game_mode.hpp)
 public static const uint kDominantGridX = 16u;
-public static const uint kDominantGridY = 9u;
+public static const uint kDominantGridY = 8u;
 public static const uint kDominantGridZ = 16u;
-public static const uint kDominantClusterCount = 2304u;
-public static const uint kDominantCandidateCount = 512u;
-public static const float kDominantMinDepth = 0.25;
-public static const float kDominantMaxDepth = 256.0;
+public static const uint kDominantLevelCellCount = 2048u;
+public static const uint kDominantCascadeLevels = 2u;
+public static const uint kDominantClusterCount = 4096u;
+public static const uint kDominantCascadeHeaderBytes = 32u;
 
 // M9 GameFlag bits (matches GameFlag in src/render/game_mode.hpp)
 public static const uint kGameFlagStbn = 1u << 0;
@@ -628,6 +690,15 @@ public static const uint kGameFlagPathRoughnessReg = 1u << 6;
 public static const uint kGameFlagSharcGlossyBounce2 = 1u << 7;
 public static const uint kGameFlagSharcAntiLeak = 1u << 8;
 public static const uint kGameFlagPsr = 1u << 9;
+public static const uint kGameFlagSecondaryDominant = 1u << 10;
+public static const uint kGameFlagNeeAt = 1u << 11;
+public static const uint kGameFlagSecondaryDiffuseOnly = 1u << 12;
+public static const uint kGameFlagEarlyCacheDiffuse = 1u << 13;
+public static const uint kGameFlagFastSecondaryHit = 1u << 14;
+public static const uint kGameFlagCheckerboardIndirect = 1u << 15;
+public static const uint kGameFlagEmissiveFixtureProxy = 1u << 16;
+public static const uint kGameFlagEmissiveCullFaint = 1u << 17;
+public static const uint kGameFlagPreDenoiserSoftClamp = 1u << 18;
 
 // 28 B, matches src/render/push_data.hpp: reduces up to 4 square power-of-two mips per dispatch
 public struct LightPdfMipsPushData
@@ -803,6 +874,7 @@ public struct GpuRayInstance
 {
     public uint nodeInstanceIndex; // row in GpuFrameRoot.nodeInstances
     public uint primitiveRow;      // row in GpuFrameRoot.primitives
+    public uint firstTriangle;     // M9F SO-8 (V2): start offset in GpuFrameRoot.triToMeshlet (0 when CLAS)
 };
 
 // high bit of rayInstanceLights[rayInstance]: sparse remap offset into rayInstanceLights tail (m8 I14 F27)
@@ -895,7 +967,16 @@ public struct GpuFrameRoot
     public uint64_t sharcConstants;    // GpuSharcConstants of this frame slot (M8.4); 0 when SHaRC is inactive
     public uint gameFlags;             // kGameFlag* (M9 Game Mode)
     public uint gameParams;            // packed M9 scalar params (domCount|bounces|roughFloor|diDecorr|psrThresh)
-    public uint64_t dominantLightGrid; // uint4[kDominantClusterCount] 3D frustum cluster top-4 dominant local lights
+    public uint64_t dominantLightGrid; // GpuDominantCascadeHeader (32 B) + uint4[kDominantClusterCount]
+    public uint64_t lightFixtures;     // GpuLightFixture[lightFixtureCount] (M9F.1)
+    public uint64_t lightFixtureIds;   // uint[localLightCount] worldLights index -> fixture ID
+    public uint64_t lightFixtureCdf;   // float[localLightCount] unnormalized per-fixture inclusive flux CDF
+    public uint64_t neeAtCells;        // GpuNeeAtCell[kDominantClusterCount] (M9F.2)
+    public uint64_t neeAtFeedback;     // uint[kDominantClusterCount * kNeeAtFeedbackBuckets]
+    public uint64_t neeAtVisCounters;  // uint[kDominantClusterCount * kNeeAtSlotsPerCell]
+    public uint lightFixtureCount;
+    public uint gameParams2;           // M9F Phase D packed scalar params (maxSpecRough | preDenoiserSoftClamp)
+    public uint64_t triToMeshlet;      // M9F SO-8 (V2): uint[] (meshletRow << 8 | localTri) when Triangle BLAS active
 };
 
 // GpuFrameRoot.glassFlags, matches GlassFlag in src/core/types.hpp

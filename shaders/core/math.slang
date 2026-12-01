@@ -118,6 +118,33 @@ public float3 unpackOct16OrZero(uint packed)
     return packed == kPackedOctZero ? float3(0.0, 0.0, 0.0) : unpackOct16(packed);
 }
 
+// M9F SO-7: 2D CTA workgroup tile swizzling (8-tile-wide vertical strips) for better BVH & texture L2 locality.
+// Bijective over [0, numGroups.x) x [0, numGroups.y); bit-identical output, zero extra push constants.
+public uint2 swizzleTile2D(uint2 groupId, uint2 numGroups, uint2 threadId, uint tileSize)
+{
+    static const uint kStripWidth = 8u;
+    const uint linear = groupId.y * numGroups.x + groupId.x;
+    const uint fullStripCols = (numGroups.x / kStripWidth) * kStripWidth;
+    const uint fullStripGroups = fullStripCols * numGroups.y;
+    uint2 tile;
+    if (linear < fullStripGroups)
+    {
+        const uint stripSize = kStripWidth * numGroups.y;
+        const uint stripIdx = linear / stripSize;
+        const uint inStrip = linear - stripIdx * stripSize;
+        tile.x = stripIdx * kStripWidth + (inStrip % kStripWidth);
+        tile.y = inStrip / kStripWidth;
+    }
+    else
+    {
+        const uint rem = linear - fullStripGroups;
+        const uint remWidth = max(numGroups.x - fullStripCols, 1u);
+        tile.x = fullStripCols + (rem % remWidth);
+        tile.y = rem / remWidth;
+    }
+    return tile * tileSize + threadId;
+}
+
 // octahedral snorm15x2 in bits [0..14] / [15..29], bit 30 = negative handedness, bit 31 = valid (0 = absent)
 public float4 unpackTangent32(uint packed)
 {

@@ -129,9 +129,19 @@ struct PrimitiveDraw
     uint32_t firstEmissiveTriangle = 0;
     uint32_t emissiveTriangleCount = 0;
     bool hasEmissiveFilter = false;
+    // M9F.1: physical emissive fixture clusters (catalog-absolute rows of GeometryStore::emissiveFixtures)
+    uint32_t firstEmissiveFixture = 0;
+    uint32_t emissiveFixtureCount = 0;
     // model-relative offsets into AssetBuffer::UvFloat when half2 precision is insufficient; kNoneIndex = half2
     uint32_t uv0FloatOffset = kNoneIndex;
     uint32_t uv1FloatOffset = kNoneIndex;
+};
+
+// M9F.1: one connected/bounded physical emissive fixture within a primitive (indexes GeometryStore::emissiveFixtureTriangles)
+struct EmissiveFixtureDesc
+{
+    uint32_t firstTriangle = 0;
+    uint32_t triangleCount = 0;
 };
 
 namespace NodeFlag
@@ -787,6 +797,78 @@ static_assert(offsetof(GpuTriangleLight, flags) == 36);
 static_assert(offsetof(GpuTriangleLight, type) == offsetof(GpuLight, type));
 static_assert(offsetof(GpuTriangleLight, radiance) == 48);
 
+// GpuLightFixture::flags; mirrored in shaders/types.slang kLightFixtureFlag*
+namespace GpuLightFixtureFlag
+{
+    inline constexpr uint32_t Punctual = 1u << 0;
+} // namespace GpuLightFixtureFlag
+
+// M9F.1 physical light fixture (one punctual light or one connected/bounded emissive mesh cluster);
+// world-space boundingSphere and totalFlux are updated on async compute after light_world
+struct GpuLightFixture
+{
+    // world-space bounding sphere: xyz = center, w = radius
+    glm::vec4 boundingSphere{0.0f};
+    // reserved for future normal-cone culling (xyz = mean normal, w = cosHalfAngle; -1 = omnidirectional)
+    glm::vec4 normalCone{0.0f, 0.0f, 0.0f, -1.0f};
+    // contiguous range in worldLights [firstLightIndex, firstLightIndex + lightCount)
+    uint32_t firstLightIndex = 0;
+    uint32_t lightCount = 0;
+    // start offset into lightFixtureCdf (equals firstLightIndex)
+    uint32_t cdfOffset = 0;
+    // total emitted flux across [firstLightIndex, firstLightIndex + lightCount)
+    float totalFlux = 0.0f;
+    uint32_t flags = 0;
+    uint32_t pad0 = 0;
+    uint32_t pad1 = 0;
+    uint32_t pad2 = 0;
+};
+static_assert(sizeof(GpuLightFixture) == 64);
+static_assert(offsetof(GpuLightFixture, boundingSphere) == 0);
+static_assert(offsetof(GpuLightFixture, normalCone) == 16);
+static_assert(offsetof(GpuLightFixture, firstLightIndex) == 32);
+static_assert(offsetof(GpuLightFixture, lightCount) == 36);
+static_assert(offsetof(GpuLightFixture, cdfOffset) == 40);
+static_assert(offsetof(GpuLightFixture, totalFlux) == 44);
+static_assert(offsetof(GpuLightFixture, flags) == 48);
+
+// M9F.1 header at offset 0 of dominantLightGrid, followed immediately by uint4[kDominantClusterCount]
+struct GpuDominantCascadeHeader
+{
+    glm::vec3 fineOrigin{0.0f};
+    float fineCellSize = 1.5f;
+    glm::vec3 coarseOrigin{0.0f};
+    float coarseCellSize = 6.0f;
+};
+static_assert(sizeof(GpuDominantCascadeHeader) == 32);
+static_assert(offsetof(GpuDominantCascadeHeader, fineOrigin) == 0);
+static_assert(offsetof(GpuDominantCascadeHeader, fineCellSize) == 12);
+static_assert(offsetof(GpuDominantCascadeHeader, coarseOrigin) == 16);
+static_assert(offsetof(GpuDominantCascadeHeader, coarseCellSize) == 28);
+
+// M9F.2 NEE-AT per-cascade-cell visibility-guided fixture sampling distribution (256 B/cell -> 1 MiB/slot)
+inline constexpr uint32_t kNeeAtSlotsPerCell = 32;
+inline constexpr uint32_t kNeeAtFeedbackBuckets = 8;
+
+struct GpuNeeAtCell
+{
+    std::array<uint32_t, kNeeAtSlotsPerCell> fixtureIds{};
+    std::array<float, kNeeAtSlotsPerCell> cdf{};
+};
+static_assert(sizeof(GpuNeeAtCell) == 256);
+static_assert(offsetof(GpuNeeAtCell, fixtureIds) == 0);
+static_assert(offsetof(GpuNeeAtCell, cdf) == 128);
+
+// M9F.2 persistent EMA visibility state per cascade cell (read/written only by light_nee_at)
+struct GpuNeeAtCellState
+{
+    std::array<uint32_t, kNeeAtSlotsPerCell> fixtureIds{};
+    std::array<float, kNeeAtSlotsPerCell> emaVis{};
+};
+static_assert(sizeof(GpuNeeAtCellState) == 256);
+static_assert(offsetof(GpuNeeAtCellState, fixtureIds) == 0);
+static_assert(offsetof(GpuNeeAtCellState, emaVis) == 128);
+
 namespace GpuTriangleLightFlag
 {
     // the material is double-sided: both faces emit
@@ -1133,9 +1215,12 @@ struct GpuRayInstance
     uint32_t nodeInstanceIndex = 0;
     // row in GpuFrameRoot::primitives
     uint32_t primitiveRow = 0;
+    // M9F SO-8 (V2): first entry in GpuFrameRoot::triToMeshlet for this primitive's triangles (0 when CLAS)
+    uint32_t firstTriangle = 0;
 };
-static_assert(sizeof(GpuRayInstance) == 8);
+static_assert(sizeof(GpuRayInstance) == 12);
 static_assert(offsetof(GpuRayInstance, nodeInstanceIndex) == 0);
+static_assert(offsetof(GpuRayInstance, firstTriangle) == 8);
 
 // per ray instance and scene layout, parallel to GpuRayInstance: what the PTLAS instance write needs beyond the
 // node instance (RayTracingScene)
@@ -1259,13 +1344,37 @@ struct GpuFrameRoot
     // M9 Game Mode flags (GameFlag) and packed scalar parameters (packGameParams)
     uint32_t gameFlags = 0;
     uint32_t gameParams = 0;
-    // M9.3 uint4[kDominantClusterCount] 3D frustum cluster top-4 dominant local light indices; 0 when off
+    // M9.3 / M9F.1: GpuDominantCascadeHeader (32 B) + uint4[kDominantClusterCount] top-4 dominant fixture IDs; 0 when off
     vk::DeviceAddress dominantLightGrid = 0;
+    // M9F.1: GpuLightFixture[lightFixtureCount] (world-space bounds + flux updated on async compute); 0 when off
+    vk::DeviceAddress lightFixtures = 0;
+    // M9F.1: uint32_t[localLightCount] mapping worldLights index -> fixture ID; 0 when off
+    vk::DeviceAddress lightFixtureIds = 0;
+    // M9F.1: float[localLightCount] unnormalized per-fixture inclusive flux prefix sum; 0 when off
+    vk::DeviceAddress lightFixtureCdf = 0;
+    // M9F.2: NEE-AT per-cascade-cell guided fixture distributions & atomic visibility feedback; 0 when off
+    vk::DeviceAddress neeAtCells = 0;
+    vk::DeviceAddress neeAtFeedback = 0;
+    vk::DeviceAddress neeAtVisCounters = 0;
+    uint32_t lightFixtureCount = 0;
+    // M9F Phase D packed scalar params (maxSpecTraceRoughness | preDenoiserSoftClamp)
+    uint32_t gameParams2 = 0;
+    // M9F SO-8 (V2): uint32_t[] per-triangle (meshletRow << 8 | localTri) when static Triangle BLAS is active; 0 when CLAS
+    vk::DeviceAddress triToMeshlet = 0;
 };
-static_assert(sizeof(GpuFrameRoot) == 272);
+static_assert(sizeof(GpuFrameRoot) == 336);
 static_assert(offsetof(GpuFrameRoot, gameFlags) == 256);
 static_assert(offsetof(GpuFrameRoot, gameParams) == 260);
 static_assert(offsetof(GpuFrameRoot, dominantLightGrid) == 264);
+static_assert(offsetof(GpuFrameRoot, lightFixtures) == 272);
+static_assert(offsetof(GpuFrameRoot, lightFixtureIds) == 280);
+static_assert(offsetof(GpuFrameRoot, lightFixtureCdf) == 288);
+static_assert(offsetof(GpuFrameRoot, neeAtCells) == 296);
+static_assert(offsetof(GpuFrameRoot, neeAtFeedback) == 304);
+static_assert(offsetof(GpuFrameRoot, neeAtVisCounters) == 312);
+static_assert(offsetof(GpuFrameRoot, lightFixtureCount) == 320);
+static_assert(offsetof(GpuFrameRoot, gameParams2) == 324);
+static_assert(offsetof(GpuFrameRoot, triToMeshlet) == 328);
 static_assert(offsetof(GpuFrameRoot, sharcConstants) == 248);
 static_assert(offsetof(GpuFrameRoot, preDenoiserClamp) == 240);
 static_assert(offsetof(GpuFrameRoot, glassFlags) == 224);

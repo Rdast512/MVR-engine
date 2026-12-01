@@ -116,8 +116,10 @@ public:
     // isSceneChanged: true when camera, sun, light set, dynamic entities or layout changed (restarts NP2 countdown); an
     // indirect-mode switch does not, since NRC's training target is the same in both NRC modes.
     // maxIdleTrainingFrames: optional cap (>0) used by Game Mode steady-quiet without mutating settings.
+    // isHardCut: true on camera cut / light-set change / scene layout change (M9F.4 3-state motion-aware cadence:
+    // 2 iters on cut, 1 iter on smooth motion, 0 iters when static settled).
     void prepareFrame(uint32_t frameSlot, const BoundingBox& sceneBounds, bool isPaused, bool isSceneChanged,
-                      uint32_t maxIdleTrainingFrames = 0);
+                      uint32_t maxIdleTrainingFrames = 0, bool isHardCut = false);
     [[nodiscard]] bool hasNewBounds(const BoundingBox& sceneBounds) const noexcept;
     // the slot is not in flight: counts the frames whose resolve saw a diverged cache, then clears the slot's counts
     [[nodiscard]] bool isNetworkDiverged(uint32_t frameSlot);
@@ -207,6 +209,7 @@ private:
     bool wasPaused = true;
     bool lastIsTrainingEnabled = true;
     uint32_t lastTrainingIterations = 1;
+    uint32_t activeTrainingIterations = 1;
     uint32_t lastIdleTrainingFrames = 0;
     // consecutive frames whose resolve saw a diverged cache
     uint32_t divergedFrames = 0;

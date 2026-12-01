@@ -15,7 +15,7 @@ using test::check;
 
 namespace
 {
-    constexpr uint32_t kResultRows = 4;
+    constexpr uint32_t kResultRows = 5;
     constexpr float kTolerance = 1e-4f;
     constexpr float kMinRelFloor = 1e-6f;
     constexpr double kPi = 3.14159265358979323846;
@@ -55,14 +55,14 @@ namespace
     };
     static_assert(sizeof(ObjectRow) == 160);
 
-    // minimal frame root mirror: only instances @ offset 8 is read by toWorldLight
+    // full-size frame root stub (matches sizeof(GpuFrameRoot) == 336 with slack): toWorldLight reads frameRoot[0] by value
     struct FrameRootStub
     {
         VkDeviceAddress camera;
         VkDeviceAddress instances;
-        std::array<uint8_t, 192 - 16> rest;
+        std::array<uint8_t, 512 - 16> rest;
     };
-    static_assert(sizeof(FrameRootStub) == 192);
+    static_assert(sizeof(FrameRootStub) >= 336);
     static_assert(offsetof(FrameRootStub, instances) == 8);
 
     // scalar layout: must match LightCase in tests/shaders/lights_numbers.slang
@@ -104,6 +104,7 @@ namespace
         float expectedRange = 0.0f;
         float expectedIntensity = 0.0f;
         float expectedInnerCone = 0.0f;
+        float expectedOuterCone = 0.0f;
     };
 
     constexpr Vec3 kOrigin{0.0f, 0.0f, 0.0f};
@@ -280,6 +281,7 @@ namespace
             tc.expectedRange = 6.0f;
             tc.expectedIntensity = 8.0f;
             tc.expectedInnerCone = inner;
+            tc.expectedOuterCone = outer;
             cases.push_back(tc);
         }
         {
@@ -300,6 +302,7 @@ namespace
             tc.expectedRange = 0.0f;
             tc.expectedIntensity = 4.0f;
             tc.expectedInnerCone = 0.0f;
+            tc.expectedOuterCone = static_cast<float>(kPi / 4.0);
             cases.push_back(tc);
         }
         {
@@ -318,6 +321,7 @@ namespace
             tc.expectedRange = 0.0f;
             tc.expectedIntensity = 5.0f;
             tc.expectedInnerCone = 0.0f;
+            tc.expectedOuterCone = static_cast<float>(kPi / 4.0);
             cases.push_back(tc);
         }
         return cases;
@@ -344,7 +348,7 @@ namespace
     }
 
     void verify(const TestCase& testCase, const float* radiance, const float* lAndCone, const float* worldPosRange,
-                const float* worldDirIntensity)
+                const float* worldDirIntensity, const float* extra)
     {
         std::printf("  %s: radiance (%.5f %.5f %.5f) distance %g, l (%.4f %.4f %.4f)\n", testCase.name, radiance[0],
                     radiance[1], radiance[2], radiance[3], lAndCone[0], lAndCone[1], lAndCone[2]);
@@ -363,7 +367,8 @@ namespace
             check(isCloseVec(worldDirIntensity, testCase.expectedWorldDir), "  world direction is unit transformed");
             check(isClose(worldPosRange[3], testCase.expectedRange), "  range is not scaled");
             check(isClose(worldDirIntensity[3], testCase.expectedIntensity), "  intensity is not scaled");
-            check(isClose(lAndCone[3], testCase.expectedInnerCone), "  cone angle is not scaled");
+            check(isClose(lAndCone[3], testCase.expectedInnerCone), "  inner cone angle is not scaled");
+            check(isClose(extra[0], testCase.expectedOuterCone), "  outer cone angle is not scaled");
         }
     }
 } // namespace
@@ -413,7 +418,7 @@ int main()
         VkCommandBuffer cmd = vulkan.beginCommands();
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-        vkCmdDispatch(cmd, 1, 1, 1);
+        vkCmdDispatch(cmd, (caseCount + 63u) / 64u, 1, 1);
         VkMemoryBarrier hostBarrier{};
         hostBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         hostBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -426,7 +431,7 @@ int main()
         const auto* rows = static_cast<const float*>(results.mapped);
         for (uint32_t i = 0; i < caseCount; ++i) {
             const float* row = rows + i * kResultRows * 4;
-            verify(cases[i], row, row + 4, row + 8, row + 12);
+            verify(cases[i], row, row + 4, row + 8, row + 12, row + 16);
         }
         test::destroyHostBuffer(vulkan, inputs);
         test::destroyHostBuffer(vulkan, results);

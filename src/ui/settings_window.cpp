@@ -158,6 +158,10 @@ namespace
         "Game: Pure Vulkan (SHaRC)",
         "Game: ReSTIR (DI + GI)",
         "Game: Cleanest Ultra",
+        "Game: Clean Motion (Full)",
+        "Game: Smooth Quality",
+        "Game: High FPS",
+        "Game: Competitive (Pure Vulkan)",
         "NVIDIA Fast",
         "NVIDIA Medium",
         "NVIDIA Unbiased",
@@ -257,6 +261,18 @@ void SettingsWindow::drawCompareWith()
     case CompareEntry::GameCleanestUltra:
         comparison = pipelinePresetConfig(PipelinePreset::GameCleanestUltra);
         break;
+    case CompareEntry::GameCleanMotion:
+        comparison = pipelinePresetConfig(PipelinePreset::GameCleanMotion);
+        break;
+    case CompareEntry::GameSmoothQuality:
+        comparison = pipelinePresetConfig(PipelinePreset::GameSmoothQuality);
+        break;
+    case CompareEntry::GameHighFps:
+        comparison = pipelinePresetConfig(PipelinePreset::GameHighFps);
+        break;
+    case CompareEntry::GameCompetitive:
+        comparison = pipelinePresetConfig(PipelinePreset::GameCompetitive);
+        break;
     case CompareEntry::NvidiaFast:
         comparison = nvidiaConfig(Preset::Fast);
         break;
@@ -299,7 +315,9 @@ PipelinePreset SettingsWindow::currentPipelinePreset() const
     for (const PipelinePreset preset :
          {PipelinePreset::EngineTargetRis, PipelinePreset::EngineTargetTemporal, PipelinePreset::RtxptAnalog,
           PipelinePreset::RtxdiAnalog, PipelinePreset::RtxgiAnalog, PipelinePreset::GameBalancedNrc,
-          PipelinePreset::GamePureVulkanSharc, PipelinePreset::GameRestir, PipelinePreset::GameCleanestUltra}) {
+          PipelinePreset::GamePureVulkanSharc, PipelinePreset::GameRestir, PipelinePreset::GameCleanestUltra,
+          PipelinePreset::GameCleanMotion, PipelinePreset::GameSmoothQuality, PipelinePreset::GameHighFps,
+          PipelinePreset::GameCompetitive}) {
         const LabConfig target = pipelinePresetConfig(preset);
         const bool isGamePreset = isGameModePreset(preset);
         if (current.directMode == target.directMode && current.directResampling == target.directResampling &&
@@ -410,14 +428,32 @@ void SettingsWindow::drawGameMode()
            "filters high-frequency anti-correlated error cleanly instead of blotchy low-frequency boiling.");
 
     beginRow({"game.dominantLights"});
-    sliderU32("Cluster dominant lights", gm.dominantLocalLights, 0, kDominantMaxLights);
-    endRow("M9.3: per-cluster (16x9x16) deterministic top-K local lights shaded with 1 exact shadow ray each and "
-           "excluded from RIS/ReSTIR DI. Eliminates flickering pops from nearby dominant sconces/lamps.");
+    sliderU32("Cascade dominant fixtures", gm.dominantLocalLights, 0, kDominantMaxLights);
+    endRow("M9F.1: world-space 2-level snapped cascade (16x8x16 @ 1.5 m & 6.0 m) deterministic top-K physical light "
+           "fixtures shaded with 1 exact shadow ray each and excluded from RIS/ReSTIR DI.");
+
+    beginRow({"game.secondaryDominant"});
+    ImGui::Checkbox("Secondary-bounce dominant-2 fixtures", &gm.isSecondaryDominantEnabled);
+    endRow("M9F.1: evaluates the top-2 dominant physical fixtures deterministically at bounce-1 indirect hits inside "
+           "the world-space cascade (excluding them from bounce-1 RIS).");
 
     beginRow({"game.regirBiasFix"});
     ImGui::Checkbox("ReGIR BRDF bias fix", &gm.isRegirBiasFixEnabled);
-    endRow("M9.3: disables mismatched global-PDF BRDF candidates under ReGIR_RIS to remove the +4.7% wall-sconce bias "
-           "(C-F1-4) with zero vendor SDK edits.");
+    endRow("M9.3: evaluates the exact ReGIR cell source PDF for BRDF candidates (C-F1-4) to remove the +4.7% "
+           "wall-sconce bias with zero vendor SDK edits.");
+
+    beginRow({"game.lightSampling"});
+    if (ImGui::BeginCombo("Tail light sampling", gameLightSamplingModeLabel(gm.lightSampling))) {
+        for (size_t i = 0; i < kGameLightSamplingModeCount; ++i) {
+            const auto mode = static_cast<GameLightSamplingMode>(i);
+            if (ImGui::Selectable(gameLightSamplingModeLabel(mode), mode == gm.lightSampling)) {
+                gm.lightSampling = mode;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    endRow("M9F.2: overrides local-light tail sampling mode (Default follows DI setting; Power RIS; ReGIR Fixed; "
+           "NEE-AT Visibility-Guided 80/20 mixture).");
 
     const bool isRestirDi = renderer.getRtxdi().directMode == DirectMode::RestirDi;
     ImGui::BeginDisabled(!isRestirDi);
@@ -488,6 +524,59 @@ void SettingsWindow::drawGameMode()
     ImGui::Checkbox("NRC steady-quiet cap (128f)", &gm.isNrcSteadyQuietEnabled);
     endRow("M9.4: caps NRC idle training countdown to 128 frames with LR annealing so still scenes converge to zero "
            "weight jitter (does not mutate the NRC idle training slider).");
+
+    ImGui::SeparatorText("Stability & Perf Compromises (M9F)");
+
+    beginRow({"game.secondaryDiffuseOnly"});
+    ImGui::Checkbox("C2: Diffuse-only secondary NEE", &gm.isSecondaryDiffuseOnly);
+    endRow("M9F C2: evaluates bounce >= 1 local/infinite NEE with pure Lambert diffuse (skips glossy specular NEE on "
+           "secondary vertices to cut indirect fireflies and ALU).");
+
+    beginRow({"game.emissiveTailMode"});
+    comboEnum("C3: Distant emissive tail", gm.emissiveTailMode,
+              std::array{"Full", "Fixture Proxy", "Cull Faint"},
+              std::array{GameEmissiveTailMode::Full, GameEmissiveTailMode::FixtureProxy,
+                         GameEmissiveTailMode::CullFaint});
+    endRow("M9F C3: Fixture Proxy skips per-triangle CDF search on distant multi-triangle fixtures (> 8 m); Cull Faint "
+           "also drops tail fixtures below 1% of cell peak weight in NEE-AT.");
+
+    beginRow({"game.maxSpecTraceRoughness"});
+    sliderFloat("C4: Max specular trace roughness", gm.maxSpecTraceRoughness, 0.15f, 1.0f, "%.2f");
+    endRow("M9F C4: skips the separate Split-Lobe specular bounce above this roughness threshold (1.0 = full).");
+
+    beginRow({"game.earlyCacheDiffuse"});
+    ImGui::Checkbox("C5: Early cache diffuse termination", &gm.isEarlyCacheDiffuseEnabled);
+    endRow("M9F C5: on matte primary surfaces (roughness > 0.65), relaxes SHaRC voxel query distance and caps NRC "
+           "bounce-1 NEE to terminate earlier into the converged radiance cache.");
+
+    beginRow({"game.fastSecondaryHit"});
+    ImGui::Checkbox("C6: Fast secondary hit decode", &gm.isFastSecondaryHitEnabled);
+    endRow("M9F C6 / SO-5: skips tangent fetch and normal-map decode on bounce >= 1 hits and biases texture mip by "
+           "+2.0.");
+
+    beginRow({"game.glassMode"});
+    comboEnum("C7: Glass tier", gm.glassMode, std::array{"Full", "Fast", "Minimal"},
+              std::array{GameGlassMode::Full, GameGlassMode::Fast, GameGlassMode::Minimal});
+    endRow("M9F C7: Fast caps glass to <= 2 layers with Lambert X2 shading; Minimal caps to 1 layer and skips "
+           "shadow-ray glass transmittance.");
+
+    beginRow({"game.preDenoiserSoftClamp"});
+    sliderFloat("C8: Pre-denoiser soft clamp", gm.preDenoiserSoftClamp, 0.0f, 10.0f, "%.1f");
+    endRow("M9F C8: smooth soft-knee clamp of indirect radiance against 5-tap spatial median in combine.slang "
+           "(0 = off; emissive and direct untouched).");
+
+    ImGui::BeginDisabled(!isRawPt);
+    beginRow({"game.indirectResolution"});
+    comboEnum("C9: Indirect trace resolution", gm.indirectResolution, std::array{"Full", "Checkerboard"},
+              std::array{GameIndirectResolution::Full, GameIndirectResolution::Checkerboard});
+    endRow("M9F C9: traces bounce-1 indirect on alternating checkerboard pixels and fills skipped pixels with a "
+           "4-neighbor depth+normal bilateral tap in combine.slang.");
+    ImGui::EndDisabled();
+
+    beginRow({"game.staticTriangleBlas"});
+    ImGui::Checkbox("SO-8 (V2): Static Triangle BLAS", &gm.isStaticTriangleBlasEnabled);
+    endRow("M9F SO-8: lazily builds compacted PREFER_FAST_TRACE KHR Triangle BLAS alongside Mega Geometry CLAS for "
+           "static meshes (reuses OMMs and exact tri->meshlet mapping).");
 
     ImGui::PopItemWidth();
     endNode();

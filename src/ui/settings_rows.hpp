@@ -20,22 +20,33 @@ namespace settingsRows
     // Pipeline toggles (spec/m8/m8_3_pipeline_toggles.md §6.2)
     inline constexpr std::array<SettingsRow, 3> kPipeline{
         {{"frame.directMode"}, {"frame.indirectBounce"}, {"frame.radianceCache"}}};
-    // M9 Game Mode quality & stability controls (spec/m9/README.md §4 M9.6)
-    inline constexpr std::array<SettingsRow, 15> kGameMode{{{"game.stbn"},
+    // M9 Game Mode quality & stability controls (spec/m9/README.md §4 M9.6, spec/m9/m9_followup.md)
+    inline constexpr std::array<SettingsRow, 26> kGameMode{{{"game.stbn"},
                                                             {"game.diDecorrelation"},
                                                             {"game.diDecorrelationFactor"},
                                                             {"game.preExposure"},
                                                             {"game.psr"},
                                                             {"game.psrRoughnessThreshold"},
                                                             {"game.dominantLights"},
+                                                            {"game.secondaryDominant"},
                                                             {"game.regirBiasFix"},
+                                                            {"game.lightSampling"},
                                                             {"game.indirectSplit"},
                                                             {"game.indirectBounces"},
                                                             {"game.pathRoughnessReg"},
                                                             {"game.pathRoughnessFloor"},
                                                             {"game.sharcGlossyBounce2"},
                                                             {"game.sharcAntiLeak"},
-                                                            {"game.nrcSteadyQuiet"}}};
+                                                            {"game.nrcSteadyQuiet"},
+                                                            {"game.secondaryDiffuseOnly"},
+                                                            {"game.emissiveTailMode"},
+                                                            {"game.maxSpecTraceRoughness"},
+                                                            {"game.earlyCacheDiffuse"},
+                                                            {"game.fastSecondaryHit"},
+                                                            {"game.glassMode"},
+                                                            {"game.preDenoiserSoftClamp"},
+                                                            {"game.indirectResolution"},
+                                                            {"game.staticTriangleBlas"}}};
     // Scene
     inline constexpr std::array<SettingsRow, 1> kScene{{{"glass.pass"}}};
     inline constexpr std::array<SettingsRow, 6> kSceneEngine{{{"glass.maxLayers"},

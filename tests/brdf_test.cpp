@@ -331,8 +331,11 @@ namespace
 
         check(stats[2] == 0.0f, "  samples are finite and above the surface");
         check(std::isfinite(evaluated[0]) && std::isfinite(evaluated[1]) && std::isfinite(evaluated[2]) &&
-                  std::isfinite(evaluated[3]),
-              "  eval and pdf are finite");
+                  std::isfinite(evaluated[3]) && std::isfinite(sampled[0]) && std::isfinite(sampled[1]) &&
+                  std::isfinite(sampled[2]) && std::isfinite(sampled[3]) && std::isfinite(uniform[0]) &&
+                  std::isfinite(uniform[1]) && std::isfinite(uniform[2]) && std::isfinite(uniform[3]) &&
+                  std::isfinite(envBrdf[0]) && std::isfinite(envBrdf[1]) && std::isfinite(envBrdf[2]),
+              "  eval, pdf, uniform integral and envBrdfApprox are finite");
         check(sampled[3] <= kExactTolerance, "  pdfBrdf matches sampleBrdf");
         check(stats[0] <= kExactTolerance, "  weight is f * NdotL / pdf");
         if (testCase.kind == Kind::FiniteOnly) {
@@ -340,7 +343,7 @@ namespace
         }
         check(stats[3] <= kReciprocityTolerance, "  evalBrdf satisfies Helmholtz reciprocity");
         const AnalyticReference ref = referenceGltfBrdf(testCase.input);
-        check(isClose(envBrdf, ref.envBrdf, kAnalyticTolerance), "  envBrdfApprox matches Karis fit");
+        check(isClose(envBrdf, ref.envBrdf, kAnalyticTolerance), "  envBrdfApprox matches NVIDIA EnvBRDFApprox2 fit");
         if (testCase.kind == Kind::Worked) {
             check(isClose(evaluated, testCase.expected, testCase.workedTolerance),
                   "  f * NdotL matches the analytic value");
@@ -398,7 +401,7 @@ int main()
         VkCommandBuffer cmd = vulkan.beginCommands();
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-        vkCmdDispatch(cmd, 1, 1, 1);
+        vkCmdDispatch(cmd, (caseCount + 63u) / 64u, 1, 1);
         VkMemoryBarrier hostBarrier{};
         hostBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         hostBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;

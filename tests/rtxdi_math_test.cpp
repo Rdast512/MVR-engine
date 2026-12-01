@@ -243,7 +243,8 @@ int main()
         test::HostBuffer jacIn = test::createHostBuffer(vulkan, jacobianCases.size() * sizeof(float));
         test::HostBuffer jacOut = test::createHostBuffer(vulkan, jacobianCases.size() * sizeof(Vec4));
         test::HostBuffer shadeOut = test::createHostBuffer(vulkan, 4 * sizeof(Vec4));
-        test::HostBuffer guarded = test::createHostBuffer(vulkan, 4 * sizeof(uint32_t));
+        // 4 in-bounds elements + 4 OOB sentinel slots to verify CheckedBuffer::set truly drops OOB writes
+        test::HostBuffer guarded = test::createHostBuffer(vulkan, 8 * sizeof(uint32_t));
 
         struct CompactCase
         {
@@ -290,6 +291,10 @@ int main()
         }
         auto* guardedPtr = static_cast<uint32_t*>(guarded.mapped);
         guardedPtr[3] = 42u;
+        constexpr uint32_t kOobSentinel = 0xCAFEBABEu;
+        for (size_t i = 4; i < 8; ++i) {
+            guardedPtr[i] = kOobSentinel;
+        }
 
         const RtxdiMathPush push{
             .radianceInputs = radIn.address,
@@ -308,10 +313,12 @@ int main()
             .pad0 = 0,
         };
 
+        const uint32_t maxThreads =
+            std::max({push.radianceCount, push.jacobianCount, push.lightCount, 1u});
         VkCommandBuffer cmd = vulkan.beginCommands();
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-        vkCmdDispatch(cmd, 1, 1, 1);
+        vkCmdDispatch(cmd, (maxThreads + 63u) / 64u, 1, 1);
         VkMemoryBarrier hostBarrier{};
         hostBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         hostBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -362,9 +369,12 @@ int main()
         check(shadePtr[2].x == 0.0f && shadePtr[2].y == 0.0f && shadePtr[2].z == 0.0f && shadePtr[2].w == 0.0f,
               "  shadeGiSample returns 0 for unlit surface");
 
-        // 4. CheckedBuffer bounds guard
-        check(shadePtr[3].x > 0.5f && shadePtr[3].y > 0.5f && shadePtr[3].z > 0.5f && shadePtr[3].w > 0.5f,
-              "  CheckedBuffer in-bounds access works and OOB reads return 0");
+        // 4. CheckedBuffer bounds guard (including direct host inspection of OOB sentinel slots)
+        const bool sentinelsIntact = guardedPtr[4] == kOobSentinel && guardedPtr[5] == kOobSentinel &&
+            guardedPtr[6] == kOobSentinel && guardedPtr[7] == kOobSentinel;
+        check(shadePtr[3].x > 0.5f && shadePtr[3].y > 0.5f && shadePtr[3].z > 0.5f && shadePtr[3].w > 0.5f &&
+                  sentinelsIntact,
+              "  CheckedBuffer in-bounds access works, OOB reads return 0, and OOB writes leave sentinels intact");
 
         // 5. compact light round trip
         const auto* lightOutPtr = static_cast<const LightRow*>(lightOut.mapped);

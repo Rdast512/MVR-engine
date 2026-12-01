@@ -48,18 +48,28 @@ std::array<double, 3> computeChannelBias(const std::array<double, 3>& meanRgb,
 TileErrors compareTiles(std::span<const double> mean, std::span<const double> reference, vk::Extent2D extent,
                         uint32_t tileSize)
 {
+    struct LitTile
+    {
+        double referenceSum = 0.0;
+        double meanSum = 0.0;
+        double referenceMean = 0.0;
+    };
     std::vector<double> shares;
-    // reference and mean sums of the lit tiles
-    std::vector<std::pair<double, double>> litTiles;
+    // reference and mean sums (plus per-pixel reference mean so partial border tiles are not biased into dimTiles)
+    std::vector<LitTile> litTiles;
     double referenceTotal = 0.0;
+    double litReferenceMeanSum = 0.0;
     double zeroRefLeakSum = 0.0;
     size_t zeroRefLeakTiles = 0;
     for (uint32_t tileY = 0; tileY < extent.height; tileY += tileSize) {
+        const uint32_t yEnd = std::min(tileY + tileSize, extent.height);
         for (uint32_t tileX = 0; tileX < extent.width; tileX += tileSize) {
+            const uint32_t xEnd = std::min(tileX + tileSize, extent.width);
+            const double tilePixels = static_cast<double>(yEnd - tileY) * static_cast<double>(xEnd - tileX);
             double referenceSum = 0.0;
             double meanSum = 0.0;
-            for (uint32_t y = tileY; y < std::min(tileY + tileSize, extent.height); ++y) {
-                for (uint32_t x = tileX; x < std::min(tileX + tileSize, extent.width); ++x) {
+            for (uint32_t y = tileY; y < yEnd; ++y) {
+                for (uint32_t x = tileX; x < xEnd; ++x) {
                     const size_t texel = static_cast<size_t>(y) * extent.width + x;
                     referenceSum += reference[texel];
                     meanSum += mean[texel];
@@ -68,7 +78,9 @@ TileErrors compareTiles(std::span<const double> mean, std::span<const double> re
             referenceTotal += referenceSum;
             if (referenceSum > 0.0) {
                 shares.push_back(std::abs(meanSum - referenceSum) / referenceSum);
-                litTiles.emplace_back(referenceSum, meanSum);
+                const double referenceMean = referenceSum / tilePixels;
+                litReferenceMeanSum += referenceMean;
+                litTiles.push_back({referenceSum, meanSum, referenceMean});
             } else if (meanSum > 0.0) {
                 zeroRefLeakSum += meanSum;
                 ++zeroRefLeakTiles;
@@ -79,22 +91,23 @@ TileErrors compareTiles(std::span<const double> mean, std::span<const double> re
     if (shares.empty()) {
         return {.zeroRefLeak = zeroRefLeak, .zeroRefLeakTiles = zeroRefLeakTiles};
     }
-    const double dimCutoff = kDimTileShare * referenceTotal / static_cast<double>(litTiles.size());
-    const double hotCutoff = kHotTileFactor * referenceTotal / static_cast<double>(litTiles.size());
+    const double avgTileMean = litReferenceMeanSum / static_cast<double>(litTiles.size());
+    const double dimCutoff = kDimTileShare * avgTileMean;
+    const double hotCutoff = kHotTileFactor * avgTileMean;
     double dimReference = 0.0;
     double dimMean = 0.0;
     size_t dimTiles = 0;
     double hotReference = 0.0;
     double hotMean = 0.0;
     size_t hotTiles = 0;
-    for (const auto& [referenceSum, meanSum] : litTiles) {
-        if (referenceSum < dimCutoff) {
-            dimReference += referenceSum;
-            dimMean += meanSum;
+    for (const LitTile& tile : litTiles) {
+        if (tile.referenceMean < dimCutoff) {
+            dimReference += tile.referenceSum;
+            dimMean += tile.meanSum;
             ++dimTiles;
-        } else if (referenceSum > hotCutoff) {
-            hotReference += referenceSum;
-            hotMean += meanSum;
+        } else if (tile.referenceMean > hotCutoff) {
+            hotReference += tile.referenceSum;
+            hotMean += tile.meanSum;
             ++hotTiles;
         }
     }

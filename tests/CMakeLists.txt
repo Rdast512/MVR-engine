@@ -102,8 +102,11 @@ target_compile_definitions(layout_test PRIVATE ENGINE_SHADER_SOURCE_DIR="${ENGIN
                                                ENGINE_RTXDI_INCLUDE_DIR="${_rtxdiIncludeDir}"
                                                ENGINE_NRC_INCLUDE_DIR="${_nrcIncludeDir}")
 target_link_libraries(layout_test PRIVATE engine_build_config ThirdParty::all engine_test_support slang::slang)
-# GpuNrcConstants holds the SDK's NrcConstants
-target_link_libraries(layout_test PRIVATE ThirdParty::nrc)
+if (WIN32)
+    # GpuNrcConstants holds the SDK's NrcConstants (Windows-only)
+    target_link_libraries(layout_test PRIVATE ThirdParty::nrc)
+    target_compile_definitions(layout_test PRIVATE ENGINE_HAS_NRC_LAYOUT=1)
+endif ()
 target_precompile_headers(layout_test PRIVATE ${CMAKE_SOURCE_DIR}/src/pch.h)
 if (ENGINE_USE_MIMALLOC)
     # engine_build_config wraps malloc

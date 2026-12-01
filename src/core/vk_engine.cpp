@@ -292,7 +292,8 @@ bool Engine::run()
                     quit = true;
                 }
 #if ENGINE_ENABLE_IMGUI
-                else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_I && !e.key.repeat) {
+                else if (!isAutomated && e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_I &&
+                         !e.key.repeat) {
                     // typing 'i' in a UI field goes to the widget
                     if (!(isUiOpen && ui->isTextInputActive())) {
                         isUiOpen = !isUiOpen;
@@ -331,8 +332,10 @@ bool Engine::run()
         }
 
 #if ENGINE_ENABLE_IMGUI
-        ui->buildFrame(FrameStats{.fps = fps, .frameMs = frameMs});
-        applyUiRequests(ui->takeRequests());
+        if (!isAutomated) {
+            ui->buildFrame(FrameStats{.fps = fps, .frameMs = frameMs});
+            applyUiRequests(ui->takeRequests());
+        }
 #endif
 
         if (!minimized && !quit) {
@@ -370,7 +373,7 @@ bool Engine::run()
                 applyCheckRequest(checks->beginFrame());
             }
 #endif
-            if (isIndirectModeCycling) {
+            if (!isAutomated && isIndirectModeCycling) {
                 const auto& mode =
                     kLegacyIndirectModes[renderer->frameNumber / kEngineIndirectCycleFrames % kLegacyIndirectModes.size()];
                 renderer->indirectBounce = mode.stages.bounce;

@@ -298,7 +298,7 @@ void rayCheckMain(uint3 id : SV_DispatchThreadID)
                 if (rasterArea > 0.0 && coneArea > 0.0 && max(rasterArea, coneArea) > kMinUvFootprintArea)
                 {
                     mipError = abs(0.5 * log2(coneArea / rasterArea));
-                    isMipOutlier = mipError > kMipTolerance;
+                    isMipOutlier = !(mipError <= kMipTolerance);
                 }
 
                 // the ray's material row, through its own decode

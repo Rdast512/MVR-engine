@@ -357,11 +357,12 @@ float3 shadeInitialSample(GpuFrameRoot root, RAB_Surface surface, float3 spawnOr
 
 [shader("compute")]
 [numthreads(kRtxdiTile, kRtxdiTile, 1)]
-void rtxdiGiShadeMain(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupThreadID)
+void rtxdiGiShadeMain(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID)
 {
     const GpuFrameRoot root = bdaPtr<GpuFrameRoot>(push.frameRoot)[0];
     rtxdiBridgeInit(root);
-    const uint2 pixel = id.xy;
+    const uint2 numGroups = (gRtxdiBridge.renderSize + kRtxdiTile - 1u) / kRtxdiTile;
+    const uint2 pixel = swizzleTile2D(groupId.xy, numGroups, localId.xy, kRtxdiTile);
     const bool isInBounds = all(pixel < gRtxdiBridge.renderSize);
     // When decorrelation / firefly replacement is specialized off, no group barrier runs so out-of-bounds lanes exit immediately
     if (kGiDecorrelationSpec == 0u && !isInBounds)

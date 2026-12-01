@@ -10,7 +10,10 @@ import lighting.glass;
 import raytracing.trace;
 
 [vk::constant_id(6)] const bool kGlassSecondaryResamplingSpec = true;
-#define ENGINE_HOIST_RIS_BRDF (!kGlassSecondaryResamplingSpec)
+[vk::constant_id(22)] const bool kGameStbnSpec = false;
+// M9F Phase D C7: 0 = Full, 1 = Fast (<=2 layers, Lambert X2), 2 = Minimal (1 layer, Lambert X2, no shadow trans.)
+[vk::constant_id(35)] const uint kGameGlassModeSpec = 0u;
+#define ENGINE_HOIST_RIS_BRDF (!kGlassSecondaryResamplingSpec || kGameGlassModeSpec != 0u)
 
 #include "lighting/rtxdi_bridge.slang"
 #include "lighting/path_shading.slang"
@@ -32,9 +35,13 @@ static const uint kGlassLightSeed = 45;
 // environment light (C-I13-2). coneDistance: camera to the glass hit
 float3 reflectedRadiance(GpuFrameRoot root, GpuRtxdiConstants constants, float3 glassSpawn, GlassLayer layer,
                          float3 direction, float coneDistance, inout RTXDI_RandomSamplerState rng,
-                         inout RTXDI_RandomSamplerState coherentRng, out float reflectedDistance)
+                         inout RTXDI_RandomSamplerState coherentRng, out float reflectedDistance,
+                         out float3 reflectedWorldPos, out float3 reflectedPrevPos, out bool isReflectedHit)
 {
     reflectedDistance = 0.0;
+    reflectedWorldPos = layer.position;
+    reflectedPrevPos = layer.position;
+    isReflectedHit = false;
     RayDesc mirror;
     mirror.Direction = reflect(direction, layer.normal);
     // normal mapping can tilt the mirror direction below the glass plane
@@ -51,9 +58,22 @@ float3 reflectedRadiance(GpuFrameRoot root, GpuRtxdiConstants constants, float3 
         reflectedDistance = kMaxSpecularHitDistance;
         return float3(0.0, 0.0, 0.0);
     }
+    isReflectedHit = true;
     reflectedDistance = min(reflected.t, kMaxSpecularHitDistance);
-    const PathHit x2 = shadeRayHit(root, reflected, mirror, coneDistance, true);
+    const float3 hitObjPos =
+        reflected.objectPos[0] + (reflected.objectPos[1] - reflected.objectPos[0]) * reflected.barycentrics.x +
+        (reflected.objectPos[2] - reflected.objectPos[0]) * reflected.barycentrics.y;
+    reflectedWorldPos = mul(reflected.objectToWorld, float4(hitObjPos, 1.0));
+    const GpuRayInstance rayInst = bdaPtr<GpuRayInstance>(root.rayInstances)[reflected.rayInstance];
+    const GpuNodeInstance node = bdaPtr<GpuNodeInstance>(root.nodeInstances)[rayInst.nodeInstanceIndex];
+    reflectedPrevPos = mul(node.prevWorldMatrix, float4(hitObjPos, 1.0)).xyz;
+    const PathHit x2 = shadeRayHit(root, reflected, mirror, coneDistance, true, kGameGlassModeSpec == 0u);
     const float3 spawnOrigin = safeSpawnPoint(reflected, x2.surface.geoNormal);
+    if (kGameGlassModeSpec != 0u)
+    {
+        // M9F Phase D C7: Fast/Minimal glass evaluates reflected X2 via Lambert NEE without secondary resampling
+        return x2.emissive + lambertLightAt(root, x2.surface, spawnOrigin, constants, rng, coherentRng);
+    }
     return x2.emissive +
            secondaryDirectLight(root, x2.surface, spawnOrigin, constants, rng, coherentRng,
                                 kGlassSecondaryResamplingSpec);
@@ -79,11 +99,17 @@ float3 diffuseShare(GpuFrameRoot root, GpuRtxdiConstants constants, float3 glass
 
 [shader("compute")]
 [numthreads(kGlassTile, kGlassTile, 1)]
-void glassMain(uint3 id : SV_DispatchThreadID)
+void glassMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
 {
-    const uint2 pixel = id.xy;
     const GpuFrameRoot root = bdaPtr<GpuFrameRoot>(push.frameRoot)[0];
     rtxdiBridgeInit(root);
+    const uint2 numGroups = (gRtxdiBridge.renderSize + kGlassTile - 1u) / kGlassTile;
+    const uint2 pixel = swizzleTile2D(groupId.xy, numGroups, threadId.xy, kGlassTile);
+    if (kGameDominantLightsSpec)
+    {
+        // Only reflected X2 secondaryDirectLight activates dominant-2 fixtures; lambertLightAt stays pure NEE-AT/RIS
+        gRtxdiBridge.activeDominantCount = 0u;
+    }
     if (any(pixel >= gRtxdiBridge.renderSize))
     {
         return;
@@ -123,12 +149,19 @@ void glassMain(uint3 id : SV_DispatchThreadID)
     float3 glassDiffuseAlbedo = float3(0.0, 0.0, 0.0);
     float3 glassSpecAlbedo = float3(0.0, 0.0, 0.0);
     float glassReflectionDistance = 0.0;
+    float3 glassReflectionPos = float3(0.0, 0.0, 0.0);
+    float3 glassReflectedWorldPos = float3(0.0, 0.0, 0.0);
+    float3 glassReflectedPrevPos = float3(0.0, 0.0, 0.0);
+    bool glassReflectionIsHit = false;
     bool hasGlassReflection = false;
     float travelled = 0.0;
     uint layers = 0;
     bool isEarlyStop = false;
     // back faces of single-sided glass pass without counting as a layer
-    for (uint step = 0; step < kGlassHitsPerLayer * root.glassMaxLayers && layers < root.glassMaxLayers; ++step)
+    // M9F Phase D C7: cap max layers by glassMode (Full = root.glassMaxLayers, Fast <= 2, Minimal = 1)
+    const uint effectiveMaxLayers =
+        kGameGlassModeSpec == 2u ? 1u : (kGameGlassModeSpec == 1u ? min(root.glassMaxLayers, 2u) : root.glassMaxLayers);
+    for (uint step = 0; step < kGlassHitsPerLayer * effectiveMaxLayers && layers < effectiveMaxLayers; ++step)
     {
         RayHit hit;
         if (ray.TMax <= 0.0 || !traceClosest(scene, ray, kRayMaskGlass, hit))
@@ -152,7 +185,17 @@ void glassMain(uint3 id : SV_DispatchThreadID)
             const GpuRtxdiConstants constants = loadRtxdiConstants(root);
             if (layers == 0)
             {
-                rng = RTXDI_InitRandomSampler(pixel, constants.runtime.frameIndex, kGlassLightSeed);
+                if (kGameStbnSpec && gRtxdiBridge.stbnTexture != kNoneIndex)
+                {
+                    // M9F.4 STBN blue-noise spatial decorrelation on glass sampling seeds
+                    const float2 stbn = sampleStbn2(gRtxdiBridge.stbnTexture, pixel, constants.runtime.frameIndex, 6u);
+                    const uint stbnSalt = uint(stbn.x * 65535.0) ^ (uint(stbn.y * 65535.0) << 16u);
+                    rng = RTXDI_InitRandomSampler(pixel, constants.runtime.frameIndex ^ stbnSalt, kGlassLightSeed);
+                }
+                else
+                {
+                    rng = RTXDI_InitRandomSampler(pixel, constants.runtime.frameIndex, kGlassLightSeed);
+                }
                 coherentRng = initCoherentRandomSampler(constants, pixel, constants.runtime.frameIndex, kGlassLightSeed);
             }
             ++layers;
@@ -174,12 +217,21 @@ void glassMain(uint3 id : SV_DispatchThreadID)
                     if (mirrorValid)
                     {
                         float reflectedDistance = 0.0;
+                        float3 reflWorldPos = layer.position;
+                        float3 reflPrevPos = layer.position;
+                        bool reflHit = false;
                         const float3 reflected = layer.reflectance * reflectedRadiance(root, constants, glassSpawn, layer,
                                                                                        ray.Direction, hitDistance, rng,
-                                                                                       coherentRng, reflectedDistance);
+                                                                                       coherentRng, reflectedDistance,
+                                                                                       reflWorldPos, reflPrevPos,
+                                                                                       reflHit);
                         if (!hasGlassReflection && reflectedDistance > 0.0)
                         {
                             glassReflectionDistance = reflectedDistance;
+                            glassReflectionPos = layer.position;
+                            glassReflectedWorldPos = reflWorldPos;
+                            glassReflectedPrevPos = reflPrevPos;
+                            glassReflectionIsHit = reflHit;
                             hasGlassReflection = true;
                         }
                         reflection += throughput * reflected;
@@ -235,15 +287,47 @@ void glassMain(uint3 id : SV_DispatchThreadID)
             float4(saturate(throughput * diffuseBehind.rgb + glassDiffuseAlbedo), diffuseBehind.a);
         storageTex2D<float4, kImageFormatRgba8>(targets.glassSpecAlbedoStorage)[pixel] =
             float4(saturate(throughput * specBehind + glassSpecAlbedo), 1.0);
+        const bool isGlassSpecDominant =
+            hasGlassReflection && luminance(glassSpecAlbedo) >= luminance(throughput * specBehind);
         if (targets.specularHitDistanceStorage != kNoneIndex && hasGlassReflection)
         {
             const float behindDistance =
                 storageTex2D<float, kImageFormatR16f>(targets.specularHitDistanceStorage)[pixel];
-            if (behindDistance <= 0.0 || luminance(glassSpecAlbedo) >= luminance(throughput * specBehind))
+            if (behindDistance <= 0.0 || isGlassSpecDominant)
             {
                 storageTex2D<float, kImageFormatR16f>(targets.specularHitDistanceStorage)[pixel] =
                     glassReflectionDistance;
             }
+        }
+        // M9F.4: write virtual-image reflection motion vectors for dominant glass reflections (moving objects included)
+        if (targets.reflectionMotionVectorsStorage != kNoneIndex && isGlassSpecDominant)
+        {
+            float2 glassReflMv = float2(0.0, 0.0);
+            if (hasHistory(root))
+            {
+                const float2 targetSize = float2(targets.renderSize);
+                if (glassReflectionIsHit)
+                {
+                    const float3 virtualCur = glassReflectionPos + ray.Direction * glassReflectionDistance;
+                    const float3 virtualPrev = virtualCur + (glassReflectedPrevPos - glassReflectedWorldPos);
+                    const float4 curClip = mul(camera.viewProj, float4(virtualCur, 1.0));
+                    const float4 prevClip = mul(camera.prevViewProj, float4(virtualPrev, 1.0));
+                    if (curClip.w > 0.0 && prevClip.w > 0.0)
+                    {
+                        glassReflMv = (prevClip.xy / prevClip.w - curClip.xy / curClip.w) * 0.5 * targetSize;
+                    }
+                }
+                else
+                {
+                    const float4 curClip = mul(camera.viewProj, float4(ray.Direction, 0.0));
+                    const float4 prevClip = mul(camera.prevViewProj, float4(ray.Direction, 0.0));
+                    if (curClip.w > 0.0 && prevClip.w > 0.0)
+                    {
+                        glassReflMv = (prevClip.xy / prevClip.w - curClip.xy / curClip.w) * 0.5 * targetSize;
+                    }
+                }
+            }
+            storageTex2D<float2, kImageFormatRg16f>(targets.reflectionMotionVectorsStorage)[pixel] = glassReflMv;
         }
     }
 

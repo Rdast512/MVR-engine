@@ -78,6 +78,7 @@ private:
         uint32_t frames = 0;
         uint32_t movingFrames = 0;
         uint32_t resetFramesAfterEvent = 0;
+        uint32_t postEventNormalFrames = 0;
         float maxCameraError = 0.0f;
         uint32_t cameraOutliers = 0;
         float maxStillMotion = 0.0f;

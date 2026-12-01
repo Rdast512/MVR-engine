@@ -47,6 +47,9 @@ namespace labMetrics
             // percentages
             double temporalStd = 0.0;
             double flicker = 0.0;
+            // M9F.7: Sobel log-mean split of flicker into flat interiors vs high-gradient edges
+            double flatFlicker = 0.0;
+            double edgeFlicker = 0.0;
             double lit = 0.0;
             double frameChange = 0.0;
             double largestSwing = 0.0;
@@ -161,4 +164,34 @@ namespace labMetrics
     [[nodiscard]] FrameRegions sumRegions(std::span<const float> luminance, vk::Extent2D extent,
                                           std::span<const double> reference, std::span<const Region> masks,
                                           vk::Extent2D maskExtent);
+
+    // M9F.7: continuous pure-yaw camera pan stability metrics using exact depth-independent rotation reprojection
+    class MotionPanAccumulator
+    {
+    public:
+        void add(std::span<const float> luminance, vk::Extent2D frameExtent, const glm::mat4& view,
+                 const glm::mat4& invView, const glm::mat4& proj, bool isDisplayView = true);
+
+        struct Result
+        {
+            // mean reprojected frame-to-frame luminance delta (%) on lit interior pixels
+            double motionFlicker = 0.0;
+            // mean count per frame of interior 16x16 blocks with >25% reprojected irradiance jump
+            double clusterPopEvents = 0.0;
+            // detrended frame-mean residual std (%) across the pan with auto-exposure active
+            double exposurePumpStd = 0.0;
+        };
+        [[nodiscard]] Result finish(bool isDisplayView) const;
+
+    private:
+        uint32_t frames = 0;
+        vk::Extent2D extent{};
+        std::vector<float> prevLuminance;
+        glm::mat4 prevView{1.0f};
+        glm::mat4 prevProj{1.0f};
+        double deltaSum = 0.0;
+        double signalSum = 0.0;
+        uint64_t popEvents = 0;
+        std::vector<double> frameMeans;
+    };
 } // namespace labMetrics

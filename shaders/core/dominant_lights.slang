@@ -3,8 +3,14 @@ module dominant_lights;
 import types;
 import core.binding;
 
-// M9 Game Mode packed parameter accessors and 3D frustum cluster helpers (mirrors src/render/game_mode.hpp)
+// M9F.1 World-space camera-snapped 2-level 3D cascade for deterministic top-K physical light fixtures
+// and M9F.2 NEE-AT visibility-guided tail sampling.
+// Level 0 (fine):   16x8x16 cells @ 1.5 m (24x12x24 m around snapped camera origin)
+// Level 1 (coarse): 16x8x16 cells @ 6.0 m (96x48x96 m around snapped camera origin)
+// Pure function of worldPos + snapped world origins: zero rotation pop, exact ReSTIR DI temporal/spatial MIS,
+// and usable at bounce-1 indirect hits inside the cascade.
 
+// M9 scalar parameter unpacking (matches packGameParams in src/render/game_mode.hpp)
 public uint gameDominantLightCount(GpuFrameRoot root)
 {
     return root.gameParams & 0xfu;
@@ -30,71 +36,158 @@ public float gamePsrRoughnessThreshold(GpuFrameRoot root)
     return float((root.gameParams >> 24u) & 0xffu) * (1.0 / 255.0);
 }
 
-// Logarithmic depth slice [0, kDominantGridZ - 1] for positive linear view depth
-public uint dominantDepthSlice(float viewDepth)
+// M9F Phase D scalar parameter unpacking (matches packGameParams2 in src/render/game_mode.hpp)
+public float gameMaxSpecTraceRoughness(GpuFrameRoot root)
 {
-    const float clamped = clamp(viewDepth, kDominantMinDepth, kDominantMaxDepth);
-    const float logNorm = log2(clamped / kDominantMinDepth) / log2(kDominantMaxDepth / kDominantMinDepth);
-    return min(uint(saturate(logNorm) * float(kDominantGridZ)), kDominantGridZ - 1u);
+    return float(root.gameParams2 & 0xffu) * (1.0 / 255.0);
 }
 
-public float dominantSliceDepth(uint slice)
+public float gamePreDenoiserSoftClamp(GpuFrameRoot root)
 {
-    return kDominantMinDepth * exp2((float(slice) / float(kDominantGridZ)) * log2(kDominantMaxDepth / kDominantMinDepth));
+    return float((root.gameParams2 >> 8u) & 0xffffu) * (1.0 / 256.0);
 }
 
-// Maps any world position to its 3D frustum cluster index (pure function of worldPos + camera.viewProj so
-// ReSTIR DI/GI temporal & spatial MIS share the exact same target-PDF exclusion domain per surface!)
-// Returns kNoneIndex if the point is behind the camera or outside the frustum.
-public uint dominantClusterForWorldPos(GpuCameraData camera, float3 worldPos)
+public uint dominantCascadeCellIndex(uint level, uint3 cell)
 {
-    const float4 clip = mul(camera.viewProj, float4(worldPos, 1.0));
-    if (clip.w <= 0.0)
+    return level * kDominantLevelCellCount + (cell.z * kDominantGridY + cell.y) * kDominantGridX + cell.x;
+}
+
+public uint dominantCascadeCellForWorldPos(GpuDominantCascadeHeader header, float3 worldPos)
+{
+    // Level 0 (fine)
+    const int3 fine = int3(floor((worldPos - header.fineOrigin) / header.fineCellSize));
+    if (all(fine >= int3(0, 0, 0)) &&
+        all(fine < int3(int(kDominantGridX), int(kDominantGridY), int(kDominantGridZ))))
     {
-        return kNoneIndex;
+        return dominantCascadeCellIndex(0u, uint3(fine));
     }
-    const float2 uv = (clip.xy / clip.w) * 0.5 + 0.5;
-    if (any(uv < 0.0) || any(uv >= 1.0))
+    // Level 1 (coarse)
+    const int3 coarse = int3(floor((worldPos - header.coarseOrigin) / header.coarseCellSize));
+    if (all(coarse >= int3(0, 0, 0)) &&
+        all(coarse < int3(int(kDominantGridX), int(kDominantGridY), int(kDominantGridZ))))
     {
-        return kNoneIndex;
+        return dominantCascadeCellIndex(1u, uint3(coarse));
     }
-    const uint cx = min(uint(uv.x * float(kDominantGridX)), kDominantGridX - 1u);
-    const uint cy = min(uint(uv.y * float(kDominantGridY)), kDominantGridY - 1u);
-    const uint cz = dominantDepthSlice(clip.w);
-    return (cz * kDominantGridY + cy) * kDominantGridX + cx;
+    return kNoneIndex;
 }
 
-public uint4 loadDominantLightsForWorldPos(GpuFrameRoot root, GpuCameraData camera, float3 worldPos)
+public uint dominantCascadeCellForWorldPos(GpuFrameRoot root, float3 worldPos)
 {
     if (root.dominantLightGrid == 0)
     {
-        return uint4(kNoneIndex, kNoneIndex, kNoneIndex, kNoneIndex);
+        return kNoneIndex;
     }
-    const uint cluster = dominantClusterForWorldPos(camera, worldPos);
-    if (cluster == kNoneIndex)
-    {
-        return uint4(kNoneIndex, kNoneIndex, kNoneIndex, kNoneIndex);
-    }
-    return bdaPtr<uint4>(root.dominantLightGrid)[cluster];
+    const GpuDominantCascadeHeader header = bdaPtr<GpuDominantCascadeHeader>(root.dominantLightGrid)[0];
+    return dominantCascadeCellForWorldPos(header, worldPos);
 }
 
-public bool isLightInDominantSet(uint4 dominantLights, uint dominantCount, uint lightIndex)
+public uint4 loadDominantLightsForCell(GpuFrameRoot root, uint cellIndex)
 {
-    if (dominantCount > 0u && lightIndex == dominantLights.x)
+    if (root.dominantLightGrid == 0 || cellIndex >= kDominantClusterCount)
+    {
+        return uint4(kNoneIndex, kNoneIndex, kNoneIndex, kNoneIndex);
+    }
+    return bdaPtr<uint4>(root.dominantLightGrid + kDominantCascadeHeaderBytes)[cellIndex];
+}
+
+public uint4 loadDominantLightsForWorldPos(GpuFrameRoot root, float3 worldPos)
+{
+    const uint cellIndex = dominantCascadeCellForWorldPos(root, worldPos);
+    return loadDominantLightsForCell(root, cellIndex);
+}
+
+// O(1) light index -> physical fixture ID lookup
+public uint loadLightFixtureId(GpuFrameRoot root, uint lightIndex)
+{
+    if (root.lightFixtureIds == 0 || lightIndex >= root.localLightCount)
+    {
+        return kNoneIndex;
+    }
+    return bdaPtr<uint>(root.lightFixtureIds)[lightIndex];
+}
+
+// Check if fixtureId is in the cell's active deterministic top-K fixture set
+public bool isLightInDominantSet(uint4 domFixtures, uint domCount, uint fixtureId)
+{
+    if (fixtureId == kNoneIndex || domCount == 0u)
+    {
+        return false;
+    }
+    if (domFixtures.x == fixtureId)
     {
         return true;
     }
-    if (dominantCount > 1u && lightIndex == dominantLights.y)
+    if (domCount > 1u && domFixtures.y == fixtureId)
     {
         return true;
     }
-    if (dominantCount > 2u && lightIndex == dominantLights.z)
+    if (domCount > 2u && domFixtures.z == fixtureId)
     {
         return true;
     }
-    if (dominantCount > 3u && lightIndex == dominantLights.w)
+    if (domCount > 3u && domFixtures.w == fixtureId)
     {
         return true;
     }
     return false;
+}
+
+// Binary search inside a fixture's unnormalized inclusive flux prefix-sum CDF.
+// Returns the selected worldLights index and its discrete selection flux (triFlux = curCdf - prevCdf).
+public bool sampleLightInFixture(GpuFrameRoot root, GpuLightFixture fixture, float u, out uint lightIndex,
+                                 out float triFlux)
+{
+    lightIndex = kNoneIndex;
+    triFlux = 0.0;
+    if (fixture.lightCount == 0u || !(fixture.totalFlux > 0.0))
+    {
+        return false;
+    }
+    if (fixture.lightCount == 1u)
+    {
+        lightIndex = fixture.firstLightIndex;
+        triFlux = fixture.totalFlux;
+        return true;
+    }
+    if (root.lightFixtureCdf == 0)
+    {
+        return false;
+    }
+    float* cdf = bdaPtr<float>(root.lightFixtureCdf);
+    const float target = clamp(u, 0.0, 0.99999994) * fixture.totalFlux;
+    uint low = 0u;
+    uint high = fixture.lightCount - 1u;
+    while (low < high)
+    {
+        const uint mid = (low + high) >> 1u;
+        if (cdf[fixture.cdfOffset + mid] <= target)
+        {
+            low = mid + 1u;
+        }
+        else
+        {
+            high = mid;
+        }
+    }
+    const float curCdf = cdf[fixture.cdfOffset + low];
+    const float prevCdf = low > 0u ? cdf[fixture.cdfOffset + low - 1u] : 0.0;
+    triFlux = curCdf - prevCdf;
+    if (!(triFlux > 0.0))
+    {
+        return false;
+    }
+    lightIndex = fixture.firstLightIndex + low;
+    return true;
+}
+
+// Geometric irradiance score of a physical fixture at a cascade cell center (shared by dominantAssign & light_nee_at)
+public float fixtureCellScore(GpuLightFixture fix, float3 cellCenter, float cellSize)
+{
+    if (!(fix.totalFlux > 0.0) || fix.lightCount == 0u)
+    {
+        return 0.0;
+    }
+    const float centerDist = length(fix.boundingSphere.xyz - cellCenter);
+    const float d = max(centerDist - fix.boundingSphere.w, 0.35 * cellSize);
+    return fix.totalFlux / (d * d);
 }

@@ -48,28 +48,28 @@ namespace
     }
 
     void createAndRelease(const test::VulkanContext& vulkan, const char* what,
-                          std::invocable<VkCommandBuffer, NVSDK_NGX_Handle**> auto&& create)
-    {
-        NVSDK_NGX_Handle* handle = nullptr;
-        VkCommandBuffer cmd = vulkan.beginCommands();
-        const NVSDK_NGX_Result result = create(cmd, &handle);
-        check(vulkan.submit(cmd), "feature creation submitted");
-        vulkan.waitIdle();
-        if (isOk(result, what) && handle != nullptr) {
-            isOk(NVSDK_NGX_VULKAN_ReleaseFeature(handle), "ReleaseFeature");
-        }
-    }
-
-    void runFeatures(const test::VulkanContext& vulkan, NVSDK_NGX_Parameter* capabilities)
+                          std::invocable<VkCommandBuffer, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**> auto&& create)
     {
         NVSDK_NGX_Parameter* parameters = nullptr;
         if (!isOk(NVSDK_NGX_VULKAN_AllocateParameters(&parameters), "AllocateParameters")) {
             return;
         }
+        NVSDK_NGX_Handle* handle = nullptr;
+        VkCommandBuffer cmd = vulkan.beginCommands();
+        const NVSDK_NGX_Result result = create(cmd, parameters, &handle);
+        check(vulkan.submit(cmd), "feature creation submitted");
+        vulkan.waitIdle();
+        if (isOk(result, what) && handle != nullptr) {
+            isOk(NVSDK_NGX_VULKAN_ReleaseFeature(handle), "ReleaseFeature");
+        }
+        isOk(NVSDK_NGX_VULKAN_DestroyParameters(parameters), "DestroyParameters");
+    }
 
+    void runFeatures(const test::VulkanContext& vulkan, NVSDK_NGX_Parameter* capabilities)
+    {
         if (check(isAvailable(capabilities, NVSDK_NGX_Parameter_SuperSampling_Available), "DLSS SR available")) {
             createAndRelease(vulkan, "DLSS SR created",
-                             [&](VkCommandBuffer cmd, NVSDK_NGX_Handle** handle)
+                             [&](VkCommandBuffer cmd, NVSDK_NGX_Parameter* parameters, NVSDK_NGX_Handle** handle)
                              {
                                  NVSDK_NGX_DLSS_Create_Params params{};
                                  params.Feature = {kRenderWidth, kRenderHeight, kOutputWidth, kOutputHeight,
@@ -81,23 +81,30 @@ namespace
 
         if (check(isAvailable(capabilities, NVSDK_NGX_Parameter_SuperSamplingDenoising_Available),
                   "DLSS RR available")) {
-            createAndRelease(vulkan, "DLSS RR created",
-                             [&](VkCommandBuffer cmd, NVSDK_NGX_Handle** handle)
-                             {
-                                 NVSDK_NGX_DLSSD_Create_Params params{};
-                                 params.InWidth = kRenderWidth;
-                                 params.InHeight = kRenderHeight;
-                                 params.InTargetWidth = kOutputWidth;
-                                 params.InTargetHeight = kOutputHeight;
-                                 params.InPerfQualityValue = NVSDK_NGX_PerfQuality_Value_Balanced;
-                                 return NGX_VULKAN_CREATE_DLSSD_EXT1(vulkan.device, cmd, kNodeMask, kNodeMask, handle,
-                                                                     parameters, &params);
-                             });
+            createAndRelease(
+                vulkan, "DLSS RR created",
+                [&](VkCommandBuffer cmd, NVSDK_NGX_Parameter* parameters, NVSDK_NGX_Handle** handle)
+                {
+                    NVSDK_NGX_DLSSD_Create_Params params{};
+                    params.InWidth = kRenderWidth;
+                    params.InHeight = kRenderHeight;
+                    params.InTargetWidth = kOutputWidth;
+                    params.InTargetHeight = kOutputHeight;
+                    params.InPerfQualityValue = NVSDK_NGX_PerfQuality_Value_Balanced;
+                    params.InDenoiseMode = NVSDK_NGX_DLSS_Denoise_Mode_DLUnified;
+                    params.InRoughnessMode = NVSDK_NGX_DLSS_Roughness_Mode_Packed;
+                    params.InUseHWDepth = NVSDK_NGX_DLSS_Depth_Type_HW;
+                    params.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR |
+                        NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
+                    return NGX_VULKAN_CREATE_DLSSD_EXT1(vulkan.device, cmd, kNodeMask, kNodeMask, handle, parameters,
+                                                        &params);
+                });
         }
 
-        if (check(isAvailable(capabilities, NVSDK_NGX_Parameter_FrameGeneration_Available), "DLSS FG available")) {
+        // DLSS FG requires Ada+ (RTX 40+) and Windows HAGS; skip gracefully when unsupported
+        if (isAvailable(capabilities, NVSDK_NGX_Parameter_FrameGeneration_Available)) {
             createAndRelease(vulkan, "DLSS FG created",
-                             [&](VkCommandBuffer cmd, NVSDK_NGX_Handle** handle)
+                             [&](VkCommandBuffer cmd, NVSDK_NGX_Parameter* parameters, NVSDK_NGX_Handle** handle)
                              {
                                  NVSDK_NGX_DLSSG_Create_Params params{};
                                  params.Width = kOutputWidth;
@@ -107,9 +114,9 @@ namespace
                                  params.RenderHeight = kOutputHeight;
                                  return NGX_VK_CREATE_DLSSG(cmd, kNodeMask, kNodeMask, handle, parameters, &params);
                              });
+        } else {
+            std::printf("[SKIP] DLSS FG not available on this GPU/OS\n");
         }
-
-        isOk(NVSDK_NGX_VULKAN_DestroyParameters(parameters), "DestroyParameters");
     }
 } // namespace
 
@@ -119,8 +126,10 @@ int main(int /*argc*/, char** argv)
     unsigned deviceCount = 0;
     const char** instanceNames = nullptr;
     const char** deviceNames = nullptr;
-    isOk(NVSDK_NGX_VULKAN_RequiredExtensions(&instanceCount, &instanceNames, &deviceCount, &deviceNames),
-         "RequiredExtensions");
+    if (!isOk(NVSDK_NGX_VULKAN_RequiredExtensions(&instanceCount, &instanceNames, &deviceCount, &deviceNames),
+              "RequiredExtensions")) {
+        return test::finish();
+    }
     const std::vector<const char*> instanceExtensions(instanceNames, instanceNames + instanceCount);
     std::vector<const char*> deviceExtensions;
     for (const char* name : std::span(deviceNames, deviceCount)) {

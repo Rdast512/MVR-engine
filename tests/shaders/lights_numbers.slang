@@ -21,7 +21,7 @@ struct LightPush
     uint pad0;
 };
 
-static const uint kResultRows = 4;
+static const uint kResultRows = 5;
 
 [[vk::push_constant]] ConstantBuffer<LightPush> push;
 
@@ -41,4 +41,5 @@ void lightsMain(uint3 id : SV_DispatchThreadID)
     push.results[row + 1] = float4(s.l, light.innerCone);
     push.results[row + 2] = float4(light.position, light.range);
     push.results[row + 3] = float4(light.direction, light.intensity);
+    push.results[row + 4] = float4(light.outerCone, 0.0, 0.0, 0.0);
 }

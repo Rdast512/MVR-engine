@@ -26,7 +26,8 @@ uint32_t EngineGiCheck::readRunSeed()
     }
     uint32_t seed = 0;
     const std::string_view value(text);
-    if (std::from_chars(value.data(), value.data() + value.size(), seed).ec != std::errc{}) {
+    const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), seed);
+    if (ec != std::errc{} || end != value.data() + value.size()) {
         logError(std::format("ENGINE_GI_CHECK_SEED='{}' is not a number; seed 0", value), "GiCheck");
         return 0;
     }
@@ -40,6 +41,10 @@ void EngineGiCheck::applyPhase(RtxdiContext& rtxdi, IndirectBounceMode& indirect
     const PhaseInfo& info = kPhases[std::to_underlying(phase)];
     indirectBounce = info.stages.bounce;
     radianceCache = info.stages.cache;
+    // prevent ENGINE_RTXDI_REFERENCE / ENGINE_DI_SAMPLING env vars from altering X2 direct sampling
+    rtxdi.directMode = DirectMode::RestirDi;
+    rtxdi.directResampling = DirectResamplingMode::TemporalAndSpatial;
+    rtxdi.settings = RtxdiContext::defaultSettings();
     rtxdi.giReferenceBounces = info.referenceBounces;
     rtxdi.isGiReference = info.isGiReference;
     rtxdi.giSettings = giSettingsFor(info.settings);
@@ -87,24 +92,28 @@ bool EngineGiCheck::endFrame(const std::optional<DisplayCapture>& capture)
             isCaptureMissing = true;
         } else {
             const DecodedFrame decoded = decodeFrame(*capture);
-            if (sum.empty()) {
-                extent = capture->extent;
-                sum.assign(decoded.luminance.size(), 0.0);
-                squaredSum.assign(decoded.luminance.size(), 0.0);
-            }
             const bool isGroundTruth = kPhases[std::to_underlying(phase)].role == Role::GroundTruth;
-            for (size_t texel = 0; texel < decoded.luminance.size(); ++texel) {
-                const double value = decoded.luminance[texel];
-                const double error = isGroundTruth ? value : value - groundTruth[texel];
-                sum[texel] += value;
-                squaredSum[texel] += error * error;
+            if (!isGroundTruth && decoded.luminance.size() != groundTruth.size()) {
+                isCaptureMissing = true;
+            } else {
+                if (sum.empty()) {
+                    extent = capture->extent;
+                    sum.assign(decoded.luminance.size(), 0.0);
+                    squaredSum.assign(decoded.luminance.size(), 0.0);
+                }
+                for (size_t texel = 0; texel < decoded.luminance.size(); ++texel) {
+                    const double value = decoded.luminance[texel];
+                    const double error = isGroundTruth ? value : value - groundTruth[texel];
+                    sum[texel] += value;
+                    squaredSum[texel] += error * error;
+                }
+                for (size_t channel = 0; channel < 3; ++channel) {
+                    rgbSum[channel] += decoded.rgbTotal[channel];
+                }
+                nonFinitePixels += decoded.nonFinitePixels;
+                negativePixels += decoded.negativePixels;
+                ++capturedFrames;
             }
-            for (size_t channel = 0; channel < 3; ++channel) {
-                rgbSum[channel] += decoded.rgbTotal[channel];
-            }
-            nonFinitePixels += decoded.nonFinitePixels;
-            negativePixels += decoded.negativePixels;
-            ++capturedFrames;
         }
     }
     const PhaseInfo& info = kPhases[std::to_underlying(phase)];
@@ -120,6 +129,7 @@ bool EngineGiCheck::evaluatePhase()
     const std::string label = std::format("ReSTIR GI convergence, {}, {}", poses()[poseIndex].name, info.name);
     if (isCaptureMissing || capturedFrames == 0 || groundTruth.size() != sum.size()) {
         logError(std::format("FAIL {}: capture missing or resized", label), "GiCheck");
+        ++fatalFailures;
         return false;
     }
     const double frames = capturedFrames;
@@ -135,6 +145,7 @@ bool EngineGiCheck::evaluatePhase()
     }
     if (groundTruthTotal <= 0.0) {
         logError(std::format("FAIL {}: the ground truth is black", label), "GiCheck");
+        ++fatalFailures;
         return false;
     }
     const std::array<double, 3> meanRgb{rgbSum[0] / frames, rgbSum[1] / frames, rgbSum[2] / frames};
@@ -158,6 +169,11 @@ bool EngineGiCheck::evaluatePhase()
         rmsTotal / groundTruthTotal * 100.0,
         groundTruthNoise * 100.0, totalNonFinite, totalNegative);
     if (!isGated()) {
+        if (totalNonFinite > 0 || totalNegative > 0) {
+            logError(std::format("FAIL {} ({}; non-finite or negative pixels)", label, detail), "GiCheck");
+            ++fatalFailures;
+            return false;
+        }
         logInfo(std::format("MEASURED {} ({})", label, detail), "GiCheck");
         return true;
     }
@@ -187,6 +203,13 @@ bool EngineGiCheck::finishPhase()
 {
     const PhaseInfo& info = kPhases[std::to_underlying(phase)];
     if (info.role == Role::GroundTruth) {
+        if (isCaptureMissing || capturedFrames == 0 || nonFinitePixels > 0 || negativePixels > 0) {
+            logError(std::format("FAIL ReSTIR GI {}, {}: capture missing/resized or invalid pixels (captured {}, "
+                                 "nonFinite {}, neg {})",
+                                 info.name, poses()[poseIndex].name, capturedFrames, nonFinitePixels, negativePixels),
+                     "GiCheck");
+            ++fatalFailures;
+        }
         const double frames = capturedFrames;
         groundTruth.assign(sum.size(), 0.0);
         double total = 0.0;

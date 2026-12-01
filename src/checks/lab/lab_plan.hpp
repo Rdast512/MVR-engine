@@ -26,10 +26,12 @@ struct LabMetricInfo
 inline constexpr double kPercentFloor = 0.01;
 inline constexpr double kSettleFloor = 8.0;
 
-inline constexpr std::array<LabMetricInfo, 44> kLabMetrics = {{
+inline constexpr std::array<LabMetricInfo, 51> kLabMetrics = {{
     {"mean", LabKind::Stability, false, false, 1e-9},
     {"std", LabKind::Stability, true, false, kPercentFloor},
     {"flicker", LabKind::Stability, true, false, kPercentFloor},
+    {"flatFlicker", LabKind::Stability, true, false, kPercentFloor},
+    {"edgeFlicker", LabKind::Stability, true, false, kPercentFloor},
     {"lit", LabKind::Stability, false, false, kPercentFloor},
     {"f2f", LabKind::Stability, true, false, kPercentFloor},
     {"swing", LabKind::Stability, true, false, kPercentFloor},
@@ -68,8 +70,14 @@ inline constexpr std::array<LabMetricInfo, 44> kLabMetrics = {{
     {"toggle.err16", LabKind::LightChange, false, false, kPercentFloor},
     {"pan.band", LabKind::ScreenEdge, true, false, kSettleFloor},
     {"pan.disoccluded", LabKind::ScreenEdge, true, false, kSettleFloor},
+    {"pan.disoccSettle", LabKind::ScreenEdge, true, false, 1.0},
     {"dolly.band", LabKind::ScreenEdge, true, false, kSettleFloor},
     {"dolly.disoccluded", LabKind::ScreenEdge, true, false, kSettleFloor},
+    {"dolly.disoccSettle", LabKind::ScreenEdge, true, false, 1.0},
+    // M9F.7 continuous camera-pan motion metrics (reprojected flicker, >25% block pop events, exposure pump)
+    {"motion.flicker", LabKind::Motion, true, false, kPercentFloor},
+    {"motion.pops", LabKind::Motion, true, false, 0.01},
+    {"motion.exposurePump", LabKind::Motion, true, false, kPercentFloor},
     // GPU time is never measured in the lab's process (spec §2): the cost script's bench runs report it
     {"gpuMs", LabKind::Cost, false, false, 0.01},
     {"cpuMs", LabKind::Cost, false, false, 0.01},

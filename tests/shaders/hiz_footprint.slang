@@ -17,13 +17,13 @@ static const uint kResultRows = 4;
 
 [[vk::push_constant]] ConstantBuffer<FootprintPush> push;
 
-// uvRect, then (nearest depth, mip, isValid, isSubPixel)
-void writeBounds(uint row, ClipBounds bounds)
+// uvRect, then (nearest depth, mip, bit0=isValid | bit1=isVisible, isSubPixel)
+void writeBounds(uint row, ClipBounds bounds, bool isVisible)
 {
     const float4 uvRect = clipUvRect(bounds);
     push.results[row] = uvRect;
-    push.results[row + 1] = float4(clipNearestDepth(bounds), hizMip(uvRect, push.pyramidSize),
-                                   bounds.isValid ? 1.0 : 0.0,
+    const float flags = (bounds.isValid ? 1.0 : 0.0) + (isVisible ? 2.0 : 0.0);
+    push.results[row + 1] = float4(clipNearestDepth(bounds), hizMip(uvRect, push.pyramidSize), flags,
                                    isSubPixel(bounds, float2(push.pyramidSize), push.subpixelSnap) ? 1.0 : 0.0);
 }
 
@@ -38,12 +38,13 @@ void footprintMain(uint3 id: SV_DispatchThreadID)
     const float4 sphere = push.spheres[id.x];
 
     ClipBounds sphereBounds;
-    intersectFrustumSphere(push.viewProj, sphere.xyz, sphere.w, sphereBounds);
-    writeBounds(id.x * kResultRows, sphereBounds);
+    const bool sphereVisible = intersectFrustumSphere(push.viewProj, sphere.xyz, sphere.w, sphereBounds);
+    writeBounds(id.x * kResultRows, sphereBounds, sphereVisible);
 
     // the sphere's world AABB as an object box under an identity world: must give the same bounds
     const float4x4 identity = float4x4(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
     ClipBounds boxBounds;
-    intersectFrustum(push.viewProj, sphere.xyz - sphere.w, sphere.xyz + sphere.w, identity, boxBounds);
-    writeBounds(id.x * kResultRows + 2, boxBounds);
+    const bool boxVisible =
+        intersectFrustum(push.viewProj, sphere.xyz - sphere.w, sphere.xyz + sphere.w, identity, boxBounds);
+    writeBounds(id.x * kResultRows + 2, boxBounds, boxVisible);
 }

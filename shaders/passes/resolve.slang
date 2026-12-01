@@ -64,26 +64,60 @@ void resolveBackground(GpuFrameRoot root, GpuTargets targets, uint2 pixel)
     }
 }
 
-// M9.2 zero-ray primary disocclusion test against previous frame's surface guide (depth + geometric normal).
-// Checks the 2x2 bilinear footprint around the reprojected pixel so subpixel camera jitter never triggers
-// false-positive disocclusions on still silhouettes or grazing surfaces.
-float computeDisocclusion(GpuFrameRoot root, GpuTargets targets, uint2 pixel, float viewDepth, float3 geoNormal,
-                          float3 motion)
+// M9F.3 / SO-11 tangent-plane primary disocclusion test against previous frame's surface guide.
+// Tests the nearest reprojected tap first (1 texture load on ~95%+ of interior pixels), then falls back to the
+// bilinear footprint for subpixel-jittered silhouettes. Comparing world-space tangent-plane distance against
+// surface.prevPosition handles both grazing surfaces and moving instances without false positives.
+bool isPrevTapConsistent(GpuCameraData camera, Texture2D<uint4> prevGuide, int2 tap, float3 prevWorldTarget,
+                         float3 geoNormal, float expectedPrevDepth, float depthDenom, float planeTol)
+{
+    const uint4 prevPacked = prevGuide.Load(int3(tap, 0));
+    if (prevPacked.x == 0u)
+    {
+        return false;
+    }
+    const float prevDepth = asfloat(prevPacked.x);
+    const float relDepthDiff = abs(prevDepth - expectedPrevDepth) / depthDenom;
+    if (relDepthDiff > 0.15)
+    {
+        return false;
+    }
+    const float3 prevGeoNormal = unpackOct16(prevPacked.z);
+    if (dot(prevGeoNormal, geoNormal) < 0.75)
+    {
+        return false;
+    }
+    const float3 prevRayVec = camera.prevRayOrigin + float(tap.x) * camera.prevRayDx + float(tap.y) * camera.prevRayDy;
+    const float3 prevWorldPos = camera.prevCameraPos + prevRayVec * prevDepth;
+    const float planeDist = abs(dot(prevWorldPos - prevWorldTarget, geoNormal));
+    return planeDist <= planeTol;
+}
+
+float computeDisocclusion(GpuFrameRoot root, GpuCameraData camera, GpuTargets targets, uint2 pixel, float viewDepth,
+                          float3 prevWorldTarget, float3 geoNormal, float3 motion)
 {
     if (!hasHistory(root))
     {
         return 1.0;
     }
     const float2 prevPos = float2(pixel) + motion.xy;
-    const int2 basePixel = int2(floor(prevPos));
     const int2 maxPixel = int2(targets.renderSize) - 1;
+    const int2 basePixel = int2(floor(prevPos));
     if (any(basePixel < -1) || any(basePixel > maxPixel))
     {
         return 1.0;
     }
     const float expectedPrevDepth = viewDepth + motion.z;
     const float depthDenom = max(abs(expectedPrevDepth), 1.0e-4);
+    const float planeTol = max(abs(expectedPrevDepth), 0.25) * 0.025;
     const Texture2D<uint4> prevGuide = uint4Tex2D(targets.previous.sampled[kGuideSurface]);
+    // SO-11: test nearest tap first so interior pixels succeed in 1 load instead of 4
+    const int2 nearestTap = clamp(int2(round(prevPos)), int2(0, 0), maxPixel);
+    if (isPrevTapConsistent(camera, prevGuide, nearestTap, prevWorldTarget, geoNormal, expectedPrevDepth, depthDenom,
+                            planeTol))
+    {
+        return 0.0;
+    }
     // Still-camera fast check: subpixel jitter shifts silhouettes by up to +/-1 px across frames
     const bool isStill = all(abs(motion.xy) < 0.05) && abs(motion.z) < 0.005 * max(viewDepth, 1.0);
     const int minOff = isStill ? -1 : 0;
@@ -93,15 +127,12 @@ float computeDisocclusion(GpuFrameRoot root, GpuTargets targets, uint2 pixel, fl
         for (int dx = minOff; dx <= maxOff; ++dx)
         {
             const int2 tap = clamp(basePixel + int2(dx, dy), int2(0, 0), maxPixel);
-            const uint4 prevPacked = prevGuide.Load(int3(tap, 0));
-            if (prevPacked.x == 0u)
+            if (all(tap == nearestTap))
             {
                 continue;
             }
-            const float prevDepth = asfloat(prevPacked.x);
-            const float relDepthDiff = abs(prevDepth - expectedPrevDepth) / depthDenom;
-            const float3 prevGeoNormal = unpackOct16(prevPacked.z);
-            if (relDepthDiff <= 0.12 && dot(prevGeoNormal, geoNormal) >= 0.70)
+            if (isPrevTapConsistent(camera, prevGuide, tap, prevWorldTarget, geoNormal, expectedPrevDepth, depthDenom,
+                                    planeTol))
             {
                 return 0.0;
             }
@@ -150,7 +181,8 @@ bool resolveSurface(GpuFrameRoot root, GpuTargets targets, uint2 pixel, bool isU
     if (targets.disocclusionMaskStorage != kNoneIndex)
     {
         storageTex2D<float, kImageFormatR16f>(targets.disocclusionMaskStorage)[pixel] =
-            computeDisocclusion(root, targets, pixel, currentClip.w, surface.geoNormal, motion);
+            computeDisocclusion(root, camera, targets, pixel, currentClip.w, surface.prevPosition, surface.geoNormal,
+                                motion);
     }
     if (!isUnlit && (root.gameFlags & kGameFlagPsr) != 0)
     {

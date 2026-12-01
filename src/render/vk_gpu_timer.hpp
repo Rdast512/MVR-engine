@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include <vulkan/vulkan_raii.hpp>
 
@@ -68,6 +69,8 @@ enum class GpuTimerScope : uint32_t
     AcquireWait,
     Present,
     Ui,
+    // GPU idle between earlySubmits and postRaySubmit (MG-P7 acquire/present-record gap); not GPU work
+    SdkSubmitWait,
     Count,
 };
 inline constexpr size_t kGpuTimerScopeCount = std::to_underlying(GpuTimerScope::Count);
@@ -146,6 +149,8 @@ inline constexpr size_t kGpuTimerScopeCount = std::to_underlying(GpuTimerScope::
         return "Present";
     case GpuTimerScope::Ui:
         return "ImGui";
+    case GpuTimerScope::SdkSubmitWait:
+        return "SDK submit wait";
     case GpuTimerScope::Count:
         break;
     }
@@ -166,6 +171,8 @@ public:
     void begin(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot);
     // ends the scope; the next scope starts here
     void end(const vk::raii::CommandBuffer& cmd, GpuTimerScope scope) const;
+    // start of postRaySubmit after an MG-P7 split: attributes the submit gap to SdkSubmitWait instead of nextScope
+    void markSubmitSplit(const vk::raii::CommandBuffer& cmd, GpuTimerScope nextScope);
 
     [[nodiscard]] bool isSupported() const noexcept { return timestampPeriodNs > 0.0f; }
     [[nodiscard]] float timestampPeriod() const noexcept { return timestampPeriodNs; }
@@ -187,12 +194,16 @@ public:
     [[nodiscard]] uint64_t missedFrameCount() const noexcept { return missedFrames; }
 
 private:
-    static constexpr uint32_t kQueriesPerFrame = kGpuTimerScopeCount + 1;
+    static constexpr uint32_t kSequentialScopeCount = std::to_underlying(GpuTimerScope::SdkSubmitWait);
+    static constexpr uint32_t kBaseQueryCount = kSequentialScopeCount + 1;
+    static constexpr uint32_t kSplitQueryIndex = kBaseQueryCount;
+    static constexpr uint32_t kQueriesPerFrame = kBaseQueryCount + 1;
 
     vk::raii::QueryPool pool = nullptr;
     float timestampPeriodNs = 0.0f;
     uint32_t frame = 0;
     std::array<bool, MAX_FRAMES_IN_FLIGHT> isWritten{};
+    std::array<std::optional<GpuTimerScope>, MAX_FRAMES_IN_FLIGHT> splitScopes{};
     std::array<std::array<float, kHistorySize>, kGpuTimerScopeCount> histories{};
     std::array<uint64_t, kQueriesPerFrame> lastTicks{};
     size_t historyHead = 0;

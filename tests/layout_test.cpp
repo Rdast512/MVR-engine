@@ -10,7 +10,9 @@
 #include "checks/check_types.hpp"
 #include "core/types.hpp"
 #include "render/push_data.hpp"
+#ifdef ENGINE_HAS_NRC_LAYOUT
 #include "render/vk_nrc.hpp"
+#endif
 #include "render/vk_rtxdi.hpp"
 #include "render/vk_sharc.hpp"
 #include "test_support.hpp"
@@ -23,6 +25,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -391,13 +394,6 @@ namespace
             LAYOUT_FIELD(LightPdfMipsPushData, levelCount),
             LAYOUT_FIELD(LightPdfMipsPushData, dstSide),
         }},
-        {"DominantLightsPushData", sizeof(DominantLightsPushData), {
-            LAYOUT_FIELD(DominantLightsPushData, frameRoot),
-            LAYOUT_FIELD(DominantLightsPushData, candidates),
-            LAYOUT_FIELD(DominantLightsPushData, grid),
-            LAYOUT_FIELD(DominantLightsPushData, dominantCount),
-            LAYOUT_FIELD(DominantLightsPushData, pad0),
-        }},
         {"RtInstancesPushData", sizeof(RtInstancesPushData), {
             LAYOUT_FIELD(RtInstancesPushData, frameRoot),
             LAYOUT_FIELD(RtInstancesPushData, buildRows),
@@ -588,6 +584,7 @@ namespace
         {"GpuRayInstance", sizeof(GpuRayInstance), {
             LAYOUT_FIELD(GpuRayInstance, nodeInstanceIndex),
             LAYOUT_FIELD(GpuRayInstance, primitiveRow),
+            LAYOUT_FIELD(GpuRayInstance, firstTriangle),
         }},
         {"GpuTriangleLightRef", sizeof(GpuTriangleLightRef), {
             LAYOUT_FIELD(GpuTriangleLightRef, rayInstance),
@@ -597,6 +594,56 @@ namespace
             LAYOUT_FIELD(GpuRayInstanceBuild, blas),
             LAYOUT_FIELD(GpuRayInstanceBuild, partition),
             LAYOUT_FIELD(GpuRayInstanceBuild, flags),
+        }},
+        {"GpuLightFixture", sizeof(GpuLightFixture), {
+            LAYOUT_FIELD(GpuLightFixture, boundingSphere),
+            LAYOUT_FIELD(GpuLightFixture, normalCone),
+            LAYOUT_FIELD(GpuLightFixture, firstLightIndex),
+            LAYOUT_FIELD(GpuLightFixture, lightCount),
+            LAYOUT_FIELD(GpuLightFixture, cdfOffset),
+            LAYOUT_FIELD(GpuLightFixture, totalFlux),
+            LAYOUT_FIELD(GpuLightFixture, flags),
+            LAYOUT_FIELD(GpuLightFixture, pad0),
+            LAYOUT_FIELD(GpuLightFixture, pad1),
+            LAYOUT_FIELD(GpuLightFixture, pad2),
+        }},
+        {"GpuDominantCascadeHeader", sizeof(GpuDominantCascadeHeader), {
+            LAYOUT_FIELD(GpuDominantCascadeHeader, fineOrigin),
+            LAYOUT_FIELD(GpuDominantCascadeHeader, fineCellSize),
+            LAYOUT_FIELD(GpuDominantCascadeHeader, coarseOrigin),
+            LAYOUT_FIELD(GpuDominantCascadeHeader, coarseCellSize),
+        }},
+        {"GpuNeeAtCell", sizeof(GpuNeeAtCell), {
+            LAYOUT_FIELD(GpuNeeAtCell, fixtureIds),
+            LAYOUT_FIELD(GpuNeeAtCell, cdf),
+        }},
+        {"GpuNeeAtCellState", sizeof(GpuNeeAtCellState), {
+            LAYOUT_FIELD(GpuNeeAtCellState, fixtureIds),
+            LAYOUT_FIELD(GpuNeeAtCellState, emaVis),
+        }},
+        {"DominantLightsPushData", sizeof(DominantLightsPushData), {
+            LAYOUT_FIELD(DominantLightsPushData, frameRoot),
+            LAYOUT_FIELD(DominantLightsPushData, grid),
+            LAYOUT_FIELD(DominantLightsPushData, fineOrigin),
+            LAYOUT_FIELD(DominantLightsPushData, fineCellSize),
+            LAYOUT_FIELD(DominantLightsPushData, coarseOrigin),
+            LAYOUT_FIELD(DominantLightsPushData, coarseCellSize),
+            LAYOUT_FIELD(DominantLightsPushData, dominantCount),
+            LAYOUT_FIELD(DominantLightsPushData, fixtureCount),
+        }},
+        {"NeeAtPushData", sizeof(NeeAtPushData), {
+            LAYOUT_FIELD(NeeAtPushData, frameRoot),
+            LAYOUT_FIELD(NeeAtPushData, prevState),
+            LAYOUT_FIELD(NeeAtPushData, curState),
+            LAYOUT_FIELD(NeeAtPushData, curCells),
+            LAYOUT_FIELD(NeeAtPushData, prevFeedback),
+            LAYOUT_FIELD(NeeAtPushData, prevVisCounters),
+            LAYOUT_FIELD(NeeAtPushData, curFeedback),
+            LAYOUT_FIELD(NeeAtPushData, curVisCounters),
+            LAYOUT_FIELD(NeeAtPushData, fineShift),
+            LAYOUT_FIELD(NeeAtPushData, isHistoryReset),
+            LAYOUT_FIELD(NeeAtPushData, coarseShift),
+            LAYOUT_FIELD(NeeAtPushData, dominantCount),
         }},
         {"GpuFrameRoot", sizeof(GpuFrameRoot), {
             LAYOUT_FIELD(GpuFrameRoot, camera),
@@ -643,6 +690,15 @@ namespace
             LAYOUT_FIELD(GpuFrameRoot, gameFlags),
             LAYOUT_FIELD(GpuFrameRoot, gameParams),
             LAYOUT_FIELD(GpuFrameRoot, dominantLightGrid),
+            LAYOUT_FIELD(GpuFrameRoot, lightFixtures),
+            LAYOUT_FIELD(GpuFrameRoot, lightFixtureIds),
+            LAYOUT_FIELD(GpuFrameRoot, lightFixtureCdf),
+            LAYOUT_FIELD(GpuFrameRoot, neeAtCells),
+            LAYOUT_FIELD(GpuFrameRoot, neeAtFeedback),
+            LAYOUT_FIELD(GpuFrameRoot, neeAtVisCounters),
+            LAYOUT_FIELD(GpuFrameRoot, lightFixtureCount),
+            LAYOUT_FIELD(GpuFrameRoot, gameParams2),
+            LAYOUT_FIELD(GpuFrameRoot, triToMeshlet),
         }},
     };
 
@@ -689,6 +745,7 @@ namespace
         LAYOUT_FIELD(GpuRtxdiConstants, regirCellWeightSums),
     }};
 
+#ifdef ENGINE_HAS_NRC_LAYOUT
     // textual mirror next to the NRC SDK's NrcConstants
     const StructLayout kNrcConstants = {"GpuNrcConstants", sizeof(GpuNrcConstants), {
         LAYOUT_FIELD(GpuNrcConstants, nrc),
@@ -712,6 +769,33 @@ namespace
         LAYOUT_FIELD(GpuNrcHealth, maxRatioBits),
         LAYOUT_FIELD(GpuNrcHealth, pad0),
     }};
+#endif
+    // PTLAS structs in passes/rt_instances.slang mirroring Vulkan NV structs
+    const StructLayout kPtlasWriteInstance = {
+        "PtlasWriteInstance", sizeof(VkPartitionedAccelerationStructureWriteInstanceDataNV), {
+            LAYOUT_FIELD_AS(VkPartitionedAccelerationStructureWriteInstanceDataNV, transform, transform),
+            LAYOUT_FIELD_AS(VkPartitionedAccelerationStructureWriteInstanceDataNV, explicitAabb, explicitAABB),
+            LAYOUT_FIELD_AS(VkPartitionedAccelerationStructureWriteInstanceDataNV, instanceId, instanceID),
+            LAYOUT_FIELD_AS(VkPartitionedAccelerationStructureWriteInstanceDataNV, instanceMask, instanceMask),
+            LAYOUT_FIELD_AS(VkPartitionedAccelerationStructureWriteInstanceDataNV, hitGroupOffset,
+                            instanceContributionToHitGroupIndex),
+            LAYOUT_FIELD_AS(VkPartitionedAccelerationStructureWriteInstanceDataNV, instanceFlags, instanceFlags),
+            LAYOUT_FIELD_AS(VkPartitionedAccelerationStructureWriteInstanceDataNV, instanceIndex, instanceIndex),
+            LAYOUT_FIELD_AS(VkPartitionedAccelerationStructureWriteInstanceDataNV, partitionIndex, partitionIndex),
+            LAYOUT_FIELD_AS(VkPartitionedAccelerationStructureWriteInstanceDataNV, blas, accelerationStructure),
+        }};
+    const StructLayout kPtlasOperation = {
+        "PtlasOperation", sizeof(VkBuildPartitionedAccelerationStructureIndirectCommandNV), {
+            LAYOUT_FIELD_AS(VkBuildPartitionedAccelerationStructureIndirectCommandNV, opType, opType),
+            LAYOUT_FIELD_AS(VkBuildPartitionedAccelerationStructureIndirectCommandNV, argCount, argCount),
+            FieldLayout{"argStart",
+                        offsetof(VkBuildPartitionedAccelerationStructureIndirectCommandNV, argData) +
+                            offsetof(VkStridedDeviceAddressNV, startAddress)},
+            FieldLayout{"argStride",
+                        offsetof(VkBuildPartitionedAccelerationStructureIndirectCommandNV, argData) +
+                            offsetof(VkStridedDeviceAddressNV, strideInBytes)},
+        }};
+    const StructLayout kPtlasInstanceState = {"PtlasInstanceState", 48, {FieldLayout{"transform", 0}}};
     const StructLayout kSharcCounters = {"GpuSharcCounters", sizeof(GpuSharcCounters), {
         LAYOUT_FIELD(GpuSharcCounters, occupied),
         LAYOUT_FIELD(GpuSharcCounters, insertFailures),
@@ -784,15 +868,18 @@ namespace
             }
             slang::TargetDesc target{};
             target.format = SLANG_SPIRV;
-            target.profile = globalSession->findProfile("sm_6_9");
+            target.profile = globalSession->findProfile("sm_6_10");
             target.forceGLSLScalarBufferLayout = true;
 
-            const char* searchPaths[] = {ENGINE_SHADER_SOURCE_DIR, ENGINE_RTXDI_INCLUDE_DIR, ENGINE_NRC_INCLUDE_DIR};
+            std::vector<const char*> searchPaths{ENGINE_SHADER_SOURCE_DIR, ENGINE_RTXDI_INCLUDE_DIR};
+#ifdef ENGINE_HAS_NRC_LAYOUT
+            searchPaths.push_back(ENGINE_NRC_INCLUDE_DIR);
+#endif
             slang::SessionDesc sessionDesc{};
             sessionDesc.targets = &target;
             sessionDesc.targetCount = 1;
-            sessionDesc.searchPaths = searchPaths;
-            sessionDesc.searchPathCount = static_cast<SlangInt>(std::size(searchPaths));
+            sessionDesc.searchPaths = searchPaths.data();
+            sessionDesc.searchPathCount = static_cast<SlangInt>(searchPaths.size());
             sessionDesc.defaultMatrixLayoutMode = SLANG_MATRIX_LAYOUT_COLUMN_MAJOR;
             return check(SLANG_SUCCEEDED(globalSession->createSession(sessionDesc, session.writeRef())),
                          "slang session created");
@@ -870,6 +957,18 @@ namespace
             check(value == static_cast<int32_t>(expected.format),
                   std::format("  {} = {}", expected.name, static_cast<int32_t>(expected.format)).c_str());
         }
+        // ensure no kImageFormat* constant was added to core/binding.slang without a mirror entry here
+        for (unsigned int i = 0; i < root->getChildrenCount(); ++i) {
+            slang::DeclReflection* decl = root->getChild(i);
+            if (decl->getKind() != slang::DeclReflection::Kind::Variable) {
+                continue;
+            }
+            const std::string_view name = decl->getName();
+            if (name.starts_with("kImageFormat")) {
+                check(std::ranges::any_of(kImageFormats, [&](const ImageFormatConstant& c) { return c.name == name; }),
+                      std::format("  {} is checked in kImageFormats", name).c_str());
+            }
+        }
     }
 
     void dump(std::span<const Reflected> types)
@@ -924,12 +1023,14 @@ int main(int argc, char** argv)
         return 0;
     }
     check(!types.empty(), "types.slang declares structs");
+    std::set<std::string_view> visitedMirrors;
     for (const Reflected& type : types) {
         if (std::ranges::contains(kShaderOnly, std::string_view(type.name))) {
             continue;
         }
         const StructLayout* mirror = findMirror(type.name);
         if (check(mirror != nullptr, std::format("{} has a C++ mirror", type.name).c_str())) {
+            visitedMirrors.insert(mirror->name);
             verify(type, *mirror);
         }
     }
@@ -940,9 +1041,14 @@ int main(int argc, char** argv)
         for (const Reflected& type : checkTypes) {
             const StructLayout* mirror = findMirror(type.name);
             if (check(mirror != nullptr, std::format("{} has a C++ mirror", type.name).c_str())) {
+                visitedMirrors.insert(mirror->name);
                 verify(type, *mirror);
             }
         }
+    }
+    for (const StructLayout& mirror : kMirrors) {
+        check(visitedMirrors.contains(mirror.name),
+              std::format("{} mirror was visited in Slang reflection", mirror.name).c_str());
     }
     if (slang::IModule* rtxdiModule = slang.loadText("rtxdi_constants_layout", "lighting/rtxdi_constants.slang")) {
         const std::vector<Reflected> rtxdiTypes = reflectTypes(*rtxdiModule);
@@ -951,6 +1057,7 @@ int main(int argc, char** argv)
             verify(*constants, kRtxdiConstants);
         }
     }
+#ifdef ENGINE_HAS_NRC_LAYOUT
     if (slang::IModule* nrcModule = slang.loadText("nrc_constants_layout", "gi/nrc_constants.slang")) {
         const std::vector<Reflected> nrcTypes = reflectTypes(*nrcModule);
         for (const StructLayout* mirror : {&kNrcConstants, &kNrcHealth}) {
@@ -960,11 +1067,21 @@ int main(int argc, char** argv)
             }
         }
     }
+#endif
     if (slang::IModule* sharcModule = slang.loadText("sharc_constants_layout", "gi/sharc_constants.slang")) {
         const std::vector<Reflected> sharcTypes = reflectTypes(*sharcModule);
         for (const StructLayout* mirror : {&kSharcConstants, &kSharcCounters}) {
             const auto type = std::ranges::find(sharcTypes, mirror->name, &Reflected::name);
             if (check(type != sharcTypes.end(), std::format("sharc_constants.slang declares {}", mirror->name).c_str())) {
+                verify(*type, *mirror);
+            }
+        }
+    }
+    if (slang::IModule* ptlasModule = slang.loadText("rt_instances_layout", "passes/rt_instances.slang")) {
+        const std::vector<Reflected> ptlasTypes = reflectTypes(*ptlasModule);
+        for (const StructLayout* mirror : {&kPtlasWriteInstance, &kPtlasOperation, &kPtlasInstanceState}) {
+            const auto type = std::ranges::find(ptlasTypes, mirror->name, &Reflected::name);
+            if (check(type != ptlasTypes.end(), std::format("rt_instances.slang declares {}", mirror->name).c_str())) {
                 verify(*type, *mirror);
             }
         }

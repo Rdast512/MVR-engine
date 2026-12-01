@@ -82,48 +82,120 @@ float3 shadeInfiniteLightsExactly(GpuFrameRoot root, RAB_Surface surface, float3
     return radiance;
 }
 
-// M9.3 evaluates the cluster's deterministic top-K local lights (1 shadow ray each, STBN area UV jitter when enabled).
-// Unbiased: RAB_GetLightSampleTargetPdfForSurface excludes these same light indices from RIS / ReSTIR DI.
+// M9F.1 evaluates the world-space cascade cell's deterministic top-K physical light fixtures (1 shadow ray each,
+// 3D STBN draw for fixture-CDF triangle selection + area UV when enabled).
+// Unbiased: RAB_GetLightSampleTargetPdfForSurface excludes these same fixture IDs from RIS / ReSTIR DI / BRDF MIS,
+// and each drawn triangle inside a multi-triangle fixture is scaled by fixture.totalFlux / triFlux.
 float3 shadeDominantLightsDeterministically(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin, uint2 pixel,
                                             uint frameIndex)
 {
     const uint domCount = min(gameDominantLightCount(root), 4u);
-    if (domCount == 0u || root.dominantLightGrid == 0)
+    if (domCount == 0u || root.dominantLightGrid == 0 || root.lightFixtures == 0)
     {
         return float3(0.0, 0.0, 0.0);
     }
     // M9F SO-4 / SO-10: reuse per-surface dominant cache and hoisted BrdfView
-    const uint4 domLights = getDominantLightsForSurface(surface.position);
+    const uint4 domFixtures = getDominantLightsForSurface(surface.position);
     const BrdfView brdfView =
         ENGINE_HOIST_RIS_BRDF ? gRtxdiBridge.risBrdf
                               : prepareBrdfView(surface.normal, surface.diffuseAlbedo, surface.specularF0,
                                                 surface.roughness, surface.viewDir);
+    GpuLightFixture* fixtures = bdaPtr<GpuLightFixture>(root.lightFixtures);
     RTXDI_RandomSamplerState domRng = RTXDI_InitRandomSampler(pixel, frameIndex, 53u);
     float3 radiance = float3(0.0, 0.0, 0.0);
     for (uint slot = 0u; slot < domCount; ++slot)
     {
-        const uint lightIdx =
-            slot == 0u ? domLights.x : (slot == 1u ? domLights.y : (slot == 2u ? domLights.z : domLights.w));
-        if (lightIdx == kNoneIndex || lightIdx >= gRtxdiBridge.localLightCount)
+        const uint fixtureId =
+            slot == 0u ? domFixtures.x : (slot == 1u ? domFixtures.y : (slot == 2u ? domFixtures.z : domFixtures.w));
+        if (fixtureId == kNoneIndex || fixtureId >= root.lightFixtureCount)
         {
             continue;
         }
-        const RAB_LightInfo light = RAB_LoadLightInfo(lightIdx, false);
-        if (isLocalLightBehindSurface(light.light, surface.position, surface.geoNormal))
+        const GpuLightFixture fix = fixtures[fixtureId];
+        if (!(fix.totalFlux > 0.0) || fix.lightCount == 0u)
         {
             continue;
         }
-        const float2 uv = (kGameStbnSpec && gRtxdiBridge.stbnTexture != kNoneIndex)
-                              ? sampleStbn2(gRtxdiBridge.stbnTexture, pixel, frameIndex, 4u + slot)
-                              : float2(RTXDI_GetNextRandom(domRng), RTXDI_GetNextRandom(domRng));
-        const RAB_LightSample sample = RAB_SamplePolymorphicLight(light, surface, uv);
-        const float3 shade = shadeLightSamplePrepared(surface, brdfView, sample);
-        if (any(shade > 0.0))
+        // Conservative geometric backface cull against the fixture's bounding sphere
+        if (dot(fix.boundingSphere.xyz - surface.position, surface.geoNormal) + fix.boundingSphere.w <= 0.0)
+        {
+            continue;
+        }
+        // Single-light fixture (punctual or 1-triangle emitter): exact direct evaluation
+        if (fix.lightCount == 1u)
+        {
+            const RAB_LightInfo light = RAB_LoadLightInfo(fix.firstLightIndex, false);
+            if (isLocalLightBehindSurface(light.light, surface.position, surface.geoNormal))
+            {
+                continue;
+            }
+            const float2 uv = (kGameStbnSpec && gRtxdiBridge.stbnTexture != kNoneIndex)
+                                  ? sampleStbn2(gRtxdiBridge.stbnTexture, pixel, frameIndex, 4u + slot)
+                                  : float2(RTXDI_GetNextRandom(domRng), RTXDI_GetNextRandom(domRng));
+            const RAB_LightSample sample = RAB_SamplePolymorphicLight(light, surface, uv);
+            const float3 shade = shadeLightSamplePrepared(surface, brdfView, sample);
+            if (any(shade > 0.0))
+            {
+                float3 transmittance;
+                if (traceDirectLightVisibility(root, spawnOrigin, sample, transmittance))
+                {
+                    radiance += shade * transmittance;
+                }
+            }
+            continue;
+        }
+        // Multi-triangle physical fixture: 4-candidate zero-ray stratified RIS selects a front-facing triangle
+        // before tracing 1 shadow ray, eliminating 50/50 front/back Bernoulli flicker on bulbs/lanterns (100% unbiased)
+        const uint kFixtureRisCandidates = 4u;
+        const float4 stbnBase = (kGameStbnSpec && gRtxdiBridge.stbnTexture != kNoneIndex)
+                                    ? sampleStbn4(gRtxdiBridge.stbnTexture, pixel, frameIndex, 4u + slot)
+                                    : float4(RTXDI_GetNextRandom(domRng), RTXDI_GetNextRandom(domRng),
+                                             RTXDI_GetNextRandom(domRng), RTXDI_GetNextRandom(domRng));
+        float weightSum = 0.0;
+        float winTargetPdf = 0.0;
+        float3 winShade = float3(0.0, 0.0, 0.0);
+        RAB_LightSample winSample = RAB_EmptyLightSample();
+        [unroll]
+        for (uint c = 0u; c < kFixtureRisCandidates; ++c)
+        {
+            const float uTri = (stbnBase.x + float(c)) * (1.0 / float(kFixtureRisCandidates));
+            uint lightIdx = kNoneIndex;
+            float triFlux = 0.0;
+            if (!sampleLightInFixture(root, fix, uTri, lightIdx, triFlux))
+            {
+                continue;
+            }
+            const RAB_LightInfo light = RAB_LoadLightInfo(lightIdx, false);
+            if (isLocalLightBehindSurface(light.light, surface.position, surface.geoNormal))
+            {
+                continue;
+            }
+            const float2 uv = c == 0u ? stbnBase.yz
+                                      : float2(RTXDI_GetNextRandom(domRng), RTXDI_GetNextRandom(domRng));
+            const RAB_LightSample candSample = RAB_SamplePolymorphicLight(light, surface, uv);
+            const float3 candShade = shadeLightSamplePrepared(surface, brdfView, candSample);
+            const float targetPdf = luminance(candShade);
+            if (!(targetPdf > 0.0))
+            {
+                continue;
+            }
+            const float risWeight = targetPdf * (fix.totalFlux / triFlux);
+            weightSum += risWeight;
+            const float uSel = c == 0u ? stbnBase.w : RTXDI_GetNextRandom(domRng);
+            if (uSel * weightSum < risWeight)
+            {
+                winTargetPdf = targetPdf;
+                winShade = candShade;
+                winSample = candSample;
+            }
+        }
+        if (winTargetPdf > 0.0 && weightSum > 0.0)
         {
             float3 transmittance;
-            if (traceDirectLightVisibility(root, spawnOrigin, sample, transmittance))
+            if (traceDirectLightVisibility(root, spawnOrigin, winSample, transmittance))
             {
-                radiance += shade * transmittance;
+                const float invPdf = (weightSum * (1.0 / float(kFixtureRisCandidates))) / winTargetPdf;
+                radiance += winShade * (invPdf * transmittance);
             }
         }
     }

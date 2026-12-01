@@ -64,10 +64,27 @@ private:
     // the timer's collected frame that closed the last window
     uint64_t windowEnd = 0;
     uint32_t windowCount = 0;
+    uint64_t unsupportedFrames = 0;
     std::array<double, kGpuTimerScopeCount> sums{};
     std::array<float, kGpuTimerScopeCount> minimums = [] {
         std::array<float, kGpuTimerScopeCount> values{};
         values.fill(std::numeric_limits<float>::max());
         return values;
     }();
+    // multi-window sums for async compute and CPU rolling averages
+    double lightPrepWorldSum = 0.0;
+    double lightPrepMipsSum = 0.0;
+    double lightPrepPresampleSum = 0.0;
+    double lightPrepTotalSum = 0.0;
+    double dominantSelectSum = 0.0;
+    double dominantAssignSum = 0.0;
+    double dominantNeeAtSum = 0.0;
+    double dominantTotalSum = 0.0;
+    double rtInstanceWriteSum = 0.0;
+    double rtTlasBuildSum = 0.0;
+    double cpuDrawFrameSum = 0.0;
+    double cpuWaitsSum = 0.0;
+    double cpuRecordSum = 0.0;
+    double cpuFrameDataWriteSum = 0.0;
+    double cpuSubmitSum = 0.0;
 };

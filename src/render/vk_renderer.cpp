@@ -193,6 +193,15 @@ void Renderer::drawFrame()
         worldLights.dumpLightPdfStats(currentFrame, frameSync, scene, camera.cameraData.viewProj);
         hasDumpedLightPdfStats = true;
     }
+    // M9F SO-8 (V2): sync static Triangle BLAS toggle before RT scene preparation (env override wins for ABBA)
+    static const std::optional<bool> kStaticTriangleBlasEnv = []() -> std::optional<bool> {
+        const char* env = std::getenv("ENGINE_STATIC_TRIANGLE_BLAS");
+        if (env == nullptr || *env == '\0') {
+            return std::nullopt;
+        }
+        return std::string_view(env) == "1";
+    }();
+    rtScene.settings.isStaticTriangleBlasEnabled = kStaticTriangleBlasEnv.value_or(gameMode.isStaticTriangleBlasEnabled);
     // after the fence: prepare RT scene before reading isDlssEvaluated() so frame 0 of emissive-only scenes sees its
     // triangle lights and aligns camera jitter with DLSS-RR (m8 I14 F25)
     rtScene.prepareFrame(currentFrame, frameNumber - 1);
@@ -204,10 +213,20 @@ void Renderer::drawFrame()
         gameMode.pathRoughnessFloor != appliedGameMode.pathRoughnessFloor ||
         gameMode.isSharcGlossyBounce2Enabled != appliedGameMode.isSharcGlossyBounce2Enabled ||
         gameMode.isSharcAntiLeakEnabled != appliedGameMode.isSharcAntiLeakEnabled ||
-        gameMode.isStbnEnabled != appliedGameMode.isStbnEnabled;
+        gameMode.isStbnEnabled != appliedGameMode.isStbnEnabled ||
+        gameMode.isSecondaryDominantEnabled != appliedGameMode.isSecondaryDominantEnabled ||
+        gameMode.lightSampling != appliedGameMode.lightSampling ||
+        gameMode.isSecondaryDiffuseOnly != appliedGameMode.isSecondaryDiffuseOnly ||
+        gameMode.emissiveTailMode != appliedGameMode.emissiveTailMode ||
+        gameMode.maxSpecTraceRoughness != appliedGameMode.maxSpecTraceRoughness ||
+        gameMode.isEarlyCacheDiffuseEnabled != appliedGameMode.isEarlyCacheDiffuseEnabled ||
+        gameMode.isFastSecondaryHitEnabled != appliedGameMode.isFastSecondaryHitEnabled ||
+        gameMode.indirectResolution != appliedGameMode.indirectResolution;
     const bool isGameDiResetNeeded = gameMode.dominantLocalLights != appliedGameMode.dominantLocalLights ||
         gameMode.diDecorrelation != appliedGameMode.diDecorrelation ||
-        gameMode.isRegirBiasFixEnabled != appliedGameMode.isRegirBiasFixEnabled;
+        gameMode.isRegirBiasFixEnabled != appliedGameMode.isRegirBiasFixEnabled ||
+        gameMode.lightSampling != appliedGameMode.lightSampling ||
+        gameMode.emissiveTailMode != appliedGameMode.emissiveTailMode;
     if (isGameModeChanged) {
         isDlssHistoryValid = false;
     }
@@ -312,25 +331,44 @@ void Renderer::drawFrame()
         lastNrcSun = worldLights.sun;
         hasNrcChangeBaseline = true;
     }
-    if (!isNrcPaused() && !nrc.hasNewBounds(rtScene.getSceneBounds()) && nrc.isNetworkDiverged(currentFrame)) {
-        ZoneScopedN("NrcDivergedReset");
-        TracyMessageL("NRC network diverged");
+    const bool isNrcDiverged =
+        !isNrcPaused() && !nrc.hasNewBounds(rtScene.getSceneBounds()) && nrc.isNetworkDiverged(currentFrame);
+    if (!isNrcPaused() && nrc.isActive() && (isNrcResetRequested || isNrcDiverged)) {
+        ZoneScopedN("NrcReset");
+        TracyMessageL(isNrcDiverged ? "NRC network diverged" : "NRC network reset");
         const auto waitStart = std::chrono::steady_clock::now();
         finishPreviousFrame();
         deviceRef.waitIdle();
         cpuWaitsMs += toMs(waitStart, std::chrono::steady_clock::now());
         nrc.recreateNetwork();
+        isNrcResetRequested = false;
         isIndirectHistoryReset = true;
         isDlssHistoryValid = false;
+    } else if (!isNrcPaused() && !nrc.isActive()) {
+        // first configure() creates a fresh network, so no explicit recreate is needed
+        isNrcResetRequested = false;
     }
+    const bool isNrcHardCut = camera.isCut() || culling.isSceneLayoutChanged() || isLightSetChanged;
     nrc.prepareFrame(currentFrame, rtScene.getSceneBounds(), isNrcPaused(), isNrcSceneChanged,
-                     gameMode.isNrcSteadyQuietEnabled ? 128u : 0u);
+                     gameMode.isNrcSteadyQuietEnabled ? 128u : 0u, isNrcHardCut);
     const bool isSharcLayoutChanged =
         lastSharcLayoutGeneration != kNoneIndex && frameData.layoutGeneration() != lastSharcLayoutGeneration;
     lastSharcLayoutGeneration = frameData.layoutGeneration();
-    const bool isSharcDirty =
-        sharc.prepareFrame(currentFrame, frameNumber, isSharcActive(), targets.getExtent(),
-                           camera.cameraData.cameraPos, isSharcLayoutChanged || isLightSetChanged);
+    const bool isSharcSunChanged = hasSharcSunBaseline && worldLights.sun != lastSharcSun;
+    if (isSharcActive()) {
+        lastSharcSun = worldLights.sun;
+        hasSharcSunBaseline = true;
+    }
+    const bool isSharcGameIndirectChanged =
+        gameMode.emissiveTailMode != appliedGameMode.emissiveTailMode ||
+        gameMode.isSecondaryDiffuseOnly != appliedGameMode.isSecondaryDiffuseOnly ||
+        gameMode.isFastSecondaryHitEnabled != appliedGameMode.isFastSecondaryHitEnabled ||
+        gameMode.isSharcAntiLeakEnabled != appliedGameMode.isSharcAntiLeakEnabled ||
+        gameMode.isSharcGlossyBounce2Enabled != appliedGameMode.isSharcGlossyBounce2Enabled ||
+        gameMode.isSecondaryDominantEnabled != appliedGameMode.isSecondaryDominantEnabled;
+    const bool isSharcDirty = sharc.prepareFrame(
+        currentFrame, frameNumber, isSharcActive(), targets.getExtent(), camera.cameraData.cameraPos,
+        isSharcLayoutChanged || isLightSetChanged || isSharcSunChanged || isSharcGameIndirectChanged);
     if (isSharcDirty) {
         isIndirectHistoryReset = true;
         isDlssHistoryValid = false;
@@ -357,11 +395,25 @@ void Renderer::drawFrame()
         !rtxdi.isDirectReference() && gameMode.diDecorrelation == GameDiDecorrelationMode::Stagnancy &&
         willDiReuseTemporally;
     appliedDiStagnancyActive = needsDiStagnancy;
+    const bool isNeeAtRequested = rtxdi.directMode != DirectMode::Off && !rtxdi.isDirectReference() &&
+        gameMode.lightSampling == GameLightSamplingMode::NeeAt;
+    std::optional<ReSTIRDI_LocalLightSamplingMode> samplingModeOverride;
+    if (gameMode.lightSampling == GameLightSamplingMode::PowerRis ||
+        gameMode.lightSampling == GameLightSamplingMode::NeeAt) {
+        samplingModeOverride = ReSTIRDI_LocalLightSamplingMode::Power_RIS;
+    } else if (gameMode.lightSampling == GameLightSamplingMode::RegirFixed) {
+        samplingModeOverride = ReSTIRDI_LocalLightSamplingMode::ReGIR_RIS;
+    }
+    const bool isCascadeReset =
+        camera.isCut() || culling.isSceneLayoutChanged() || isLightSetChanged || isDiHistoryReset;
     dominantLights.prepareFrame(currentFrame, frameNumber,
                                 rtxdi.directMode != DirectMode::Off ? gameMode.dominantLocalLights : 0u,
-                                worldLights.localLightCount());
+                                isNeeAtRequested, isCascadeReset, worldLights.punctualLocalLightCount(),
+                                worldLights.localLightCount(), worldLights.areTriangleLightsSampled, rtScene,
+                                camera.cameraData.cameraPos);
     rtxdi.prepareFrame(currentFrame, frameNumber, indirectBounce == IndirectBounceMode::RestirGi,
-                       camera.cameraData.cameraPos, frameNumber - 1, needsDiStagnancy);
+                       camera.cameraData.cameraPos, frameNumber - 1, needsDiStagnancy, samplingModeOverride,
+                       gameMode.isRegirBiasFixEnabled);
     // M8.3 PERF-D2 / M9: lazily allocate/retire optional lighting targets before targets.prepareFrame writes GpuTargets
     const bool needsGiStagnancy = indirectBounce == IndirectBounceMode::RestirGi && rtxdi.isGiStagnancyEnabled();
     if (needsGiStagnancy) {
@@ -421,15 +473,46 @@ void Renderer::drawFrame()
                         isSharcDirty || isGameModeChanged);
     gpuTimer.collect(currentFrame);
     post.readBack(currentFrame);
-    // M9.2 C-H2-1: automatic 1-frame pre-exposure normalizes HDR color entering DLSS-RR without altering final output;
-    // lab overrides of dlssInputScale take precedence and keep framePreExposure = 1.0f
+    // M9.2 / M9F.3 C-H2-1: dead-banded (+/-0.05 EV) + slew-limited (0.5 EV/s) 1-frame pre-exposure normalizes HDR
+    // color entering DLSS-RR without causing exposure pumping on smooth camera pans; post.slang keeps exact
+    // exposure / framePreExposure so final output is unchanged.
     framePreExposure = 1.0f;
     isFramePreExposureActive = false;
-    if (dlssInputScale == 1.0f && gameMode.isPreExposureEnabled && isLitDlss) {
-        const float lastExp = post.getLastExposure().exposure;
-        if (std::isfinite(lastExp) && lastExp > 1e-5f) {
-            framePreExposure = std::clamp(lastExp, 1e-4f, 1e4f);
-            isFramePreExposureActive = true;
+    {
+        const auto preExpNow = std::chrono::steady_clock::now();
+        const float wallSec = lastPreExposureTime == std::chrono::steady_clock::time_point{}
+            ? (1.0f / 60.0f)
+            : std::chrono::duration<float>(preExpNow - lastPreExposureTime).count();
+        lastPreExposureTime = preExpNow;
+        const float dtSec = std::clamp(fixedFrameDeltaMs ? (*fixedFrameDeltaMs * 1e-3f) : wallSec, 1e-3f, 0.25f);
+        if (dlssInputScale == 1.0f && gameMode.isPreExposureEnabled && isLitDlss) {
+            if (!hasSlewPreExposure || camera.isCut() || culling.isSceneLayoutChanged() || isLightSetChanged) {
+                // span the MAX_FRAMES_IN_FLIGHT readback delay so slewPreExposure snaps once the post-cut exposure arrives
+                preExposureSnapFramesRemaining = MAX_FRAMES_IN_FLIGHT + 1u;
+            }
+            const float lastExp = post.getLastExposure().exposure;
+            if (std::isfinite(lastExp) && lastExp > 1e-5f) {
+                const float targetExp = std::clamp(lastExp, 1e-4f, 1e4f);
+                if (preExposureSnapFramesRemaining > 0) {
+                    slewPreExposure = targetExp;
+                    hasSlewPreExposure = true;
+                    --preExposureSnapFramesRemaining;
+                } else {
+                    const float deltaEv = std::log2(targetExp / slewPreExposure);
+                    constexpr float kDeadBandEv = 0.05f;
+                    constexpr float kMaxSlewEvPerSec = 0.5f;
+                    if (std::abs(deltaEv) > kDeadBandEv) {
+                        const float maxStepEv = kMaxSlewEvPerSec * dtSec;
+                        const float stepEv = std::clamp(deltaEv, -maxStepEv, maxStepEv);
+                        slewPreExposure = std::clamp(slewPreExposure * std::exp2(stepEv), 1e-4f, 1e4f);
+                    }
+                }
+                framePreExposure = slewPreExposure;
+                isFramePreExposureActive = true;
+            }
+        } else {
+            hasSlewPreExposure = false;
+            preExposureSnapFramesRemaining = 0;
         }
     }
     appliedGameMode = gameMode;
@@ -537,6 +620,15 @@ void Renderer::drawFrame()
                             .gameFlags = packGameFlags(appliedGameMode),
                             .gameParams = packGameParams(appliedGameMode),
                             .dominantLightGrid = dominantLights.gridAddress(currentFrame),
+                            .lightFixtures = dominantLights.fixturesAddress(currentFrame),
+                            .lightFixtureIds = dominantLights.fixtureIdsAddress(currentFrame),
+                            .lightFixtureCdf = dominantLights.fixtureCdfAddress(currentFrame),
+                            .neeAtCells = dominantLights.neeAtCellsAddress(currentFrame),
+                            .neeAtFeedback = dominantLights.neeAtFeedbackAddress(currentFrame),
+                            .neeAtVisCounters = dominantLights.neeAtVisCountersAddress(currentFrame),
+                            .lightFixtureCount = dominantLights.fixtureCount(),
+                            .gameParams2 = packGameParams2(appliedGameMode),
+                            .triToMeshlet = rtScene.triToMeshletAddress(),
                         });
         cpuFrameDataWriteMs = toMs(uboStart, std::chrono::steady_clock::now());
     }
@@ -815,6 +907,13 @@ void Renderer::recordRayCommands()
     // the frame root written after this recording carries the same glass state
     frameGlassFlags = glass.flags(rtScene.glassRowCount() > 0);
     frameGlassMaxLayers = glass.clampedMaxLayers();
+    // M9F Phase D C7: glass fast/minimal tiers cap layer walks (and minimal skips shadow transmittance RayQuery)
+    if (appliedGameMode.glassMode == GameGlassMode::Fast) {
+        frameGlassMaxLayers = std::min(frameGlassMaxLayers, 2u);
+    } else if (appliedGameMode.glassMode == GameGlassMode::Minimal) {
+        frameGlassMaxLayers = std::min(frameGlassMaxLayers, 1u);
+        frameGlassFlags &= ~GlassFlag::ShadowTransmittance;
+    }
     // moves on when an SDK call opens a new segment
     const vk::raii::CommandBuffer* cmd = &beginRaySegment();
     // this frame's guide writes and last frame's reservoir writes -> ray/combine passes; emitted here so Direct == Off
@@ -894,14 +993,19 @@ const vk::raii::CommandBuffer& Renderer::beginRaySegment()
 // NRC's and NGX's CUDA launches get a command buffer of their own: no engine state recorded before them reaches them,
 // and none they leave reaches the engine passes after them
 template <typename RecordSdk>
-const vk::raii::CommandBuffer& Renderer::recordIsolated(const vk::raii::CommandBuffer& cmd, RecordSdk&& recordSdk)
+const vk::raii::CommandBuffer& Renderer::recordIsolated(const vk::raii::CommandBuffer& cmd, GpuTimerScope splitScope,
+                                                        RecordSdk&& recordSdk)
 {
     // MG-P7: the first SDK segment ends the pre-acquire part
-    if (preSdkRaySegmentCount == 0) {
+    const bool isSplit = preSdkRaySegmentCount == 0;
+    if (isSplit) {
         preSdkRaySegmentCount = raySegmentCount;
     }
     cmd.end();
     const vk::raii::CommandBuffer& sdkCmd = beginRaySegment();
+    if (isSplit) {
+        gpuTimer.markSubmitSplit(sdkCmd, splitScope);
+    }
     std::forward<RecordSdk>(recordSdk)(sdkCmd);
     bindHeaps(sdkCmd);
     sdkCmd.end();
@@ -984,6 +1088,7 @@ void Renderer::submitComputeCommands()
     const vk::SemaphoreSubmitInfo rayWait{.semaphore = *frameSync.rayTimeline,
                                           .value = frameNumber - 1,
                                           .stageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                                       vk::PipelineStageFlagBits2::eCopy |
                                                        vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR};
     device.computeQueue.submit2(vk::SubmitInfo2{.waitSemaphoreInfoCount = 1,
                                                 .pWaitSemaphoreInfos = &rayWait,
@@ -1240,13 +1345,16 @@ void Renderer::recordDirectLight(const vk::raii::CommandBuffer& cmd)
     const bool isInfiniteExact = rtxdi.areDiInfiniteLightsExact();
     const bool hasSpotLights = worldLights.hasSpotLights();
     const bool useStbn = appliedGameMode.isStbnEnabled;
-    const bool hasDominantLights = dominantLights.isActive();
+    const bool hasDominantLights = dominantLights.isDominantActive();
+    const bool hasNeeAt = dominantLights.isNeeAtActive();
+    const uint32_t emissiveTailMode = std::to_underlying(appliedGameMode.emissiveTailMode);
     if (mode == DirectMode::StreamingRis) {
         gpuTimer.end(cmd, GpuTimerScope::RtxdiInitial);
         gpuTimer.end(cmd, GpuTimerScope::RtxdiTemporal);
         dispatchFullscreen(cmd, shaderObjects.getRtxdiStreamingRisShader(samplingMode, hasBrdfSamples, isInfiniteExact,
                                                                          hasGlassShadow, hasSpotLights, useStbn,
-                                                                         hasDominantLights));
+                                                                         hasDominantLights, hasNeeAt,
+                                                                         emissiveTailMode));
         gpuTimer.end(cmd, GpuTimerScope::RtxdiShade);
         return;
     }
@@ -1266,7 +1374,7 @@ void Renderer::recordDirectLight(const vk::raii::CommandBuffer& cmd)
     if (hasRisCandidates) {
         dispatchFullscreen(cmd, shaderObjects.getRtxdiInitialShader(samplingMode, hasBrdfSamples, isInfiniteExact,
                                                                     hasSpotLights, appliedDiStagnancyActive,
-                                                                    hasDominantLights));
+                                                                    hasDominantLights, hasNeeAt, emissiveTailMode));
         // initial reservoirs -> the temporal pass's loads and in-place stores
         cmd.pipelineBarrier2(dependency);
     }
@@ -1284,7 +1392,8 @@ void Renderer::recordDirectLight(const vk::raii::CommandBuffer& cmd)
         cmd, shaderObjects.getRtxdiShadeShader(rtxdi.isSpatialReuseEnabled(),
                                                std::to_underlying(rtxdi.getAppliedSpatialBiasCorrection()),
                                                rtxdi.isFinalVisibilityReused(), isInfiniteExact, hasGlassShadow,
-                                               hasSpotLights, useStbn, appliedDiStagnancyActive, hasDominantLights));
+                                               hasSpotLights, useStbn, appliedDiStagnancyActive, hasDominantLights,
+                                               hasNeeAt));
     gpuTimer.end(cmd, GpuTimerScope::RtxdiShade);
 }
 
@@ -1321,7 +1430,7 @@ const vk::raii::CommandBuffer& Renderer::recordIndirect(const vk::raii::CommandB
         debugView.view == DebugView::NrcCache || nrc.settings.resolveMode == NrcResolveMode::DirectCacheView;
     if (isNrcRecorded) {
         ZoneScopedN("NrcUpdate");
-        cmd = &recordIsolated(*cmd, [&](const vk::raii::CommandBuffer& sdkCmd) {
+        cmd = &recordIsolated(*cmd, GpuTimerScope::NrcUpdate, [&](const vk::raii::CommandBuffer& sdkCmd) {
 #ifdef TRACY_ENABLE
             TracyVkNamedZone(gpuCtx, gpuZoneNrcBeginFrame, *sdkCmd, "GPU_NrcBeginFrame", gpuTrace);
 #endif
@@ -1341,9 +1450,16 @@ const vk::raii::CommandBuffer& Renderer::recordIndirect(const vk::raii::CommandB
         TracyVkNamedZone(gpuCtx, gpuZoneSharcUpdate, **cmd, "GPU_SharcUpdate", gpuTrace);
 #endif
         const uint32_t sharcUpdateOptions = appliedGameMode.isSharcAntiLeakEnabled ? 2u : 0u;
+        const bool hasSharcDominant =
+            dominantLights.isDominantActive() && appliedGameMode.isSecondaryDominantEnabled;
+        const bool hasSharcNeeAt = dominantLights.isNeeAtActive();
+        const uint32_t emissiveTailMode = std::to_underlying(appliedGameMode.emissiveTailMode);
         sharc.recordUpdate(*cmd, currentFrame, frameRoot,
                            shaderObjects.getSharcUpdateShader(hasGlassShadow, pathSamplingMode, isPathInfiniteExact,
-                                                              hasSpotLights, sharcUpdateOptions));
+                                                              hasSpotLights, sharcUpdateOptions, hasSharcDominant,
+                                                              hasSharcNeeAt, appliedGameMode.isSecondaryDiffuseOnly,
+                                                              emissiveTailMode,
+                                                              appliedGameMode.isFastSecondaryHitEnabled));
     }
     gpuTimer.end(*cmd, GpuTimerScope::SharcUpdate);
     if (isSharcRecorded) {
@@ -1385,17 +1501,26 @@ const vk::raii::CommandBuffer& Renderer::recordIndirect(const vk::raii::CommandB
             ? ((appliedGameMode.isSharcGlossyBounce2Enabled ? 1u : 0u) |
                (appliedGameMode.isSharcAntiLeakEnabled ? 2u : 0u))
             : 0u;
+        const bool hasSecondaryDominant =
+            dominantLights.isDominantActive() && appliedGameMode.isSecondaryDominantEnabled;
+        const bool hasNeeAt = dominantLights.isNeeAtActive();
+        const uint32_t emissiveTailMode = std::to_underlying(appliedGameMode.emissiveTailMode);
+        const bool isCheckerboardIndirect = indirectBounce == IndirectBounceMode::RawPt && !isGeneralIndirect &&
+            appliedGameMode.indirectResolution == GameIndirectResolution::Checkerboard;
         recordIndirectPass(
             *cmd,
             shaderObjects.getIndirectShader(variant, hasGlassShadow, pathSamplingMode, isPathInfiniteExact,
                                             hasSpotLights, appliedGameMode.isStbnEnabled, indirectSplitMode,
-                                            isMultiBounce, appliedGameMode.isPathRoughnessRegEnabled, sharcOptions),
+                                            isMultiBounce, appliedGameMode.isPathRoughnessRegEnabled, sharcOptions,
+                                            hasSecondaryDominant, hasNeeAt, appliedGameMode.isSecondaryDiffuseOnly,
+                                            emissiveTailMode, appliedGameMode.isEarlyCacheDiffuseEnabled,
+                                            appliedGameMode.isFastSecondaryHitEnabled, isCheckerboardIndirect),
             frameRoot, targets.getExtent(), rtxdi.isSecondaryResamplingEffective());
     }
     gpuTimer.end(*cmd, GpuTimerScope::Indirect);
     if (isNrcRecorded) {
         ZoneScopedN("NrcTrain");
-        cmd = &recordIsolated(*cmd, [&](const vk::raii::CommandBuffer& sdkCmd) {
+        cmd = &recordIsolated(*cmd, GpuTimerScope::NrcTrain, [&](const vk::raii::CommandBuffer& sdkCmd) {
 #ifdef TRACY_ENABLE
             TracyVkNamedZone(gpuCtx, gpuZoneNrcTrain, *sdkCmd, "GPU_NrcTrain", gpuTrace);
 #endif
@@ -1406,7 +1531,11 @@ const vk::raii::CommandBuffer& Renderer::recordIndirect(const vk::raii::CommandB
     const bool isNrcDebugResolve = isNrcRecorded && nrc.isDebugResolveActive();
     // the cache view shows the query at the primary instead; debug resolve overwrites indirectRadiance directly.
     // nrcBoundary at the end of recordTrain already orders indirect -> nrcResolve
-    if (isNrcRecorded && !isCacheView && !isNrcDebugResolve) {
+    if (isNrcDebugResolve) {
+        cmd = &recordIsolated(*cmd, GpuTimerScope::NrcResolve, [&](const vk::raii::CommandBuffer& sdkCmd) {
+            nrc.recordDebugResolve(sdkCmd, targets.getIndirectRadianceImage(), targets.getExtent());
+        });
+    } else if (isNrcRecorded && !isCacheView) {
         ZoneScopedN("NrcResolve");
 #ifdef TRACY_ENABLE
         TracyVkNamedZone(gpuCtx, gpuZoneNrcResolve, **cmd, "GPU_NrcResolve", gpuTrace);
@@ -1416,13 +1545,7 @@ const vk::raii::CommandBuffer& Renderer::recordIndirect(const vk::raii::CommandB
         nrc.recordHealthReadback(*cmd, currentFrame);
     }
     gpuTimer.end(*cmd, GpuTimerScope::NrcResolve);
-    if (isNrcDebugResolve) {
-        gpuTimer.end(*cmd, GpuTimerScope::GiTemporal);
-        gpuTimer.end(*cmd, GpuTimerScope::GiShade);
-        cmd = &recordIsolated(*cmd, [&](const vk::raii::CommandBuffer& sdkCmd) {
-            nrc.recordDebugResolve(sdkCmd, targets.getIndirectRadianceImage(), targets.getExtent());
-        });
-    } else if (indirectBounce == IndirectBounceMode::RawPt) {
+    if (isNrcDebugResolve || indirectBounce == IndirectBounceMode::RawPt) {
         // M8.3 PERF-D1: indirect.slang (+ nrc_resolve.slang) wrote indirectRadiance directly; combineBarrier orders it
         gpuTimer.end(*cmd, GpuTimerScope::GiTemporal);
         gpuTimer.end(*cmd, GpuTimerScope::GiShade);
@@ -1493,7 +1616,20 @@ const vk::raii::CommandBuffer& Renderer::recordReconstruction(const vk::raii::Co
         .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead | accumulationAccess,
     };
     cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &combineBarrier});
-    dispatchFullscreen(cmd, shaderObjects.frameShaders.combine);
+    const bool isDirectEnabled =
+        rtxdi.getAppliedDirectMode() != DirectMode::Off && (extraFrameFlags & FrameFlag::DlssInputIndirectOnly) == 0;
+    const bool isIndirectEnabled =
+        indirectBounce != IndirectBounceMode::Off && (extraFrameFlags & FrameFlag::DlssInputDirectOnly) == 0;
+    const bool isCacheView =
+        debugView.view == DebugView::NrcCache || nrc.settings.resolveMode == NrcResolveMode::DirectCacheView;
+    const bool isGeneralIndirect =
+        rtxdi.giReferenceBounces > 0 || isCacheView || rtxdi.isSecondaryResamplingEffective();
+    const bool isCheckerboardIndirect = isIndirectEnabled && indirectBounce == IndirectBounceMode::RawPt &&
+        !isGeneralIndirect && appliedGameMode.indirectResolution == GameIndirectResolution::Checkerboard;
+    const bool hasSoftClamp = isIndirectEnabled && appliedGameMode.preDenoiserSoftClamp > 0.0f;
+    const bool hasAccumulation = appliedAccumulationMode != DlssInputAccumulationMode::None;
+    dispatchFullscreen(cmd, shaderObjects.getCombineShader(isDirectEnabled, isIndirectEnabled, hasSoftClamp,
+                                                           isCheckerboardIndirect, hasAccumulation));
     gpuTimer.end(cmd, GpuTimerScope::Combine);
     // M9.2 / M9F SO-3: tile-indirect mirror Primary Surface Replacement runs before glass so glass-refined specular
     // hit distances are preserved (A12); dispatches 0 groups on mirror-free scenes
@@ -1598,7 +1734,8 @@ const vk::raii::CommandBuffer& Renderer::recordReconstruction(const vk::raii::Co
     TracyVkCtx const gpuCtx = gpuTrace ? tracyContext->getHandle() : nullptr;
 #endif
     // NGX binds its own pipelines and descriptor sets, which invalidate the heap bindings
-    const vk::raii::CommandBuffer& postCmd = recordIsolated(cmd, [&](const vk::raii::CommandBuffer& sdkCmd) {
+    const vk::raii::CommandBuffer& postCmd =
+        recordIsolated(cmd, GpuTimerScope::Dlss, [&](const vk::raii::CommandBuffer& sdkCmd) {
 #ifdef TRACY_ENABLE
         TracyVkNamedZone(gpuCtx, gpuZoneDlss, *sdkCmd, "GPU_Dlss", gpuTrace);
 #endif
@@ -1694,20 +1831,28 @@ void Renderer::recordGlass(const vk::raii::CommandBuffer& cmd)
     if (!isGlassRecorded[currentFrame]) {
         return;
     }
-    // combine's noisyColor writes -> the glass pass's read-modify-write
+    // combine's noisyColor and psr's guide/hit-distance/reflection-MV writes -> the glass pass's reads & RMW
     const vk::MemoryBarrier2 colorBarrier{
         .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
         .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
         .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead |
+            vk::AccessFlagBits2::eShaderStorageWrite,
     };
     cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &colorBarrier});
     recordCounterReset(cmd, glassCounters[currentFrame]);
     const bool hasGlassShadow = (frameGlassFlags & GlassFlag::ShadowTransmittance) != 0;
+    const bool hasDominant = dominantLights.isDominantActive();
+    const bool hasSecondaryDominant = hasDominant && appliedGameMode.isSecondaryDominantEnabled;
+    const bool hasNeeAt = dominantLights.isNeeAtActive();
+    const uint32_t emissiveTailMode = std::to_underlying(appliedGameMode.emissiveTailMode);
+    const uint32_t glassMode = std::to_underlying(appliedGameMode.glassMode);
     dispatchFullscreen(
         cmd, shaderObjects.getGlassShader(hasGlassShadow, rtxdi.isSecondaryResamplingEffective(),
                                           std::to_underlying(rtxdi.getAppliedLocalLightSamplingMode()),
-                                          rtxdi.arePathInfiniteLightsExact(), worldLights.hasSpotLights()));
+                                          rtxdi.arePathInfiniteLightsExact(), worldLights.hasSpotLights(),
+                                          appliedGameMode.isStbnEnabled, hasDominant, hasSecondaryDominant, hasNeeAt,
+                                          emissiveTailMode, glassMode));
     // the counters are read on the host after the slot's fence; noisyColor's consumers order themselves
     recordCounterReadback(cmd, glassCounters[currentFrame]);
 }

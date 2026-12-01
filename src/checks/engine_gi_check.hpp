@@ -37,10 +37,11 @@ public:
                                      RadianceCacheMode& radianceCache, DebugViewSettings& debugView);
     // after the frame's fence; true once every pose is compared and the summary is logged
     [[nodiscard]] bool endFrame(const std::optional<DisplayCapture>& capture);
-    // another check scene is measured only: nothing gated is no failure there
+    // another check scene is measured only: nothing gated is no failure there, but fatal errors / NaNs still fail
     [[nodiscard]] bool isPassed() const noexcept
     {
-        return isFinished && passedCount == checkCount && (checkCount > 0 || scene != CheckScene::Sponza);
+        return isFinished && fatalFailures == 0 && passedCount == checkCount &&
+            (checkCount > 0 || scene != CheckScene::Sponza);
     }
 
 private:
@@ -210,4 +211,5 @@ private:
     double noiseFloorTileP90 = 0.0;
     uint32_t checkCount = 0;
     uint32_t passedCount = 0;
+    uint32_t fatalFailures = 0;
 };

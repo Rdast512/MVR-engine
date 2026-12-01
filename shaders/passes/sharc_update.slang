@@ -18,18 +18,6 @@ import raytracing.trace;
 // M9.4 SHaRC options specialization (bit 1: symmetric thin-wall normal offset matching indirect.slang)
 [vk::constant_id(28)] const uint kGameSharcOptionsSpec = 0u;
 
-static const float kSharcAntiLeakMaxOffset = 0.05;
-
-float3 applySharcUpdateAntiLeak(SharcUpdateParams sharcParams, float3 worldPos, float3 geoNormal)
-{
-    if ((kGameSharcOptionsSpec & 2u) != 0u)
-    {
-        const float vox = sharcUpdateVoxelSizeAt(sharcParams, worldPos);
-        return worldPos + geoNormal * min(vox * 0.25, kSharcAntiLeakMaxOffset);
-    }
-    return worldPos;
-}
-
 // SHaRC sparse update pass (M8.4, spec/m8/m8_4_sharc_cache.md §4.1): 1/(downscale^2) jittered G-buffer pixels trace
 // inline compute rayQueryEXT paths keeping SharcUpdatePath in registers (0 B path-state buffer vs RTXPT's 33-133 MiB).
 // Emissive is always kept separate from cached radiance so vertex 0 never double-counts sampled light triangles.
@@ -42,14 +30,33 @@ static const uint kSharcUpdateTile = 8;
 static const uint kSharcUpdatePathSeed = 44;
 static const uint kSharcUpdateLightSeed = 45;
 
-float3 clampSharcDirect(float3 directLighting, float clampLimit)
+// M9F.4 C-M84-5: exposure-relative firefly clamp (fireflyClamp is in displayed nits, scaled by 1/exposure)
+float3 clampSharcDirect(float3 directLighting, float effectiveClampLimit)
 {
-    if (clampLimit <= 0.0)
+    if (effectiveClampLimit <= 0.0)
     {
         return directLighting;
     }
     const float luma = luminance(directLighting);
-    return luma > clampLimit ? directLighting * (clampLimit / luma) : directLighting;
+    return luma > effectiveClampLimit ? directLighting * (effectiveClampLimit / luma) : directLighting;
+}
+
+// M9F.4: deterministic dominant-2 fixtures + NEE-AT tail on SHaRC update vertices (DCE'd on 1.0 presets)
+float3 sharcDirectLightAt(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin, GpuRtxdiConstants constants,
+                          inout RTXDI_RandomSamplerState rng, inout RTXDI_RandomSamplerState coherentRng,
+                          uint maxLocalLightSamples)
+{
+    if (kGameSecondaryDominantSpec && kGameDominantLightsSpec && gRtxdiBridge.dominantLightCount > 0u &&
+        root.dominantLightGrid != 0 && root.lightFixtures != 0)
+    {
+        const uint domCount = min(gRtxdiBridge.dominantLightCount, 2u);
+        gRtxdiBridge.activeDominantCount = domCount;
+        float3 rad = directLightAt(root, surface, spawnOrigin, constants, rng, coherentRng, maxLocalLightSamples);
+        rad += shadeDominantFixturesAtVertex(root, surface, spawnOrigin, rng, domCount);
+        gRtxdiBridge.activeDominantCount = 0u;
+        return rad;
+    }
+    return directLightAt(root, surface, spawnOrigin, constants, rng, coherentRng, maxLocalLightSamples);
 }
 
 void recordSharcOverflow(GpuSharcConstants sharc, bool isOverflow)
@@ -77,10 +84,24 @@ void sharcUpdateMain(uint3 id : SV_DispatchThreadID)
     {
         return;
     }
+    const GpuTargets targets = loadTargets(root);
+    const float rawExposure =
+        WaveIsFirstLane() ? storageTex2D<float, kImageFormatR32f>(targets.exposureStorage)[uint2(0, 0)] : 0.0;
+    const float exposureVal = WaveReadLaneFirst(rawExposure);
+    const float effectiveClamp =
+        sharc.fireflyClamp > 0.0
+            ? sharc.fireflyClamp / ((isfinite(exposureVal) && exposureVal > 1.0e-4) ? exposureVal : 1.0)
+            : 0.0;
+
     rtxdiBridgeInit(root);
+    if (kGameDominantLightsSpec)
+    {
+        gRtxdiBridge.activeDominantCount = 0u;
+    }
     const GpuRtxdiConstants rtxdiConstants = loadRtxdiConstants(root);
     const SharcUpdateParams sharcParams = sharcUpdateParamsFrom(sharc);
-    const uint frameIndex = root.frameIndex;
+    const uint frameIndex = rtxdiConstants.runtime.frameIndex;
+    const bool isAntiLeak = (kGameSharcOptionsSpec & 2u) != 0u;
 
     RTXDI_RandomSamplerState pathRng = RTXDI_InitRandomSampler(launch, frameIndex, kSharcUpdatePathSeed);
     RTXDI_RandomSamplerState lightRng = RTXDI_InitRandomSampler(launch, frameIndex, kSharcUpdateLightSeed);
@@ -108,12 +129,12 @@ void sharcUpdateMain(uint3 id : SV_DispatchThreadID)
         primary.roughness = max(primary.roughness, sharc.minRoughnessOverride);
         const float3 primarySpawn = rasterRayOrigin(primary);
         const float3 direct0 = clampSharcDirect(
-            directLightAt(root, primary, primarySpawn, rtxdiConstants, lightRng, coherentRng,
-                          sharc.updateLocalLightSamples),
-            sharc.fireflyClamp);
+            sharcDirectLightAt(root, primary, primarySpawn, rtxdiConstants, lightRng, coherentRng,
+                               sharc.updateLocalLightSamples),
+            effectiveClamp);
 
         // Vertex 0 has no predecessor in sharcState, so separate emissive has nothing to back-propagate to
-        const float3 updatePos0 = applySharcUpdateAntiLeak(sharcParams, primary.position, primary.geoNormal);
+        const float3 updatePos0 = sharcApplyAntiLeakOffset(sharcParams, primary.position, primary.geoNormal, isAntiLeak);
         const SharcUpdateHitData hitData0 = sharcMakeUpdateHitData(
             sharc, updatePos0, primary.geoNormal, primary.diffuseAlbedo, primary.specularF0,
             float3(0.0, 0.0, 0.0));
@@ -158,11 +179,12 @@ void sharcUpdateMain(uint3 id : SV_DispatchThreadID)
         vertex.surface.roughness = max(vertex.surface.roughness, sharc.minRoughnessOverride);
         const float3 spawnOrigin = safeSpawnPoint(hit, vertex.surface.geoNormal);
         const float3 direct = clampSharcDirect(
-            directLightAt(root, vertex.surface, spawnOrigin, rtxdiConstants, lightRng, coherentRng,
-                          sharc.updateLocalLightSamples),
-            sharc.fireflyClamp);
+            sharcDirectLightAt(root, vertex.surface, spawnOrigin, rtxdiConstants, lightRng, coherentRng,
+                               sharc.updateLocalLightSamples),
+            effectiveClamp);
 
-        const float3 updatePos = applySharcUpdateAntiLeak(sharcParams, vertex.surface.position, vertex.surface.geoNormal);
+        const float3 updatePos =
+            sharcApplyAntiLeakOffset(sharcParams, vertex.surface.position, vertex.surface.geoNormal, isAntiLeak);
         const SharcUpdateHitData hitData = sharcMakeUpdateHitData(
             sharc, updatePos, vertex.surface.geoNormal, vertex.surface.diffuseAlbedo,
             vertex.surface.specularF0, vertex.emissive);

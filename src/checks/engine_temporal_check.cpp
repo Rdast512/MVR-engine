@@ -113,6 +113,11 @@ EngineTemporalCheck::EngineTemporalCheck(Kind kind) : kind(kind), steps(buildSte
         });
     }
     logInfo(std::format("{} check: {} steps, results follow", kindName(kind), steps.size()), "TemporalCheck");
+    if (steps.empty()) {
+        logError(std::format("{} check: no steps matched for this scene/filter", kindName(kind)), "TemporalCheck");
+        ++failedCount;
+        isFinished = true;
+    }
 }
 
 const char* EngineTemporalCheck::glassStateName(GlassState state)
@@ -440,7 +445,7 @@ EngineTemporalCheck::Request EngineTemporalCheck::beginFrame(Camera& camera, Ren
 {
     Request request;
     RtxdiContext& rtxdi = renderer.getRtxdi();
-    if (isFinished) {
+    if (isFinished || stepIndex >= steps.size()) {
         rtxdi.frameIndexOverride.reset();
         camera.jitterPhaseOverride.reset();
         return request;
@@ -480,7 +485,7 @@ EngineTemporalCheck::Request EngineTemporalCheck::beginFrame(Camera& camera, Ren
 
 bool EngineTemporalCheck::endFrame(const Camera& camera, const std::optional<DisplayCapture>& capture)
 {
-    if (isFinished) {
+    if (isFinished || stepIndex >= steps.size()) {
         return true;
     }
     if (frame < kStartupFrames) {
@@ -802,6 +807,7 @@ void EngineTemporalCheck::logDirectBias(const Step& step, const std::vector<doub
         referenceTotal += directReference[texel];
     }
     if (referenceTotal <= 0.0) {
+        fail(std::format("{}: DI reference is black", stepLabel(step)));
         return;
     }
     const TileErrors tiles = compareTiles(mean, directReference, extent, kDirectTileSize);

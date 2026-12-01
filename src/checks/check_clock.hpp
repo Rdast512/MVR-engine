@@ -3,6 +3,7 @@
 #include "../static_headers/logger.hpp"
 
 #include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <format>
 #include <string_view>
@@ -21,7 +22,7 @@
     const std::string_view view(text);
     float fps = 0.0f;
     const auto [end, error] = std::from_chars(view.data(), view.data() + view.size(), fps);
-    if (error != std::errc{} || end != view.data() + view.size() || !(fps > 0.0f)) {
+    if (error != std::errc{} || end != view.data() + view.size() || !std::isfinite(fps) || !(fps > 0.0f)) {
         logError(std::format("ENGINE_CHECK_FPS='{}' is not a positive number; using {}", view, kDefaultFps), "Checks");
         return 1000.0f / kDefaultFps;
     }

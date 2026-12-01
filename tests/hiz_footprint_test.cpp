@@ -47,6 +47,7 @@ namespace
     {
         const char* name;
         Sphere sphere;
+        bool isVisible;
         bool isTestable;
         // only checked when testable
         std::array<float, 4> uvRect;
@@ -117,23 +118,27 @@ namespace
     constexpr float kCentered = 0.5f / 9.0f;
 
     const std::array kCases = {
-        Expected{"centered", {0.0f, 0.0f, -10.0f, 1.0f}, true,
+        Expected{"centered", {0.0f, 0.0f, -10.0f, 1.0f}, true, true,
                  {0.5f - kCentered, 0.5f - kCentered, 0.5f + kCentered, 0.5f + kCentered}, -9.0f, 6.0f},
         // x in [4, 6]: min at the far face (4 / 11), max at the near face (6 / 9)
-        Expected{"offset", {5.0f, 0.0f, -10.0f, 1.0f}, true,
+        Expected{"offset", {5.0f, 0.0f, -10.0f, 1.0f}, true, true,
                  {0.5f + 2.0f / 11.0f, 0.5f - kCentered, 0.5f + 1.0f / 3.0f, 0.5f + kCentered}, -9.0f, 7.0f},
         // x in [-0.113, 1.887], both ends at the near face. One mip finer the rect would start at 0.9 of a texel and
         // span 1.78 more, straddling three texels, so the 1-texel mip stays
-        Expected{"straddles, no refinement", {0.887f, 0.0f, -10.0f, 1.0f}, true,
+        Expected{"straddles, no refinement", {0.887f, 0.0f, -10.0f, 1.0f}, true, true,
                  {0.5f - 0.113f / 18.0f, 0.5f - kCentered, 0.5f + 1.887f / 18.0f, 0.5f + kCentered}, -9.0f, 7.0f},
-        Expected{"right edge, clamped", {12.0f, 0.0f, -10.0f, 1.0f}, true,
+        // touches the right frustum plane at far corner (x = 11 == -z = 11): still visible, clamped to u = 1
+        Expected{"right edge, clamped", {12.0f, 0.0f, -10.0f, 1.0f}, true, true,
                  {1.0f, 0.5f - kCentered, 1.0f, 0.5f + kCentered}, -9.0f, 6.0f},
-        Expected{"tiny and far", {0.0f, 0.0f, -50.0f, 0.001f}, true,
+        // strictly past the right frustum plane (x in [12, 14] > max -z = 11): frustum-culled
+        Expected{"off right, culled", {13.0f, 0.0f, -10.0f, 1.0f}, false, true,
+                 {1.0f, 0.5f - kCentered, 1.0f, 0.5f + kCentered}, -9.0f, 6.0f},
+        Expected{"tiny and far", {0.0f, 0.0f, -50.0f, 0.001f}, true, true,
                  {0.5f - 0.0005f / 49.999f, 0.5f - 0.0005f / 49.999f, 0.5f + 0.0005f / 49.999f,
                   0.5f + 0.0005f / 49.999f},
                  -49.999f, 0.0f},
-        Expected{"crosses near plane", {0.0f, 0.0f, -0.5f, 1.0f}, false, {}, 0.0f, 0.0f},
-        Expected{"behind camera", {0.0f, 0.0f, 5.0f, 1.0f}, false, {}, 0.0f, 0.0f},
+        Expected{"crosses near plane", {0.0f, 0.0f, -0.5f, 1.0f}, true, false, {}, 0.0f, 0.0f},
+        Expected{"behind camera", {0.0f, 0.0f, 5.0f, 1.0f}, false, false, {}, 0.0f, 0.0f},
     };
 
     bool isNear(float actual, float expected) { return std::fabs(actual - expected) <= kTolerance; }
@@ -141,7 +146,8 @@ namespace
     // the box path must reproduce the sphere path: same corners, same accumulation
     void verifyBoxPath(const float* sphereRow, const float* boxRow)
     {
-        const bool isValid = sphereRow[6] != 0.0f;
+        const uint32_t sphereFlags = static_cast<uint32_t>(std::lround(sphereRow[6]));
+        const bool isValid = (sphereFlags & 1u) != 0u;
         bool isMatch = boxRow[6] == sphereRow[6] && boxRow[7] == sphereRow[7];
         if (isValid) {
             for (size_t i = 0; i < 4; ++i) {
@@ -156,10 +162,14 @@ namespace
     {
         const float* rect = row;
         const float* info = row + 4;
-        const bool isTestable = info[2] != 0.0f;
+        const uint32_t flags = static_cast<uint32_t>(std::lround(info[2]));
+        const bool isTestable = (flags & 1u) != 0u;
+        const bool isVisible = (flags & 2u) != 0u;
         const bool isSubPixel = info[3] != 0.0f;
-        std::printf("  %s: testable %d rect (%.5f %.5f %.5f %.5f) depth %.6f lod %.0f sub-pixel %d\n", expected.name,
-                    isTestable, rect[0], rect[1], rect[2], rect[3], info[0], info[1], isSubPixel);
+        std::printf("  %s: visible %d testable %d rect (%.5f %.5f %.5f %.5f) depth %.6f lod %.0f sub-pixel %d\n",
+                    expected.name, isVisible, isTestable, rect[0], rect[1], rect[2], rect[3], info[0], info[1],
+                    isSubPixel);
+        check(isVisible == expected.isVisible, "  frustum visibility");
         check(isTestable == expected.isTestable, expected.name);
         verifyBoxPath(row, row + 8);
         if (!expected.isTestable || !isTestable) {
@@ -225,7 +235,7 @@ int main()
         VkCommandBuffer cmd = vulkan.beginCommands();
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-        vkCmdDispatch(cmd, 1, 1, 1);
+        vkCmdDispatch(cmd, (kCount + 63u) / 64u, 1, 1);
         VkMemoryBarrier hostBarrier{};
         hostBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         hostBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;

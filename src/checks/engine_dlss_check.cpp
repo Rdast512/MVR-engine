@@ -56,9 +56,10 @@ std::vector<EngineDlssCheck::Step> EngineDlssCheck::buildSteps()
 
 EngineDlssCheck::EngineDlssCheck() : steps(buildSteps())
 {
-    logInfo(std::format("DLSS-RR check ({}): {} steps, results follow",
-                        scene == CheckScene::BistroCafe ? "bistro_cafe" : "sponza", steps.size()),
-            "DlssCheck");
+    const char* sceneName = scene == CheckScene::BistroCafe ? "bistro_cafe"
+        : scene == CheckScene::Bistro                       ? "bistro"
+                                                            : "sponza";
+    logInfo(std::format("DLSS-RR check ({}): {} steps, results follow", sceneName, steps.size()), "DlssCheck");
 }
 
 void EngineDlssCheck::startStep(Camera& camera, Renderer& renderer)
@@ -75,7 +76,13 @@ void EngineDlssCheck::startStep(Camera& camera, Renderer& renderer)
     renderer.radianceCache = RadianceCacheMode::Off;
     // keep glass off during clean synthetic radiance check so only DLSS-RR and its guides are exercised
     renderer.glass.isPassEnabled = false;
-    renderer.getWorldLights().sun.isEnabled = scene != CheckScene::BistroCafe;
+    WorldLights::Sun& sun = renderer.getWorldLights().sun;
+    sun = WorldLights::defaultSun();
+    sun.isEnabled = scene != CheckScene::BistroCafe;
+    if (scene == CheckScene::Bistro) {
+        sun.azimuthDegrees = kBistroGlassSunAzimuthDegrees;
+        sun.elevationDegrees = kBistroGlassSunElevationDegrees;
+    }
     PostProcess& post = renderer.getPost();
     post.settings.isAutoExposure = false;
     post.settings.manualEv = 0.0f;
@@ -120,6 +127,7 @@ EngineDlssCheck::Request EngineDlssCheck::beginFrame(Camera& camera, Renderer& r
 {
     Request request;
     if (isFinished) {
+        camera.jitterPhaseOverride.reset();
         return request;
     }
     renderer.fixedFrameDeltaMs = frameDeltaMs;
@@ -135,9 +143,11 @@ EngineDlssCheck::Request EngineDlssCheck::beginFrame(Camera& camera, Renderer& r
         startStep(camera, renderer);
     }
     const Step& step = steps[stepIndex];
-    if (step.isPanning && stepFrame >= step.warmupFrames) {
+    // pan through warmup too (after frame 0's cut) so DLSS-RR history settles in steady-state motion
+    if (step.isPanning && stepFrame >= 1) {
         camera.rotate(kPanYawDeltaPerFrame, 0.0f);
     }
+    camera.jitterPhaseOverride = stepFrame;
     isCaptureRequested = stepFrame >= step.warmupFrames;
     request.shouldCapture = isCaptureRequested;
     return request;

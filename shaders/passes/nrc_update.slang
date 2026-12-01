@@ -95,7 +95,7 @@ void nrcUpdateMain(uint3 id : SV_DispatchThreadID)
     rtxdiBridgeInit(root);
     const NrcConstants nrcConstants = nrcBridgeInit(root);
     const GpuRtxdiConstants rtxdiConstants = loadRtxdiConstants(root);
-    const uint frameIndex = root.frameIndex;
+    const uint frameIndex = rtxdiConstants.runtime.frameIndex;
     // the training launch is the path's identity; the light RNG follows the DI tile-coherence flag like indirect
     RTXDI_RandomSamplerState rng = RTXDI_InitRandomSampler(launch, frameIndex, kNrcUpdatePathSeed);
     RTXDI_RandomSamplerState lightRng = RTXDI_InitRandomSampler(launch, frameIndex, kNrcUpdateLightSeed);

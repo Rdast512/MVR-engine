@@ -70,6 +70,8 @@ struct ModelAllocation {
     ElementRange nodes;        // GeometryStore::nodeDraws
     ElementRange meshletGroups; // GeometryStore::meshletGroups
     ElementRange emissiveActiveTriangles; // GeometryStore::emissiveActiveTriangles
+    ElementRange emissiveFixtures; // GeometryStore::emissiveFixtures
+    ElementRange emissiveFixtureTriangles; // GeometryStore::emissiveFixtureTriangles
     // resolved model file (AssetsLoader::resolveModelPath), the cache key
     std::string key;
     // union over the model's primitives, copied into every instance

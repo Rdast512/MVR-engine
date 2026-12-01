@@ -49,6 +49,8 @@ public:
         bool isFullBuildForced = false;
         // reassign moved instances to their current XZ grid cell instead of keeping layout-time partitions (C-C4-5)
         bool isPartitionReassignmentEnabled = true;
+        // M9F SO-8 (V2): use compacted KHR Triangle BLAS for static meshes instead of Mega Geometry CLAS
+        bool isStaticTriangleBlasEnabled = false;
     };
 
     RayTracingScene(const Device& device, const VkAllocator& allocator, const FrameSync& frameSync, const Scene& scene,
@@ -69,6 +71,8 @@ public:
     void recordBuild(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot);
 
     [[nodiscard]] vk::DeviceAddress tlasAddress() const noexcept { return ptlas.storage.address; }
+    // M9F SO-8 (V2): uint32_t[] per-triangle (meshletRow << 8 | localTri) when static Triangle BLAS is active; 0 when CLAS
+    [[nodiscard]] vk::DeviceAddress triToMeshletAddress() const noexcept { return ptlas.triToMeshlet.address; }
     // GpuRayInstance[], indexed by InstanceIndex()
     [[nodiscard]] vk::DeviceAddress rayInstancesAddress(uint32_t frameSlot) const noexcept
     {
@@ -85,12 +89,24 @@ public:
     {
         return frames[frameSlot].triangleLightRefs.address;
     }
+    // M9F.1: one contiguous triangle-light fixture slice in templates.lightRefs
+    struct TriangleFixtureRef
+    {
+        uint32_t firstTriangle = 0;
+        uint32_t triangleCount = 0;
+    };
+
     // triangle lights of the layout as of the last prepareFrame
     [[nodiscard]] uint32_t triangleLightCount() const noexcept { return templates.triangleLightCount; }
     [[nodiscard]] std::span<const GpuTriangleLightRef> getTriangleLightRefs() const noexcept
     {
         return templates.lightRefs;
     }
+    [[nodiscard]] std::span<const TriangleFixtureRef> getTriangleFixtures() const noexcept
+    {
+        return templates.triangleFixtures;
+    }
+    [[nodiscard]] uint32_t templatesVersion() const noexcept { return templates.version; }
     [[nodiscard]] std::span<const GpuRayInstance> getRayInstances() const noexcept { return templates.rows; }
     // kRayMaskGlass instances of the layout (m8 I13); 0 skips the glass pass and the shadow transmittance
     [[nodiscard]] uint32_t glassRowCount() const noexcept { return templates.glassRowCount; }
@@ -138,6 +154,8 @@ private:
         std::vector<uint32_t> rayInstanceLights;
         // one per active triangle light (m8 I14 F27)
         std::vector<GpuTriangleLightRef> lightRefs;
+        // M9F.1 contiguous triangle-light fixture slices in lightRefs
+        std::vector<TriangleFixtureRef> triangleFixtures;
         std::vector<DynamicEntity> dynamicEntities;
         std::vector<uint32_t> partitionOccupancy;
         // dense cell (cy * gridAxis + cx) -> compacted Z-order partition index in [0, shape.partitions) (m8 MG-P5)
@@ -148,10 +166,13 @@ private:
         uint32_t triangleLightCount = 0;
         uint32_t glassRowCount = 0;
         PtlasShape shape;
+        // M9F SO-8 (V2): concatenated per-model (meshletRow << 8 | localTri) when static Triangle BLAS is active
+        std::vector<uint32_t> triToMeshlet;
         // FrameData::layoutGeneration and the grid density they were built for
         uint32_t layoutGeneration = ~0u;
         uint32_t instancesPerPartition = 0;
         bool isPartitionReassignmentEnabled = false;
+        bool isStaticTriangleBlasEnabled = false;
         // bumped by every build; slots and the PTLAS compare against it
         uint32_t version = 0;
         // bumped when builds[].partition updates in place without rebuilding the layout
@@ -200,6 +221,9 @@ private:
         AlignedBuffer scratch;
         // one row per instance: the transform the PTLAS holds, for change detection
         AlignedBuffer state;
+        // M9F SO-8 (V2): device-local uint32_t[] triToMeshlet lookup when static Triangle BLAS is active
+        AlignedBuffer triToMeshlet;
+        uint32_t triToMeshletVersion = ~0u;
         PtlasShape sizedFor;
         // template version the PTLAS was last fully built for
         uint32_t version = ~0u;
@@ -208,6 +232,7 @@ private:
     void buildTemplates();
     void updateDynamicEntities();
     void uploadTemplates(uint32_t frameSlot);
+    void syncTriToMeshlet(uint64_t lastSubmittedFrame);
     // every frame in flight has finished with the PTLAS: replaces it with one for the templates' shape
     void createPtlas(uint64_t lastSubmittedFrame);
     void destroyPtlas();

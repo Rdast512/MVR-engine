@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -48,12 +49,26 @@ public:
     {
         return models[modelId].blasAddresses;
     }
+    // M9F SO-8 (V2): lazily builds compacted KHR Triangle BLAS + triToMeshlet for all loaded models (0 VRAM when unused)
+    void ensureTriangleBlas() const;
+    [[nodiscard]] std::span<const vk::DeviceAddress> triangleBlasAddresses(ModelId modelId) const
+    {
+        return models[modelId].triBlasAddresses;
+    }
+    [[nodiscard]] std::span<const uint32_t> primitiveFirstTriangles(ModelId modelId) const
+    {
+        return models[modelId].primFirstTriangle;
+    }
+    [[nodiscard]] std::span<const uint32_t> triToMeshlet(ModelId modelId) const
+    {
+        return models[modelId].triToMeshlet;
+    }
     // per model-relative primitive row; 1 when the primitive's clusters carry a micromap
     [[nodiscard]] std::span<const uint8_t> micromapFlags(ModelId modelId) const
     {
         return models[modelId].micromapFlags;
     }
-    // CLAS, BLAS and micromap bytes of every model
+    // CLAS, BLAS, Triangle BLAS and micromap bytes of every model
     [[nodiscard]] vk::DeviceSize totalBytes() const noexcept;
 
 private:
@@ -76,10 +91,34 @@ private:
         void reset() noexcept;
     };
 
+    struct TriBlasPrimSlice {
+        uint32_t primitiveRow = 0;
+        uint32_t firstTriangle = 0;
+        uint32_t triangleCount = 0;
+        uint32_t maxVertex = 0;
+        int32_t micromapIndex = -1;
+        VkIndexType ommIndexType = VK_INDEX_TYPE_UINT32;
+        std::vector<uint8_t> ommIndices;
+        std::vector<VkMicromapUsageEXT> ommTriUsages;
+    };
+
+    struct TriBlasRecipe {
+        std::vector<glm::vec3> positions;
+        std::vector<uint32_t> triIndices;
+        std::vector<TriBlasPrimSlice> slices;
+    };
+
     struct ModelStructures {
         OwnedBuffer clas;
         OwnedBuffer blas;
         std::vector<vk::DeviceAddress> blasAddresses;
+        // M9F SO-8 (V2): lazily populated compacted KHR Triangle BLAS; handles destroyed before storage
+        OwnedBuffer triBlasStorage;
+        std::vector<vk::raii::AccelerationStructureKHR> triBlasHandles;
+        std::vector<vk::DeviceAddress> triBlasAddresses;
+        std::vector<uint32_t> primFirstTriangle;
+        std::vector<uint32_t> triToMeshlet;
+        std::optional<TriBlasRecipe> triRecipe;
         // declared before micromaps: members are destroyed in reverse order, the micromaps first
         OwnedBuffer micromapStorage;
         std::vector<vk::raii::MicromapEXT> micromaps;
@@ -97,7 +136,7 @@ private:
                                                 std::string_view debugName) const;
     // one submit on the build queue, waited on
     template <typename Record>
-    void submit(Record&& record);
+    void submit(Record&& record) const;
 
     const vk::raii::Device& device;
     const std::vector<uint32_t>& queueFamilyIndices;
@@ -106,6 +145,6 @@ private:
     vk::DeviceSize scratchOffsetAlignment;
     const VkAllocator& allocator;
     FrameSync& frameSync;
-    // indexed by ModelId
-    std::vector<ModelStructures> models;
+    // indexed by ModelId; mutable for lazy on-demand Triangle BLAS cache (SO-8 V2)
+    mutable std::vector<ModelStructures> models;
 };

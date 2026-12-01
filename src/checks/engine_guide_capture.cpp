@@ -164,11 +164,20 @@ EngineGuideCapture::Request EngineGuideCapture::beginFrame(Camera& camera, Debug
     }
     const Shot& shot = kShots[shotIndex];
     if (shotFrame == 0) {
+        isShotModelMissing = false;
         const std::pair<std::string, Variant> model{shot.folder, shot.variant};
         if (loadedModel != model) {
-            request.model = prepareModel(shot);
+            std::optional<std::filesystem::path> prepared = prepareModel(shot);
+            if (!prepared) {
+                isShotModelMissing = true;
+                return request;
+            }
+            request.model = std::move(prepared);
             loadedModel = model;
         }
+        return request;
+    }
+    if (isShotModelMissing) {
         return request;
     }
     if (shotFrame == 1) {
@@ -212,6 +221,13 @@ bool EngineGuideCapture::endFrame(const std::optional<DisplayCapture>& capture)
 {
     if (shotIndex >= kShots.size()) {
         return true;
+    }
+    if (isShotModelMissing) {
+        logError(std::format("FAIL {}: model missing or variant failed, shot skipped", kShots[shotIndex].name),
+                 "GuideCapture");
+        ++missingModelCount;
+        isShotModelMissing = false;
+        return finishShot();
     }
     if (shotFrame < kSettleFrames) {
         ++shotFrame;
@@ -331,7 +347,7 @@ bool EngineGuideCapture::evaluateThroughput(const DisplayCapture& glass) const
         const glm::vec3 passOff(decodeTexel(run.passOff, texel));
         const glm::vec3 transmission(decodeTexel(run.transmission, texel));
         if (!std::isfinite(sumRgb(passOff)) || !std::isfinite(sumRgb(transmission)) ||
-            !std::isfinite(sumRgb(throughputRgb))) {
+            !std::isfinite(sumRgb(throughputRgb)) || !std::isfinite(throughputTexel.a) || throughputTexel.a < 0.0f) {
             ++nonFinitePixels;
             continue;
         }

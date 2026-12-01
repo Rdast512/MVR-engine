@@ -6,9 +6,11 @@ import lighting.glass;
 static const uint kRtxdiTile = 8; // matches src/render/vk_renderer.cpp
 
 #define ENGINE_HOIST_RIS_BRDF true
+#define ENGINE_CAPTURE_REGIR_CELL 1
 #include "lighting/rtxdi_bridge.slang"
 #include "lighting/rtxdi_shading.slang"
 #include "Rtxdi/DI/InitialSampling.hlsli"
+#include "lighting/nee_at_sampling.slang"
 #include "Rtxdi/Utils/RandomSamplerPerPassSeeds.hlsli"
 
 // Fused single-pass Streaming RIS direct lighting (spec/m8/m8_3_pipeline_toggles.md §3.2, M8.1 PERF-C1, modeled on
@@ -26,11 +28,12 @@ static const uint kRtxdiTile = 8; // matches src/render/vk_renderer.cpp
 
 [shader("compute")]
 [numthreads(kRtxdiTile, kRtxdiTile, 1)]
-void rtxdiStreamingRisMain(uint3 id : SV_DispatchThreadID)
+void rtxdiStreamingRisMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
 {
     const GpuFrameRoot root = bdaPtr<GpuFrameRoot>(push.frameRoot)[0];
     rtxdiBridgeInit(root);
-    const uint2 pixel = id.xy;
+    const uint2 numGroups = (gRtxdiBridge.renderSize + kRtxdiTile - 1u) / kRtxdiTile;
+    const uint2 pixel = swizzleTile2D(groupId.xy, numGroups, threadId.xy, kRtxdiTile);
     // RenderTargets::kDirectRadianceFormat
     const uint output = bdaPtr<GpuTargets>(root.targets)[0].directRadianceStorage;
     if (gRtxdiBridge.lightCount == 0)
@@ -92,9 +95,14 @@ void rtxdiStreamingRisMain(uint3 id : SV_DispatchThreadID)
                 sampling.numInfiniteLightSamples = 0;
             }
             RAB_LightSample lightSample = RAB_EmptyLightSample();
-            const RTXDI_DIReservoir reservoir = RTXDI_SampleLightsForSurface(
-                rng, coherentRng, surface, sampling, constants.lightBuffer, constants.localLightRisBuffer,
-                constants.environmentLightRisBuffer, regirParameters(), lightSample);
+            const RTXDI_DIReservoir reservoir =
+                (kGameNeeAtSpec && root.neeAtCells != 0 && constants.lightBuffer.localLightBufferRegion.numLights > 0u)
+                    ? sampleLightsWithNeeAt(rng, coherentRng, surface, sampling, constants.lightBuffer,
+                                            constants.localLightRisBuffer, constants.environmentLightRisBuffer,
+                                            lightSample)
+                    : RTXDI_SampleLightsForSurface(rng, coherentRng, surface, sampling, constants.lightBuffer,
+                                                   constants.localLightRisBuffer, constants.environmentLightRisBuffer,
+                                                   regirParameters(), lightSample);
             if (RTXDI_IsValidDIReservoir(reservoir))
             {
                 const float invPdf = RTXDI_GetDIReservoirInvPdf(reservoir);
@@ -104,9 +112,15 @@ void rtxdiStreamingRisMain(uint3 id : SV_DispatchThreadID)
                     if (any(shade > 0.0))
                     {
                         float3 transmittance;
-                        if (traceDirectLightVisibility(root, spawnOrigin, lightSample, transmittance))
+                        const bool isVisible = traceDirectLightVisibility(root, spawnOrigin, lightSample, transmittance);
+                        if (isVisible)
                         {
                             radiance = shade * (invPdf * transmittance);
+                        }
+                        if (kGameNeeAtSpec && lightSample.lightIndex < gRtxdiBridge.localLightCount)
+                        {
+                            recordNeeAtFeedback(root, surface.position, pixel, frameIndex, lightSample.lightIndex,
+                                                isVisible, isVisible ? luminance(radiance) : 0.0);
                         }
                     }
                 }

@@ -3,8 +3,10 @@ import core.binding;
 import core.frame;
 
 #define ENGINE_HOIST_RIS_BRDF true
+#define ENGINE_CAPTURE_REGIR_CELL 1
 #include "lighting/rtxdi_bridge.slang"
 #include "Rtxdi/DI/InitialSampling.hlsli"
+#include "lighting/nee_at_sampling.slang"
 #include "Rtxdi/DI/ReservoirStorage.hlsli"
 #include "Rtxdi/Utils/RandomSamplerPerPassSeeds.hlsli"
 
@@ -80,9 +82,13 @@ void rtxdiInitialMain(uint3 id : SV_DispatchThreadID)
         RAB_LightSample lightSample;
         beginRisBrdf(surface);
         // RTXDI_SampleLightsForSurface already traces initial visibility when enableInitialVisibility is set
-        reservoir = RTXDI_SampleLightsForSurface(rng, coherentRng, surface, sampling, constants.lightBuffer,
-                                                 constants.localLightRisBuffer, constants.environmentLightRisBuffer,
-                                                 regirParameters(), lightSample);
+        reservoir =
+            (kGameNeeAtSpec && root.neeAtCells != 0 && constants.lightBuffer.localLightBufferRegion.numLights > 0u)
+                ? sampleLightsWithNeeAt(rng, coherentRng, surface, sampling, constants.lightBuffer,
+                                        constants.localLightRisBuffer, constants.environmentLightRisBuffer, lightSample)
+                : RTXDI_SampleLightsForSurface(rng, coherentRng, surface, sampling, constants.lightBuffer,
+                                               constants.localLightRisBuffer, constants.environmentLightRisBuffer,
+                                               regirParameters(), lightSample);
     }
     const uint2 reservoirPos = RTXDI_PixelPosToReservoirPos(pixel, constants.runtime.activeCheckerboardField);
     // empty pixels too: rtxdi_shade loads every pixel's reservoir

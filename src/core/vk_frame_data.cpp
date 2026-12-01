@@ -117,6 +117,15 @@ void FrameData::writeFrameRoot(uint32_t frameSlot, const FrameRootInputs& inputs
         .gameFlags = inputs.gameFlags,
         .gameParams = inputs.gameParams,
         .dominantLightGrid = inputs.dominantLightGrid,
+        .lightFixtures = inputs.lightFixtures,
+        .lightFixtureIds = inputs.lightFixtureIds,
+        .lightFixtureCdf = inputs.lightFixtureCdf,
+        .neeAtCells = inputs.neeAtCells,
+        .neeAtFeedback = inputs.neeAtFeedback,
+        .neeAtVisCounters = inputs.neeAtVisCounters,
+        .lightFixtureCount = inputs.lightFixtureCount,
+        .gameParams2 = inputs.gameParams2,
+        .triToMeshlet = inputs.triToMeshlet,
     };
 }
 

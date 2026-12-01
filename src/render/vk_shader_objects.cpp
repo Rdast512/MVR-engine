@@ -130,9 +130,10 @@ void ShaderObjects::createFrameShaders()
     frameShaders.debugView = createComputeShader("debug_view.spv", "debugViewMain", "DebugView");
     frameShaders.lightWorld = createComputeShader("light_world.spv", "lightWorldMain", "LightWorld");
     frameShaders.dominantSelect =
-        createComputeShader("light_dominant.spv", "selectBrightestLightsMain", "DominantLightSelect");
+        createComputeShader("light_dominant.spv", "updateFixturesMain", "DominantFixtureUpdate");
     frameShaders.dominantAssign =
-        createComputeShader("light_dominant.spv", "assignClusterDominantLightsMain", "DominantLightAssign");
+        createComputeShader("light_dominant.spv", "assignCascadeDominantLightsMain", "DominantCascadeAssign");
+    frameShaders.lightNeeAt = createComputeShader("light_nee_at.spv", "buildNeeAtMain", "LightNeeAtBuild");
     frameShaders.psr = createComputeShader("psr.spv", "psrMain", "Psr");
     frameShaders.lightPdfMips = createComputeShader("light_pdf_mips.spv", "lightPdfMipsMain", "LightPdfMips");
     frameShaders.rtxdiPresample = createComputeShader("rtxdi_presample.spv", "rtxdiPresampleMain", "RtxdiPresample");
@@ -178,7 +179,10 @@ void ShaderObjects::createFrameShaders()
                             .variants = {}};
     frameShaders.giDuplication =
         createComputeShader("rtxdi_gi_duplication.spv", "rtxdiGiDuplicationMain", "RtxdiGiDuplication");
-    frameShaders.combine = createComputeShader("combine.spv", "combineMain", "Combine");
+    frameShaders.combine = {.spirv = readPassSpirv("combine.spv"),
+                            .entry = "combineMain",
+                            .debugName = "Combine",
+                            .variants = {}};
     frameShaders.glass = {.spirv = readPassSpirv("glass.spv"),
                           .entry = "glassMain",
                           .debugName = "Glass",
@@ -254,11 +258,47 @@ namespace
     }
 } // namespace
 
-const vk::raii::ShaderEXT& ShaderObjects::getIndirectShader(FrameShaders::IndirectVariant variant, bool hasGlassShadow,
-                                                            uint32_t samplingMode, bool isPathInfiniteExact,
-                                                            bool hasSpotLights, bool useStbn,
-                                                            uint32_t indirectSplitMode, bool isMultiBounce,
-                                                            bool isPathRoughnessReg, uint32_t sharcOptions) const
+const vk::raii::ShaderEXT& ShaderObjects::getCombineShader(bool isDirectEnabled, bool isIndirectEnabled,
+                                                           bool hasSoftClamp, bool isCheckerboardIndirect,
+                                                           bool hasAccumulation) const
+{
+    struct CombineSpecData
+    {
+        vk::Bool32 isCheckerboard = vk::False;
+        uint32_t directSpec = 2u;
+        uint32_t indirectSpec = 2u;
+        vk::Bool32 hasSoftClamp = vk::False;
+        uint32_t accumSpec = 2u;
+    };
+    constexpr std::array<vk::SpecializationMapEntry, 5> kEntries = {{
+        {.constantID = 36, .offset = offsetof(CombineSpecData, isCheckerboard), .size = sizeof(vk::Bool32)},
+        {.constantID = 37, .offset = offsetof(CombineSpecData, directSpec), .size = sizeof(uint32_t)},
+        {.constantID = 38, .offset = offsetof(CombineSpecData, indirectSpec), .size = sizeof(uint32_t)},
+        {.constantID = 39, .offset = offsetof(CombineSpecData, hasSoftClamp), .size = sizeof(vk::Bool32)},
+        {.constantID = 40, .offset = offsetof(CombineSpecData, accumSpec), .size = sizeof(uint32_t)},
+    }};
+    const CombineSpecData data{
+        .isCheckerboard = isCheckerboardIndirect ? vk::True : vk::False,
+        .directSpec = isDirectEnabled ? 1u : 0u,
+        .indirectSpec = isIndirectEnabled ? 1u : 0u,
+        .hasSoftClamp = hasSoftClamp ? vk::True : vk::False,
+        .accumSpec = hasAccumulation ? 1u : 0u,
+    };
+    const uint64_t key = (isDirectEnabled ? 1ull : 0ull) | (isIndirectEnabled ? 1ull << 1 : 0ull) |
+        (hasSoftClamp ? 1ull << 2 : 0ull) | (isCheckerboardIndirect ? 1ull << 3 : 0ull) |
+        (hasAccumulation ? 1ull << 4 : 0ull);
+    return getOrCreateSpecialized(device, frameShaders.combine, key,
+                                  std::format("D{}_I{}_Sc{}_Cb{}_Ac{}", isDirectEnabled ? 1 : 0,
+                                              isIndirectEnabled ? 1 : 0, hasSoftClamp ? 1 : 0,
+                                              isCheckerboardIndirect ? 1 : 0, hasAccumulation ? 1 : 0),
+                                  kEntries, &data, sizeof(data));
+}
+
+const vk::raii::ShaderEXT& ShaderObjects::getIndirectShader(
+    FrameShaders::IndirectVariant variant, bool hasGlassShadow, uint32_t samplingMode, bool isPathInfiniteExact,
+    bool hasSpotLights, bool useStbn, uint32_t indirectSplitMode, bool isMultiBounce, bool isPathRoughnessReg,
+    uint32_t sharcOptions, bool hasSecondaryDominant, bool hasNeeAt, bool isSecondaryDiffuseOnly,
+    uint32_t emissiveTailMode, bool isEarlyCacheDiffuse, bool isFastSecondaryHit, bool isCheckerboardIndirect) const
 {
     struct IndirectSpecData
     {
@@ -273,12 +313,20 @@ const vk::raii::ShaderEXT& ShaderObjects::getIndirectShader(FrameShaders::Indire
         uint32_t pathInfiniteExact = 2u;
         vk::Bool32 hasSpotLights = vk::True;
         vk::Bool32 gameStbn = vk::False;
+        vk::Bool32 gameDominantLights = vk::False;
         uint32_t gameIndirectSplit = 0u;
         vk::Bool32 gameMultiBounce = vk::False;
         vk::Bool32 gamePathRoughnessReg = vk::False;
         uint32_t gameSharcOptions = 0u;
+        vk::Bool32 gameNeeAt = vk::False;
+        vk::Bool32 gameSecondaryDominant = vk::False;
+        vk::Bool32 gameSecondaryDiffuseOnly = vk::False;
+        uint32_t gameEmissiveTailMode = 0u;
+        vk::Bool32 gameEarlyCacheDiffuse = vk::False;
+        vk::Bool32 gameFastSecondaryHit = vk::False;
+        vk::Bool32 gameIndirectCheckerboard = vk::False;
     };
-    constexpr std::array<vk::SpecializationMapEntry, 15> kEntries = {{
+    constexpr std::array<vk::SpecializationMapEntry, 23> kEntries = {{
         {.constantID = 1, .offset = offsetof(IndirectSpecData, debugRays), .size = sizeof(vk::Bool32)},
         {.constantID = 2, .offset = offsetof(IndirectSpecData, cacheMode), .size = sizeof(uint32_t)},
         {.constantID = 3, .offset = offsetof(IndirectSpecData, indirectMode), .size = sizeof(uint32_t)},
@@ -290,10 +338,18 @@ const vk::raii::ShaderEXT& ShaderObjects::getIndirectShader(FrameShaders::Indire
         {.constantID = 14, .offset = offsetof(IndirectSpecData, pathInfiniteExact), .size = sizeof(uint32_t)},
         {.constantID = 21, .offset = offsetof(IndirectSpecData, hasSpotLights), .size = sizeof(vk::Bool32)},
         {.constantID = 22, .offset = offsetof(IndirectSpecData, gameStbn), .size = sizeof(vk::Bool32)},
+        {.constantID = 24, .offset = offsetof(IndirectSpecData, gameDominantLights), .size = sizeof(vk::Bool32)},
         {.constantID = 25, .offset = offsetof(IndirectSpecData, gameIndirectSplit), .size = sizeof(uint32_t)},
         {.constantID = 26, .offset = offsetof(IndirectSpecData, gameMultiBounce), .size = sizeof(vk::Bool32)},
         {.constantID = 27, .offset = offsetof(IndirectSpecData, gamePathRoughnessReg), .size = sizeof(vk::Bool32)},
         {.constantID = 28, .offset = offsetof(IndirectSpecData, gameSharcOptions), .size = sizeof(uint32_t)},
+        {.constantID = 29, .offset = offsetof(IndirectSpecData, gameNeeAt), .size = sizeof(vk::Bool32)},
+        {.constantID = 30, .offset = offsetof(IndirectSpecData, gameSecondaryDominant), .size = sizeof(vk::Bool32)},
+        {.constantID = 31, .offset = offsetof(IndirectSpecData, gameSecondaryDiffuseOnly), .size = sizeof(vk::Bool32)},
+        {.constantID = 32, .offset = offsetof(IndirectSpecData, gameEmissiveTailMode), .size = sizeof(uint32_t)},
+        {.constantID = 33, .offset = offsetof(IndirectSpecData, gameEarlyCacheDiffuse), .size = sizeof(vk::Bool32)},
+        {.constantID = 34, .offset = offsetof(IndirectSpecData, gameFastSecondaryHit), .size = sizeof(vk::Bool32)},
+        {.constantID = 36, .offset = offsetof(IndirectSpecData, gameIndirectCheckerboard), .size = sizeof(vk::Bool32)},
     }};
     struct VariantSpec
     {
@@ -328,21 +384,36 @@ const vk::raii::ShaderEXT& ShaderObjects::getIndirectShader(FrameShaders::Indire
         .pathInfiniteExact = isPathInfiniteExact ? 1u : 0u,
         .hasSpotLights = hasSpotLights ? vk::True : vk::False,
         .gameStbn = useStbn ? vk::True : vk::False,
+        .gameDominantLights = hasSecondaryDominant ? vk::True : vk::False,
         .gameIndirectSplit = indirectSplitMode,
         .gameMultiBounce = isMultiBounce ? vk::True : vk::False,
         .gamePathRoughnessReg = isPathRoughnessReg ? vk::True : vk::False,
         .gameSharcOptions = sharcOptions,
+        .gameNeeAt = hasNeeAt ? vk::True : vk::False,
+        .gameSecondaryDominant = hasSecondaryDominant ? vk::True : vk::False,
+        .gameSecondaryDiffuseOnly = isSecondaryDiffuseOnly ? vk::True : vk::False,
+        .gameEmissiveTailMode = emissiveTailMode,
+        .gameEarlyCacheDiffuse = isEarlyCacheDiffuse ? vk::True : vk::False,
+        .gameFastSecondaryHit = isFastSecondaryHit ? vk::True : vk::False,
+        .gameIndirectCheckerboard = isCheckerboardIndirect ? vk::True : vk::False,
     };
     const uint64_t key = static_cast<uint64_t>(idx) | (hasGlassShadow ? 1ull << 8 : 0ull) |
         ((static_cast<uint64_t>(samplingMode) & 0x3ull) << 9) | (isPathInfiniteExact ? 1ull << 11 : 0ull) |
         (hasSpotLights ? 1ull << 12 : 0ull) | (useStbn ? 1ull << 13 : 0ull) |
         ((static_cast<uint64_t>(indirectSplitMode) & 0x3ull) << 14) | (isMultiBounce ? 1ull << 16 : 0ull) |
-        (isPathRoughnessReg ? 1ull << 17 : 0ull) | ((static_cast<uint64_t>(sharcOptions) & 0x3ull) << 18);
+        (isPathRoughnessReg ? 1ull << 17 : 0ull) | ((static_cast<uint64_t>(sharcOptions) & 0x3ull) << 18) |
+        (hasSecondaryDominant ? 1ull << 20 : 0ull) | (hasNeeAt ? 1ull << 21 : 0ull) |
+        (isSecondaryDiffuseOnly ? 1ull << 22 : 0ull) | ((static_cast<uint64_t>(emissiveTailMode) & 0x3ull) << 23) |
+        (isEarlyCacheDiffuse ? 1ull << 25 : 0ull) | (isFastSecondaryHit ? 1ull << 26 : 0ull) |
+        (isCheckerboardIndirect ? 1ull << 27 : 0ull);
     return getOrCreateSpecialized(
         device, frameShaders.indirect, key,
-        std::format("{}_G{}_M{}_I{}_Sp{}_Bn{}_Sl{}_Mb{}_Rr{}_So{}", spec.name, hasGlassShadow ? 1 : 0, samplingMode,
-                    isPathInfiniteExact ? 1 : 0, hasSpotLights ? 1 : 0, useStbn ? 1 : 0, indirectSplitMode,
-                    isMultiBounce ? 1 : 0, isPathRoughnessReg ? 1 : 0, sharcOptions),
+        std::format("{}_G{}_M{}_I{}_Sp{}_Bn{}_Sl{}_Mb{}_Rr{}_So{}_Sd{}_Na{}_Do{}_Et{}_Ec{}_Fh{}_Cb{}", spec.name,
+                    hasGlassShadow ? 1 : 0, samplingMode, isPathInfiniteExact ? 1 : 0, hasSpotLights ? 1 : 0,
+                    useStbn ? 1 : 0, indirectSplitMode, isMultiBounce ? 1 : 0, isPathRoughnessReg ? 1 : 0,
+                    sharcOptions, hasSecondaryDominant ? 1 : 0, hasNeeAt ? 1 : 0, isSecondaryDiffuseOnly ? 1 : 0,
+                    emissiveTailMode, isEarlyCacheDiffuse ? 1 : 0, isFastSecondaryHit ? 1 : 0,
+                    isCheckerboardIndirect ? 1 : 0),
         kEntries, &data, sizeof(data));
 }
 
@@ -353,9 +424,10 @@ const vk::raii::ShaderEXT& ShaderObjects::getNrcUpdateShader(bool hasGlassShadow
                               hasSpotLights);
 }
 
-const vk::raii::ShaderEXT& ShaderObjects::getSharcUpdateShader(bool hasGlassShadow, uint32_t samplingMode,
-                                                               bool isPathInfiniteExact, bool hasSpotLights,
-                                                               uint32_t sharcOptions) const
+const vk::raii::ShaderEXT& ShaderObjects::getSharcUpdateShader(
+    bool hasGlassShadow, uint32_t samplingMode, bool isPathInfiniteExact, bool hasSpotLights, uint32_t sharcOptions,
+    bool hasDominantLights, bool hasNeeAt, bool isSecondaryDiffuseOnly, uint32_t emissiveTailMode,
+    bool isFastSecondaryHit) const
 {
     struct SharcUpdateSpecData
     {
@@ -364,15 +436,27 @@ const vk::raii::ShaderEXT& ShaderObjects::getSharcUpdateShader(bool hasGlassShad
         uint32_t samplingMode = 3u;
         uint32_t pathInfiniteExact = 2u;
         vk::Bool32 hasSpotLights = vk::True;
+        vk::Bool32 gameDominantLights = vk::False;
         uint32_t gameSharcOptions = 0u;
+        vk::Bool32 gameNeeAt = vk::False;
+        vk::Bool32 gameSecondaryDominant = vk::False;
+        vk::Bool32 gameSecondaryDiffuseOnly = vk::False;
+        uint32_t gameEmissiveTailMode = 0u;
+        vk::Bool32 gameFastSecondaryHit = vk::False;
     };
-    constexpr std::array<vk::SpecializationMapEntry, 6> kEntries = {{
+    constexpr std::array<vk::SpecializationMapEntry, 12> kEntries = {{
         {.constantID = 1, .offset = offsetof(SharcUpdateSpecData, debugRays), .size = sizeof(vk::Bool32)},
         {.constantID = 7, .offset = offsetof(SharcUpdateSpecData, glassShadow), .size = sizeof(vk::Bool32)},
         {.constantID = 8, .offset = offsetof(SharcUpdateSpecData, samplingMode), .size = sizeof(uint32_t)},
         {.constantID = 14, .offset = offsetof(SharcUpdateSpecData, pathInfiniteExact), .size = sizeof(uint32_t)},
         {.constantID = 21, .offset = offsetof(SharcUpdateSpecData, hasSpotLights), .size = sizeof(vk::Bool32)},
+        {.constantID = 24, .offset = offsetof(SharcUpdateSpecData, gameDominantLights), .size = sizeof(vk::Bool32)},
         {.constantID = 28, .offset = offsetof(SharcUpdateSpecData, gameSharcOptions), .size = sizeof(uint32_t)},
+        {.constantID = 29, .offset = offsetof(SharcUpdateSpecData, gameNeeAt), .size = sizeof(vk::Bool32)},
+        {.constantID = 30, .offset = offsetof(SharcUpdateSpecData, gameSecondaryDominant), .size = sizeof(vk::Bool32)},
+        {.constantID = 31, .offset = offsetof(SharcUpdateSpecData, gameSecondaryDiffuseOnly), .size = sizeof(vk::Bool32)},
+        {.constantID = 32, .offset = offsetof(SharcUpdateSpecData, gameEmissiveTailMode), .size = sizeof(uint32_t)},
+        {.constantID = 34, .offset = offsetof(SharcUpdateSpecData, gameFastSecondaryHit), .size = sizeof(vk::Bool32)},
     }};
     const SharcUpdateSpecData data{
         .debugRays = kDebugRays ? vk::True : vk::False,
@@ -380,14 +464,25 @@ const vk::raii::ShaderEXT& ShaderObjects::getSharcUpdateShader(bool hasGlassShad
         .samplingMode = samplingMode,
         .pathInfiniteExact = isPathInfiniteExact ? 1u : 0u,
         .hasSpotLights = hasSpotLights ? vk::True : vk::False,
+        .gameDominantLights = hasDominantLights ? vk::True : vk::False,
         .gameSharcOptions = sharcOptions,
+        .gameNeeAt = hasNeeAt ? vk::True : vk::False,
+        .gameSecondaryDominant = hasDominantLights ? vk::True : vk::False,
+        .gameSecondaryDiffuseOnly = isSecondaryDiffuseOnly ? vk::True : vk::False,
+        .gameEmissiveTailMode = emissiveTailMode,
+        .gameFastSecondaryHit = isFastSecondaryHit ? vk::True : vk::False,
     };
     const uint64_t key = (hasGlassShadow ? 1ull : 0ull) | ((static_cast<uint64_t>(samplingMode) & 0x3ull) << 1) |
         (isPathInfiniteExact ? 1ull << 3 : 0ull) | (hasSpotLights ? 1ull << 4 : 0ull) |
-        ((static_cast<uint64_t>(sharcOptions) & 0x3ull) << 5);
+        ((static_cast<uint64_t>(sharcOptions) & 0x3ull) << 5) | (hasDominantLights ? 1ull << 7 : 0ull) |
+        (hasNeeAt ? 1ull << 8 : 0ull) | (isSecondaryDiffuseOnly ? 1ull << 9 : 0ull) |
+        ((static_cast<uint64_t>(emissiveTailMode) & 0x3ull) << 10) | (isFastSecondaryHit ? 1ull << 12 : 0ull);
     return getOrCreateSpecialized(device, frameShaders.sharcUpdate, key,
-                                  std::format("G{}_M{}_I{}_Sp{}_So{}", hasGlassShadow ? 1 : 0, samplingMode,
-                                              isPathInfiniteExact ? 1 : 0, hasSpotLights ? 1 : 0, sharcOptions),
+                                  std::format("G{}_M{}_I{}_Sp{}_So{}_Dom{}_Na{}_Do{}_Et{}_Fh{}",
+                                              hasGlassShadow ? 1 : 0, samplingMode, isPathInfiniteExact ? 1 : 0,
+                                              hasSpotLights ? 1 : 0, sharcOptions, hasDominantLights ? 1 : 0,
+                                              hasNeeAt ? 1 : 0, isSecondaryDiffuseOnly ? 1 : 0, emissiveTailMode,
+                                              isFastSecondaryHit ? 1 : 0),
                                   kEntries, &data, sizeof(data));
 }
 
@@ -471,7 +566,9 @@ const vk::raii::ShaderEXT& ShaderObjects::getGiShadeShader(bool hasGlassShadow, 
 
 const vk::raii::ShaderEXT& ShaderObjects::getGlassShader(bool hasGlassShadow, bool isSecondaryResampling,
                                                          uint32_t samplingMode, bool isPathInfiniteExact,
-                                                         bool hasSpotLights) const
+                                                         bool hasSpotLights, bool useStbn, bool hasDominantLights,
+                                                         bool hasSecondaryDominant, bool hasNeeAt,
+                                                         uint32_t emissiveTailMode, uint32_t glassMode) const
 {
     struct GlassPassSpecData
     {
@@ -481,14 +578,26 @@ const vk::raii::ShaderEXT& ShaderObjects::getGlassShader(bool hasGlassShadow, bo
         uint32_t samplingMode = 3u;
         uint32_t pathInfiniteExact = 2u;
         vk::Bool32 hasSpotLights = vk::True;
+        vk::Bool32 gameStbn = vk::False;
+        vk::Bool32 gameDominantLights = vk::False;
+        vk::Bool32 gameNeeAt = vk::False;
+        vk::Bool32 gameSecondaryDominant = vk::False;
+        uint32_t gameEmissiveTailMode = 0u;
+        uint32_t gameGlassMode = 0u;
     };
-    constexpr std::array<vk::SpecializationMapEntry, 6> kEntries = {{
+    constexpr std::array<vk::SpecializationMapEntry, 12> kEntries = {{
         {.constantID = 1, .offset = offsetof(GlassPassSpecData, debugRays), .size = sizeof(vk::Bool32)},
         {.constantID = 6, .offset = offsetof(GlassPassSpecData, secondaryResampling), .size = sizeof(vk::Bool32)},
         {.constantID = 7, .offset = offsetof(GlassPassSpecData, glassShadow), .size = sizeof(vk::Bool32)},
         {.constantID = 8, .offset = offsetof(GlassPassSpecData, samplingMode), .size = sizeof(uint32_t)},
         {.constantID = 14, .offset = offsetof(GlassPassSpecData, pathInfiniteExact), .size = sizeof(uint32_t)},
         {.constantID = 21, .offset = offsetof(GlassPassSpecData, hasSpotLights), .size = sizeof(vk::Bool32)},
+        {.constantID = 22, .offset = offsetof(GlassPassSpecData, gameStbn), .size = sizeof(vk::Bool32)},
+        {.constantID = 24, .offset = offsetof(GlassPassSpecData, gameDominantLights), .size = sizeof(vk::Bool32)},
+        {.constantID = 29, .offset = offsetof(GlassPassSpecData, gameNeeAt), .size = sizeof(vk::Bool32)},
+        {.constantID = 30, .offset = offsetof(GlassPassSpecData, gameSecondaryDominant), .size = sizeof(vk::Bool32)},
+        {.constantID = 32, .offset = offsetof(GlassPassSpecData, gameEmissiveTailMode), .size = sizeof(uint32_t)},
+        {.constantID = 35, .offset = offsetof(GlassPassSpecData, gameGlassMode), .size = sizeof(uint32_t)},
     }};
     const GlassPassSpecData data{
         .debugRays = kDebugRays ? vk::True : vk::False,
@@ -497,21 +606,32 @@ const vk::raii::ShaderEXT& ShaderObjects::getGlassShader(bool hasGlassShadow, bo
         .samplingMode = samplingMode,
         .pathInfiniteExact = isPathInfiniteExact ? 1u : 0u,
         .hasSpotLights = hasSpotLights ? vk::True : vk::False,
+        .gameStbn = useStbn ? vk::True : vk::False,
+        .gameDominantLights = hasDominantLights ? vk::True : vk::False,
+        .gameNeeAt = hasNeeAt ? vk::True : vk::False,
+        .gameSecondaryDominant = hasSecondaryDominant ? vk::True : vk::False,
+        .gameEmissiveTailMode = emissiveTailMode,
+        .gameGlassMode = glassMode,
     };
     const uint64_t key = (hasGlassShadow ? 1ull : 0ull) | (isSecondaryResampling ? 1ull << 1 : 0ull) |
         ((static_cast<uint64_t>(samplingMode) & 0x3ull) << 2) | (isPathInfiniteExact ? 1ull << 4 : 0ull) |
-        (hasSpotLights ? 1ull << 5 : 0ull);
+        (hasSpotLights ? 1ull << 5 : 0ull) | (useStbn ? 1ull << 6 : 0ull) | (hasDominantLights ? 1ull << 7 : 0ull) |
+        (hasSecondaryDominant ? 1ull << 8 : 0ull) | (hasNeeAt ? 1ull << 9 : 0ull) |
+        ((static_cast<uint64_t>(emissiveTailMode) & 0x3ull) << 10) | ((static_cast<uint64_t>(glassMode) & 0x3ull) << 12);
     return getOrCreateSpecialized(device, frameShaders.glass, key,
-                                  std::format("G{}_Sec{}_M{}_I{}_Sp{}", hasGlassShadow ? 1 : 0,
-                                              isSecondaryResampling ? 1 : 0, samplingMode, isPathInfiniteExact ? 1 : 0,
-                                              hasSpotLights ? 1 : 0),
+                                  std::format("G{}_Sec{}_M{}_I{}_Sp{}_Bn{}_Dom{}_Sdom{}_Na{}_Et{}_Gm{}",
+                                              hasGlassShadow ? 1 : 0, isSecondaryResampling ? 1 : 0, samplingMode,
+                                              isPathInfiniteExact ? 1 : 0, hasSpotLights ? 1 : 0, useStbn ? 1 : 0,
+                                              hasDominantLights ? 1 : 0, hasSecondaryDominant ? 1 : 0, hasNeeAt ? 1 : 0,
+                                              emissiveTailMode, glassMode),
                                   kEntries, &data, sizeof(data));
 }
 
 const vk::raii::ShaderEXT& ShaderObjects::getRtxdiStreamingRisShader(uint32_t samplingMode, bool hasBrdfSamples,
                                                                      bool isInfiniteExact, bool hasGlassShadow,
                                                                      bool hasSpotLights, bool useStbn,
-                                                                     bool hasDominantLights) const
+                                                                     bool hasDominantLights, bool hasNeeAt,
+                                                                     uint32_t emissiveTailMode) const
 {
     struct StreamingRisSpecData
     {
@@ -523,8 +643,10 @@ const vk::raii::ShaderEXT& ShaderObjects::getRtxdiStreamingRisShader(uint32_t sa
         vk::Bool32 hasSpotLights = vk::True;
         vk::Bool32 gameStbn = vk::False;
         vk::Bool32 gameDominantLights = vk::False;
+        vk::Bool32 gameNeeAt = vk::False;
+        uint32_t gameEmissiveTailMode = 0u;
     };
-    constexpr std::array<vk::SpecializationMapEntry, 8> kEntries = {{
+    constexpr std::array<vk::SpecializationMapEntry, 10> kEntries = {{
         {.constantID = 1, .offset = offsetof(StreamingRisSpecData, debugRays), .size = sizeof(vk::Bool32)},
         {.constantID = 7, .offset = offsetof(StreamingRisSpecData, glassShadow), .size = sizeof(vk::Bool32)},
         {.constantID = 8, .offset = offsetof(StreamingRisSpecData, samplingMode), .size = sizeof(uint32_t)},
@@ -533,6 +655,8 @@ const vk::raii::ShaderEXT& ShaderObjects::getRtxdiStreamingRisShader(uint32_t sa
         {.constantID = 21, .offset = offsetof(StreamingRisSpecData, hasSpotLights), .size = sizeof(vk::Bool32)},
         {.constantID = 22, .offset = offsetof(StreamingRisSpecData, gameStbn), .size = sizeof(vk::Bool32)},
         {.constantID = 24, .offset = offsetof(StreamingRisSpecData, gameDominantLights), .size = sizeof(vk::Bool32)},
+        {.constantID = 29, .offset = offsetof(StreamingRisSpecData, gameNeeAt), .size = sizeof(vk::Bool32)},
+        {.constantID = 32, .offset = offsetof(StreamingRisSpecData, gameEmissiveTailMode), .size = sizeof(uint32_t)},
     }};
     const StreamingRisSpecData data{
         .debugRays = kDebugRays ? vk::True : vk::False,
@@ -543,20 +667,25 @@ const vk::raii::ShaderEXT& ShaderObjects::getRtxdiStreamingRisShader(uint32_t sa
         .hasSpotLights = hasSpotLights ? vk::True : vk::False,
         .gameStbn = useStbn ? vk::True : vk::False,
         .gameDominantLights = hasDominantLights ? vk::True : vk::False,
+        .gameNeeAt = hasNeeAt ? vk::True : vk::False,
+        .gameEmissiveTailMode = emissiveTailMode,
     };
     const uint64_t key = (static_cast<uint64_t>(samplingMode) & 0x3u) | (hasBrdfSamples ? 1ull << 2 : 0ull) |
         (isInfiniteExact ? 1ull << 3 : 0ull) | (hasGlassShadow ? 1ull << 4 : 0ull) |
-        (hasSpotLights ? 1ull << 5 : 0ull) | (useStbn ? 1ull << 6 : 0ull) | (hasDominantLights ? 1ull << 7 : 0ull);
+        (hasSpotLights ? 1ull << 5 : 0ull) | (useStbn ? 1ull << 6 : 0ull) | (hasDominantLights ? 1ull << 7 : 0ull) |
+        (hasNeeAt ? 1ull << 8 : 0ull) | ((static_cast<uint64_t>(emissiveTailMode) & 0x3ull) << 9);
     return getOrCreateSpecialized(device, frameShaders.rtxdiStreamingRis, key,
-                                  std::format("M{}_B{}_I{}_G{}_Sp{}_Bn{}_Dm{}", samplingMode, hasBrdfSamples ? 1 : 0,
-                                              isInfiniteExact ? 1 : 0, hasGlassShadow ? 1 : 0, hasSpotLights ? 1 : 0,
-                                              useStbn ? 1 : 0, hasDominantLights ? 1 : 0),
+                                  std::format("M{}_B{}_I{}_G{}_Sp{}_Bn{}_Dm{}_Na{}_Et{}", samplingMode,
+                                              hasBrdfSamples ? 1 : 0, isInfiniteExact ? 1 : 0, hasGlassShadow ? 1 : 0,
+                                              hasSpotLights ? 1 : 0, useStbn ? 1 : 0, hasDominantLights ? 1 : 0,
+                                              hasNeeAt ? 1 : 0, emissiveTailMode),
                                   kEntries, &data, sizeof(data));
 }
 
 const vk::raii::ShaderEXT& ShaderObjects::getRtxdiInitialShader(uint32_t samplingMode, bool hasBrdfSamples,
                                                                 bool isInfiniteExact, bool hasSpotLights,
-                                                                bool hasDiDecorrelation, bool hasDominantLights) const
+                                                                bool hasDiDecorrelation, bool hasDominantLights,
+                                                                bool hasNeeAt, uint32_t emissiveTailMode) const
 {
     struct InitialSpecData
     {
@@ -567,8 +696,10 @@ const vk::raii::ShaderEXT& ShaderObjects::getRtxdiInitialShader(uint32_t samplin
         vk::Bool32 hasSpotLights = vk::True;
         vk::Bool32 gameDiDecorr = vk::False;
         vk::Bool32 gameDominantLights = vk::False;
+        vk::Bool32 gameNeeAt = vk::False;
+        uint32_t gameEmissiveTailMode = 0u;
     };
-    constexpr std::array<vk::SpecializationMapEntry, 7> kEntries = {{
+    constexpr std::array<vk::SpecializationMapEntry, 9> kEntries = {{
         {.constantID = 1, .offset = offsetof(InitialSpecData, debugRays), .size = sizeof(vk::Bool32)},
         {.constantID = 8, .offset = offsetof(InitialSpecData, samplingMode), .size = sizeof(uint32_t)},
         {.constantID = 9, .offset = offsetof(InitialSpecData, brdfSamples), .size = sizeof(vk::Bool32)},
@@ -576,6 +707,8 @@ const vk::raii::ShaderEXT& ShaderObjects::getRtxdiInitialShader(uint32_t samplin
         {.constantID = 21, .offset = offsetof(InitialSpecData, hasSpotLights), .size = sizeof(vk::Bool32)},
         {.constantID = 23, .offset = offsetof(InitialSpecData, gameDiDecorr), .size = sizeof(vk::Bool32)},
         {.constantID = 24, .offset = offsetof(InitialSpecData, gameDominantLights), .size = sizeof(vk::Bool32)},
+        {.constantID = 29, .offset = offsetof(InitialSpecData, gameNeeAt), .size = sizeof(vk::Bool32)},
+        {.constantID = 32, .offset = offsetof(InitialSpecData, gameEmissiveTailMode), .size = sizeof(uint32_t)},
     }};
     const InitialSpecData data{
         .debugRays = kDebugRays ? vk::True : vk::False,
@@ -585,14 +718,18 @@ const vk::raii::ShaderEXT& ShaderObjects::getRtxdiInitialShader(uint32_t samplin
         .hasSpotLights = hasSpotLights ? vk::True : vk::False,
         .gameDiDecorr = hasDiDecorrelation ? vk::True : vk::False,
         .gameDominantLights = hasDominantLights ? vk::True : vk::False,
+        .gameNeeAt = hasNeeAt ? vk::True : vk::False,
+        .gameEmissiveTailMode = emissiveTailMode,
     };
     const uint64_t key = (static_cast<uint64_t>(samplingMode) & 0x3u) | (hasBrdfSamples ? 1ull << 2 : 0ull) |
         (isInfiniteExact ? 1ull << 3 : 0ull) | (hasSpotLights ? 1ull << 4 : 0ull) |
-        (hasDiDecorrelation ? 1ull << 5 : 0ull) | (hasDominantLights ? 1ull << 6 : 0ull);
+        (hasDiDecorrelation ? 1ull << 5 : 0ull) | (hasDominantLights ? 1ull << 6 : 0ull) |
+        (hasNeeAt ? 1ull << 7 : 0ull) | ((static_cast<uint64_t>(emissiveTailMode) & 0x3ull) << 8);
     return getOrCreateSpecialized(device, frameShaders.rtxdiInitial, key,
-                                  std::format("M{}_B{}_I{}_Sp{}_Dc{}_Dm{}", samplingMode, hasBrdfSamples ? 1 : 0,
-                                              isInfiniteExact ? 1 : 0, hasSpotLights ? 1 : 0,
-                                              hasDiDecorrelation ? 1 : 0, hasDominantLights ? 1 : 0),
+                                  std::format("M{}_B{}_I{}_Sp{}_Dc{}_Dm{}_Na{}_Et{}", samplingMode,
+                                              hasBrdfSamples ? 1 : 0, isInfiniteExact ? 1 : 0, hasSpotLights ? 1 : 0,
+                                              hasDiDecorrelation ? 1 : 0, hasDominantLights ? 1 : 0, hasNeeAt ? 1 : 0,
+                                              emissiveTailMode),
                                   kEntries, &data, sizeof(data));
 }
 
@@ -632,7 +769,8 @@ const vk::raii::ShaderEXT& ShaderObjects::getRtxdiTemporalShader(uint32_t biasCo
 const vk::raii::ShaderEXT& ShaderObjects::getRtxdiShadeShader(bool isSpatialEnabled, uint32_t spatialBiasMode,
                                                               bool reuseFinalVisibility, bool isInfiniteExact,
                                                               bool hasGlassShadow, bool hasSpotLights, bool useStbn,
-                                                              bool hasDiDecorrelation, bool hasDominantLights) const
+                                                              bool hasDiDecorrelation, bool hasDominantLights,
+                                                              bool hasNeeAt) const
 {
     struct ShadeSpecData
     {
@@ -646,8 +784,9 @@ const vk::raii::ShaderEXT& ShaderObjects::getRtxdiShadeShader(bool isSpatialEnab
         vk::Bool32 gameStbn = vk::False;
         vk::Bool32 gameDiDecorr = vk::False;
         vk::Bool32 gameDominantLights = vk::False;
+        vk::Bool32 gameNeeAt = vk::False;
     };
-    constexpr std::array<vk::SpecializationMapEntry, 10> kEntries = {{
+    constexpr std::array<vk::SpecializationMapEntry, 11> kEntries = {{
         {.constantID = 1, .offset = offsetof(ShadeSpecData, debugRays), .size = sizeof(vk::Bool32)},
         {.constantID = 7, .offset = offsetof(ShadeSpecData, glassShadow), .size = sizeof(vk::Bool32)},
         {.constantID = 10, .offset = offsetof(ShadeSpecData, infiniteExact), .size = sizeof(uint32_t)},
@@ -658,6 +797,7 @@ const vk::raii::ShaderEXT& ShaderObjects::getRtxdiShadeShader(bool isSpatialEnab
         {.constantID = 22, .offset = offsetof(ShadeSpecData, gameStbn), .size = sizeof(vk::Bool32)},
         {.constantID = 23, .offset = offsetof(ShadeSpecData, gameDiDecorr), .size = sizeof(vk::Bool32)},
         {.constantID = 24, .offset = offsetof(ShadeSpecData, gameDominantLights), .size = sizeof(vk::Bool32)},
+        {.constantID = 29, .offset = offsetof(ShadeSpecData, gameNeeAt), .size = sizeof(vk::Bool32)},
     }};
     const ShadeSpecData data{
         .debugRays = kDebugRays ? vk::True : vk::False,
@@ -670,16 +810,18 @@ const vk::raii::ShaderEXT& ShaderObjects::getRtxdiShadeShader(bool isSpatialEnab
         .gameStbn = useStbn ? vk::True : vk::False,
         .gameDiDecorr = hasDiDecorrelation ? vk::True : vk::False,
         .gameDominantLights = hasDominantLights ? vk::True : vk::False,
+        .gameNeeAt = hasNeeAt ? vk::True : vk::False,
     };
     const uint64_t key = (isSpatialEnabled ? 1ull : 0ull) | ((static_cast<uint64_t>(spatialBiasMode) & 0x3ull) << 1) |
         (reuseFinalVisibility ? 1ull << 3 : 0ull) | (isInfiniteExact ? 1ull << 4 : 0ull) |
         (hasGlassShadow ? 1ull << 5 : 0ull) | (hasSpotLights ? 1ull << 6 : 0ull) | (useStbn ? 1ull << 7 : 0ull) |
-        (hasDiDecorrelation ? 1ull << 8 : 0ull) | (hasDominantLights ? 1ull << 9 : 0ull);
+        (hasDiDecorrelation ? 1ull << 8 : 0ull) | (hasDominantLights ? 1ull << 9 : 0ull) |
+        (hasNeeAt ? 1ull << 10 : 0ull);
     return getOrCreateSpecialized(device, frameShaders.rtxdiShade, key,
-                                  std::format("S{}_B{}_RV{}_I{}_G{}_Sp{}_Bn{}_Dc{}_Dm{}", isSpatialEnabled ? 1 : 0,
+                                  std::format("S{}_B{}_RV{}_I{}_G{}_Sp{}_Bn{}_Dc{}_Dm{}_Na{}", isSpatialEnabled ? 1 : 0,
                                               spatialBiasMode, reuseFinalVisibility ? 1 : 0, isInfiniteExact ? 1 : 0,
                                               hasGlassShadow ? 1 : 0, hasSpotLights ? 1 : 0, useStbn ? 1 : 0,
-                                              hasDiDecorrelation ? 1 : 0, hasDominantLights ? 1 : 0),
+                                              hasDiDecorrelation ? 1 : 0, hasDominantLights ? 1 : 0, hasNeeAt ? 1 : 0),
                                   kEntries, &data, sizeof(data));
 }
 

@@ -116,6 +116,9 @@ RayTracingScene::RayTracingScene(const Device& device, const VkAllocator& alloca
     if (const char* fullEnv = std::getenv("ENGINE_PTLAS_FULL_BUILD"); fullEnv != nullptr) {
         settings.isFullBuildForced = std::string_view(fullEnv) == "1";
     }
+    if (const char* triEnv = std::getenv("ENGINE_STATIC_TRIANGLE_BLAS"); triEnv != nullptr) {
+        settings.isStaticTriangleBlasEnabled = std::string_view(triEnv) == "1";
+    }
     const vk::PhysicalDeviceLimits& limits = device.capabilities.properties2.properties.limits;
     const auto queueFamilies = device.physicalDevice.getQueueFamilyProperties2();
     if (limits.timestampPeriod > 0.0f && queueFamilies[device.computeIndex].queueFamilyProperties.timestampValidBits != 0) {
@@ -142,9 +145,22 @@ void RayTracingScene::prepareFrame(uint32_t frameSlot, uint64_t lastSubmittedFra
     isSceneChangedThisFrame = false;
     if (templates.layoutGeneration != frameData.layoutGeneration() ||
         templates.instancesPerPartition != settings.instancesPerPartition ||
-        templates.isPartitionReassignmentEnabled != settings.isPartitionReassignmentEnabled) {
+        templates.isPartitionReassignmentEnabled != settings.isPartitionReassignmentEnabled ||
+        templates.isStaticTriangleBlasEnabled != settings.isStaticTriangleBlasEnabled) {
         if (templates.layoutGeneration != frameData.layoutGeneration()) {
             isSceneChangedThisFrame = true;
+        }
+        if (settings.isStaticTriangleBlasEnabled) {
+            if (lastSubmittedFrame > 0) {
+                const std::array semaphores{*frameSync.computeTimeline, *frameSync.rayTimeline};
+                const std::array values{lastSubmittedFrame, lastSubmittedFrame};
+                const vk::SemaphoreWaitInfo waitInfo{.semaphoreCount = static_cast<uint32_t>(semaphores.size()),
+                                                     .pSemaphores = semaphores.data(),
+                                                     .pValues = values.data()};
+                while (vk::Result::eTimeout == device.vkdevice.waitSemaphores(waitInfo, UINT64_MAX))
+                    ;
+            }
+            assets.rayGeometry().ensureTriangleBlas();
         }
         buildTemplates();
     } else {
@@ -155,6 +171,9 @@ void RayTracingScene::prepareFrame(uint32_t frameSlot, uint64_t lastSubmittedFra
     if (ptlas.storage.memory == nullptr || shape.instances > sized.instances || shape.partitions > sized.partitions ||
         shape.maxPerPartition > sized.maxPerPartition) {
         createPtlas(lastSubmittedFrame);
+    }
+    if (ptlas.triToMeshletVersion != templates.version) {
+        syncTriToMeshlet(lastSubmittedFrame);
     }
     if (frames[frameSlot].version != templates.version) {
         uploadTemplates(frameSlot);
@@ -186,18 +205,32 @@ void RayTracingScene::buildTemplates()
     templates.rowLocalCenters.clear();
     templates.rayInstanceLights.clear();
     templates.lightRefs.clear();
+    templates.triangleFixtures.clear();
     templates.dynamicEntities.clear();
     templates.partitionOccupancy.clear();
     templates.cellToPartition.clear();
     templates.triangleLightCount = 0;
     templates.glassRowCount = 0;
+    templates.triToMeshlet.clear();
     templates.layoutGeneration = frameData.layoutGeneration();
     templates.instancesPerPartition = settings.instancesPerPartition;
     templates.isPartitionReassignmentEnabled = settings.isPartitionReassignmentEnabled;
+    templates.isStaticTriangleBlasEnabled = settings.isStaticTriangleBlasEnabled;
     ++templates.version;
     templates.buildsVersion = templates.version;
     templates.sceneBounds = BoundingBox{.bboxMin = glm::vec3(std::numeric_limits<float>::max()),
                                         .bboxMax = glm::vec3(std::numeric_limits<float>::lowest())};
+
+    // M9F SO-8 (V2): concatenate per-model triToMeshlet slices once per unique model when Triangle BLAS is active
+    const bool useTriBlas = settings.isStaticTriangleBlasEnabled;
+    std::vector<uint32_t> modelTriBase(assets.models().size(), 0);
+    if (useTriBlas) {
+        for (ModelId m = 0; m < assets.models().size(); ++m) {
+            modelTriBase[m] = static_cast<uint32_t>(templates.triToMeshlet.size());
+            const std::span<const uint32_t> slice = assets.rayGeometry().triToMeshlet(m);
+            templates.triToMeshlet.insert(templates.triToMeshlet.end(), slice.begin(), slice.end());
+        }
+    }
 
     const ObjectStorage& storage = scene.objectStorage;
     const GeometryStore& geometry = scene.geometryStore;
@@ -232,7 +265,11 @@ void RayTracingScene::buildTemplates()
         const ModelId modelId = storage.modelIds[id];
         const ModelAllocation& model = assets.models()[modelId];
         // indexed by model-relative primitive row
-        const std::span<const vk::DeviceAddress> blas = assets.rayGeometry().blasAddresses(modelId);
+        const std::span<const vk::DeviceAddress> blas = useTriBlas
+            ? assets.rayGeometry().triangleBlasAddresses(modelId)
+            : assets.rayGeometry().blasAddresses(modelId);
+        const std::span<const uint32_t> primFirstTri =
+            useTriBlas ? assets.rayGeometry().primitiveFirstTriangles(modelId) : std::span<const uint32_t>{};
         const std::span<const uint8_t> micromapped = assets.rayGeometry().micromapFlags(modelId);
         const glm::mat4 entityMatrix = computeModelMatrix(storage.transforms[id]);
         const auto firstRow = static_cast<uint32_t>(templates.rows.size());
@@ -249,8 +286,11 @@ void RayTracingScene::buildTemplates()
                 }
                 const PrimitiveDraw& primitive = geometry.primitiveDraws[p];
                 const BoundingBox box = primitiveBounds(geometry, primitive);
+                const uint32_t firstTri =
+                    useTriBlas ? (modelTriBase[modelId] + primFirstTri[p - model.primitives.first]) : 0u;
                 templates.rows.push_back(GpuRayInstance{.nodeInstanceIndex = nodeInstanceFirsts[id] + k,
-                                                        .primitiveRow = p});
+                                                        .primitiveRow = p,
+                                                        .firstTriangle = firstTri});
                 const bool isGlassRow = isGlassMaterial(primitive.materialId);
                 templates.glassRowCount += isGlassRow ? 1u : 0u;
                 templates.builds.push_back(GpuRayInstanceBuild{
@@ -261,9 +301,56 @@ void RayTracingScene::buildTemplates()
                 });
                 const auto rayInstance = static_cast<uint32_t>(templates.rows.size() - 1);
                 if (isEmissive(primitive.materialId)) {
-                    if (!primitive.hasEmissiveFilter) {
+                    if (primitive.emissiveFixtureCount > 0) {
+                        const bool isDenseSingleFixture = !primitive.hasEmissiveFilter &&
+                            primitive.emissiveFixtureCount == 1 &&
+                            geometry.emissiveFixtures[primitive.firstEmissiveFixture].triangleCount ==
+                                primitive.meshlets.triangleCount;
+                        if (isDenseSingleFixture) {
+                            ++emissiveInstanceCount;
+                            firstLights.push_back(templates.triangleLightCount);
+                            templates.triangleFixtures.push_back(TriangleFixtureRef{
+                                .firstTriangle = templates.triangleLightCount,
+                                .triangleCount = primitive.meshlets.triangleCount,
+                            });
+                            for (uint32_t t = 0; t < primitive.meshlets.triangleCount; ++t) {
+                                templates.lightRefs.push_back(
+                                    GpuTriangleLightRef{.rayInstance = rayInstance, .localTriangle = t});
+                            }
+                            templates.triangleLightCount += primitive.meshlets.triangleCount;
+                        } else {
+                            ++emissiveInstanceCount;
+                            const auto tailOffset = static_cast<uint32_t>(sparseLightTail.size());
+                            firstLights.push_back(kRayInstanceLightSparseBit | tailOffset);
+                            sparseLightTail.resize(tailOffset + primitive.meshlets.triangleCount, kNoneIndex);
+                            for (uint32_t f = 0; f < primitive.emissiveFixtureCount; ++f) {
+                                const EmissiveFixtureDesc& desc =
+                                    geometry.emissiveFixtures[primitive.firstEmissiveFixture + f];
+                                if (desc.triangleCount == 0) {
+                                    continue;
+                                }
+                                templates.triangleFixtures.push_back(TriangleFixtureRef{
+                                    .firstTriangle = templates.triangleLightCount,
+                                    .triangleCount = desc.triangleCount,
+                                });
+                                for (uint32_t i = 0; i < desc.triangleCount; ++i) {
+                                    const uint32_t localTri = geometry.emissiveFixtureTriangles[desc.firstTriangle + i];
+                                    sparseLightTail[tailOffset + localTri] = templates.triangleLightCount;
+                                    templates.lightRefs.push_back(
+                                        GpuTriangleLightRef{.rayInstance = rayInstance, .localTriangle = localTri});
+                                    ++templates.triangleLightCount;
+                                }
+                            }
+                        }
+                    } else if (!primitive.hasEmissiveFilter) {
                         ++emissiveInstanceCount;
                         firstLights.push_back(templates.triangleLightCount);
+                        if (primitive.meshlets.triangleCount > 0) {
+                            templates.triangleFixtures.push_back(TriangleFixtureRef{
+                                .firstTriangle = templates.triangleLightCount,
+                                .triangleCount = primitive.meshlets.triangleCount,
+                            });
+                        }
                         for (uint32_t t = 0; t < primitive.meshlets.triangleCount; ++t) {
                             templates.lightRefs.push_back(
                                 GpuTriangleLightRef{.rayInstance = rayInstance, .localTriangle = t});
@@ -276,6 +363,10 @@ void RayTracingScene::buildTemplates()
                         const auto tailOffset = static_cast<uint32_t>(sparseLightTail.size());
                         firstLights.push_back(kRayInstanceLightSparseBit | tailOffset);
                         sparseLightTail.resize(tailOffset + primitive.meshlets.triangleCount, kNoneIndex);
+                        templates.triangleFixtures.push_back(TriangleFixtureRef{
+                            .firstTriangle = templates.triangleLightCount,
+                            .triangleCount = primitive.emissiveTriangleCount,
+                        });
                         for (uint32_t i = 0; i < primitive.emissiveTriangleCount; ++i) {
                             const uint32_t localTri =
                                 geometry.emissiveActiveTriangles[primitive.firstEmissiveTriangle + i];
@@ -617,11 +708,66 @@ void RayTracingScene::createPtlas(uint64_t lastSubmittedFrame)
             "RayTracingScene");
 }
 
+void RayTracingScene::syncTriToMeshlet(uint64_t lastSubmittedFrame)
+{
+    ZoneScopedN("RayTracingScene::syncTriToMeshlet");
+    if (lastSubmittedFrame > 0) {
+        const std::array semaphores{*frameSync.computeTimeline, *frameSync.rayTimeline};
+        const std::array values{lastSubmittedFrame, lastSubmittedFrame};
+        const vk::SemaphoreWaitInfo waitInfo{.semaphoreCount = static_cast<uint32_t>(semaphores.size()),
+                                             .pSemaphores = semaphores.data(),
+                                             .pValues = values.data()};
+        while (vk::Result::eTimeout == device.vkdevice.waitSemaphores(waitInfo, UINT64_MAX))
+            ;
+    }
+    destroyAlignedBuffer(ptlas.triToMeshlet);
+    ptlas.triToMeshletVersion = templates.version;
+    if (!templates.isStaticTriangleBlasEnabled || templates.triToMeshlet.empty()) {
+        return;
+    }
+    const vk::DeviceSize bytes = std::span(templates.triToMeshlet).size_bytes();
+    ptlas.triToMeshlet = createAlignedBuffer(
+        bytes, 16,
+        vk::BufferUsageFlagBits2::eStorageBuffer | vk::BufferUsageFlagBits2::eTransferDst |
+            vk::BufferUsageFlagBits2::eShaderDeviceAddress,
+        "PtlasTriToMeshlet");
+    HostBuffer staging = createHostBuffer(bytes, allocator.allocator, device.vkdevice, device.queueFamilyIndices,
+                                          "PtlasTriToMeshletStaging", "GPU/TriToMeshletStaging",
+                                          vk::BufferUsageFlagBits2::eTransferSrc);
+    std::memcpy(staging.mapped, templates.triToMeshlet.data(), bytes);
+    vk::raii::CommandPool pool(device.vkdevice, vk::CommandPoolCreateInfo{
+                                                    .flags = vk::CommandPoolCreateFlagBits::eTransient,
+                                                    .queueFamilyIndex = device.computeIndex,
+                                                });
+    vk::raii::CommandBuffers cmds(device.vkdevice, vk::CommandBufferAllocateInfo{
+                                                       .commandPool = *pool,
+                                                       .level = vk::CommandBufferLevel::ePrimary,
+                                                       .commandBufferCount = 1,
+                                                   });
+    cmds[0].begin(vk::CommandBufferBeginInfo{.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+    const vk::BufferCopy2 copy{.srcOffset = 0, .dstOffset = 0, .size = bytes};
+    cmds[0].copyBuffer2(vk::CopyBufferInfo2{.srcBuffer = *staging.buffer,
+                                            .dstBuffer = *ptlas.triToMeshlet.buffer,
+                                            .regionCount = 1,
+                                            .pRegions = &copy});
+    const vk::MemoryBarrier2 barrier{
+        .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eRayTracingShaderKHR,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead,
+    };
+    cmds[0].pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+    submitAndWait(cmds[0], device.computeQueue);
+    destroyHostBuffer(allocator.allocator, staging, "GPU/TriToMeshletStaging");
+}
+
 void RayTracingScene::destroyPtlas()
 {
     destroyAlignedBuffer(ptlas.storage);
     destroyAlignedBuffer(ptlas.scratch);
     destroyAlignedBuffer(ptlas.state);
+    destroyAlignedBuffer(ptlas.triToMeshlet);
+    ptlas.triToMeshletVersion = ~0u;
     ptlas.sizedFor = {};
     ptlas.version = ~0u;
 }
@@ -824,6 +970,8 @@ void RayTracingScene::collectResults(uint32_t frameSlot)
                                         kQueriesPerFrame * sizeof(uint64_t), sizeof(uint64_t),
                                         vk::QueryResultFlagBits::e64);
     if (result != vk::Result::eSuccess) {
+        lastStartTick = 0;
+        lastEndTick = 0;
         return;
     }
     const auto toMs = [this](uint64_t begin, uint64_t end) {

@@ -41,7 +41,7 @@ namespace
 
     const char* unitOf(const LabMetricInfo* info)
     {
-        if (info->minFloor == kSettleFloor) {
+        if (info->minFloor == kSettleFloor || std::string_view(info->name).ends_with("Settle")) {
             return " frames";
         }
         return info->minFloor == kPercentFloor ? " pts" : "";
@@ -111,6 +111,13 @@ EngineLab::EngineLab(std::string_view planName) : isPngRequested(isVariableSet("
                         "follow",
                         plan.name, queue.size(), costRequests.size()),
             kCategory);
+}
+
+void EngineLab::setLoadedModel(const std::filesystem::path& modelPath)
+{
+    std::error_code ec;
+    const std::filesystem::path rel = std::filesystem::relative(modelPath, repositoryRoot(), ec);
+    loadedModel = (!ec && !rel.empty()) ? rel.generic_string() : modelPath.generic_string();
 }
 
 uint32_t EngineLab::seedOf(std::string_view key)
@@ -532,18 +539,32 @@ void EngineLab::scheduleStack(StackRequest& stack)
     std::string chosen;
     for (const std::string& group : groups) {
         std::map<std::string, std::pair<double, double>> totals;
+        std::map<std::string, size_t> representativeRun;
         for (const LeverRecord& record : leverRecords) {
             const Run& run = runs[record.run];
-            const Run& reference = runs[record.reference];
-            if (record.group != group || run.view != stack.key.view || run.kind != info->kind ||
-                !isSameConfig(reference.config, *plan.fix)) {
+            if (record.group != group || run.view != stack.key.view || run.kind != info->kind) {
+                continue;
+            }
+            const Run* fixRun = nullptr;
+            for (const Run& candidate : runs) {
+                if (candidate.caseIndex == run.caseIndex && candidate.kind == run.kind && candidate.view == run.view &&
+                    candidate.seedIndex == 0 && candidate.variant == Variant::Config &&
+                    isSameConfig(candidate.config, *plan.fix)) {
+                    fixRun = &candidate;
+                    break;
+                }
+            }
+            if (fixRun == nullptr) {
                 continue;
             }
             const std::optional<double> value = run.metric(info);
-            const std::optional<double> fixValue = reference.metric(info);
+            const std::optional<double> fixValue = fixRun->metric(info);
             if (value && fixValue) {
-                totals[record.label].first += *value - *fixValue;
+                const double improvement =
+                    info->isSignedBias ? (std::abs(*value) - std::abs(*fixValue)) : (*value - *fixValue);
+                totals[record.label].first += improvement;
                 totals[record.label].second += 1.0;
+                representativeRun.try_emplace(record.label, record.run);
             }
         }
         const auto best = std::ranges::min_element(totals, {}, [](const auto& entry) {
@@ -552,8 +573,8 @@ void EngineLab::scheduleStack(StackRequest& stack)
         if (best == totals.end() || best->second.first >= 0.0) {
             continue;
         }
-        const auto record = std::ranges::find_if(leverRecords, [&](const LeverRecord& r) { return r.label == best->first; });
-        for (const LabSwitchValue& difference : differingSwitches(*plan.fix, runs[record->run].config)) {
+        const LabConfig& winningConfig = runs[representativeRun.at(best->first)].config;
+        for (const LabSwitchValue& difference : differingSwitches(*plan.fix, winningConfig)) {
             difference.entry->set(config, difference.value);
         }
         chosen += std::format("{}{}", chosen.empty() ? "" : ", ", best->first);
@@ -666,8 +687,11 @@ void EngineLab::buildPhases(const Run& run)
         }
         const bool isNrc =
             run.config.indirectBounce != IndirectBounceMode::Off && run.config.radianceCache == RadianceCacheMode::Nrc;
+        const bool isSharc = run.config.indirectBounce != IndirectBounceMode::Off &&
+            run.config.radianceCache == RadianceCacheMode::Sharc;
+        const uint32_t giWarmup = isNrc ? kGiNrcWarmup : (isSharc ? kGiSharcWarmup : kGiWarmup);
         phases.push_back({.type = PhaseType::GiCompare, .view = DebugView::IndirectRadiance, .config = run.config,
-                          .warmup = isNrc ? kGiNrcWarmup : kGiWarmup, .frames = kGiFrames, .seed = phaseSeed("gi"),
+                          .warmup = giWarmup, .frames = kGiFrames, .seed = phaseSeed("gi"),
                           .referenceKey = oneKey, .secondReferenceKey = eightKey});
         break;
     }
@@ -702,6 +726,14 @@ void EngineLab::buildPhases(const Run& run)
                               .seed = phaseSeed(prefix), .prefix = prefix});
         }
         break;
+    case LabKind::Motion: {
+        const bool hasCache = run.config.indirectBounce != IndirectBounceMode::Off &&
+            run.config.radianceCache != RadianceCacheMode::Off;
+        phases.push_back({.type = PhaseType::MotionPan, .view = run.view, .config = run.config,
+                          .warmup = hasCache ? kMotionCacheWarmup : kMotionWarmup, .frames = kMotionFrames,
+                          .pose = PoseState::MotionPanStart, .seed = phaseSeed("motion."), .prefix = "motion."});
+        break;
+    }
     case LabKind::Cost:
     case LabKind::Count:
         break;
@@ -748,8 +780,9 @@ std::optional<EngineLab::PoseView> EngineLab::casePose(const Camera& camera, std
 EngineLab::PoseView EngineLab::motionStart(const PoseView& pose, PoseState state)
 {
     const glm::vec3 forward = glm::normalize(pose.target - pose.position);
-    if (state == PoseState::PanStart) {
-        const float angle = -glm::radians(kPanDegrees);
+    if (state == PoseState::PanStart || state == PoseState::MotionPanStart) {
+        const float angle = state == PoseState::MotionPanStart ? glm::radians(kMotionPanStartDegrees)
+                                                               : -glm::radians(kPanDegrees);
         const glm::vec3 turned{forward.x * std::cos(angle) + forward.z * std::sin(angle), forward.y,
                                -forward.x * std::sin(angle) + forward.z * std::cos(angle)};
         return {pose.position, pose.position + turned};
@@ -779,6 +812,14 @@ void EngineLab::startPhase(Camera& camera, Renderer& renderer, std::optional<glm
     }
     const PoseView view = motionStart(*pose, phase.pose);
     camera.lookAt(view.position, view.target);
+    // isolate each phase from prior runs' radiance-cache history (NRC weights and SHaRC voxels)
+    if (phase.type != PhaseType::Depth) {
+        renderer.getSharc().requestClear();
+        if (phase.config.indirectBounce != IndirectBounceMode::Off &&
+            phase.config.radianceCache == RadianceCacheMode::Nrc) {
+            renderer.requestNrcNetworkReset();
+        }
+    }
 
     PostProcess& post = renderer.getPost();
     post.requestSnap();
@@ -842,6 +883,17 @@ EngineLab::Request EngineLab::beginFrame(Camera& camera, Renderer& renderer, std
     const Phase& phase = phases[phaseIndex];
     if (phaseFrame == 0) {
         startPhase(camera, renderer, modelBounds);
+    }
+    if (phase.type == PhaseType::MotionPan && phaseFrame >= phase.warmup) {
+        if (const std::optional<PoseView> pose = casePose(camera, modelBounds)) {
+            const float deg = kMotionPanStartDegrees +
+                static_cast<float>(phaseFrame - phase.warmup) * kMotionPanStepDegrees;
+            const float angle = glm::radians(deg);
+            const glm::vec3 forward = glm::normalize(pose->target - pose->position);
+            const glm::vec3 turned{forward.x * std::cos(angle) + forward.z * std::sin(angle), forward.y,
+                                   -forward.x * std::sin(angle) + forward.z * std::cos(angle)};
+            camera.lookAt(pose->position, pose->position + turned, false);
+        }
     }
     if (phase.changeAt != kNoChange && phaseFrame == phase.warmup + phase.changeAt) {
         if (phase.type == PhaseType::LightChange) {
@@ -991,6 +1043,10 @@ void EngineLab::accumulate(const Camera& camera, const DisplayCapture& capture)
                                                         finalDepth.extent));
         }
         break;
+    case PhaseType::MotionPan:
+        motionPan.add(decoded.luminance, capture.extent, camera.cameraData.view, camera.cameraData.invView,
+                      camera.cameraData.proj, phase.view == DebugView::Lit);
+        break;
     }
     ++capturedFrames;
 }
@@ -1020,6 +1076,7 @@ void EngineLab::resetAccumulators()
     nonFinitePixels = 0;
     isCaptureMissing = false;
     stability = {};
+    motionPan = {};
     sum.clear();
     rgbSum = {0.0, 0.0, 0.0};
     frameMeans.clear();
@@ -1082,6 +1139,9 @@ void EngineLab::finishPhase()
         case PhaseType::EdgeMove:
             finishEdgeMove();
             break;
+        case PhaseType::MotionPan:
+            finishMotionPan();
+            break;
         }
     }
     resetAccumulators();
@@ -1094,6 +1154,8 @@ void EngineLab::finishStability()
     addMetric("mean", result.mean);
     addMetric("std", result.temporalStd);
     addMetric("flicker", result.flicker);
+    addMetric("flatFlicker", result.flatFlicker);
+    addMetric("edgeFlicker", result.edgeFlicker);
     addMetric("lit", result.lit);
     addMetric("f2f", result.frameChange);
     addMetric("swing", result.largestSwing);
@@ -1166,6 +1228,10 @@ void EngineLab::finishLightChange()
         failRun("light change: too few captures");
         return;
     }
+    if (lightReference <= 0.0) {
+        failRun("light change: reference is black");
+        return;
+    }
     const std::vector<double> after(frameMeans.begin() + phase.changeAt, frameMeans.end());
     const auto frames = static_cast<uint32_t>(after.size());
     const auto trailingError = [&](uint32_t index) {
@@ -1200,6 +1266,8 @@ void EngineLab::finishEdgeReference()
         edgeTolerance[region] = std::max(labMetrics::kSettledError,
                                          labMetrics::kNoiseSigmas *
                                              labMetrics::blockNoise(values, labMetrics::kBlockFrames, mean));
+        edgeFrameTolerance[region] =
+            std::max(labMetrics::kSettledError, labMetrics::kNoiseSigmas * labMetrics::blockNoise(values, 1u, mean));
         edgeSteadyError[region] = total.reference > 0.0 ? total.absoluteError / total.reference : 0.0;
     }
 }
@@ -1234,7 +1302,33 @@ void EngineLab::finishEdgeMove()
                 pixelError <= labMetrics::kSettledPixelRatio * edgeSteadyError[index];
         });
         addMetric(std::format("{}{}", phase.prefix, name), settled);
+        if (region == Region::Disoccluded) {
+            // M9F.7: 1-frame-resolution settle count against 1-frame steady-state noise tolerance
+            const double frameTol = edgeFrameTolerance[index];
+            uint32_t settleFrame = frames + 1;
+            for (uint32_t f = frames; f-- > 0;) {
+                const labMetrics::RegionSums& s = edgeFrames[f][index];
+                const double err = s.reference > 0.0 ? std::abs(s.value - s.reference) / s.reference : 0.0;
+                if (err > frameTol) {
+                    settleFrame = f + 1 == frames ? frames + 1 : f + 1;
+                    break;
+                }
+                if (f == 0) {
+                    settleFrame = 0;
+                }
+            }
+            addMetric(std::format("{}disoccSettle", phase.prefix), settleFrame);
+        }
     }
+}
+
+void EngineLab::finishMotionPan()
+{
+    const Phase& phase = phases[phaseIndex];
+    const labMetrics::MotionPanAccumulator::Result result = motionPan.finish(phase.view == DebugView::Lit);
+    addMetric(std::format("{}flicker", phase.prefix), result.motionFlicker);
+    addMetric(std::format("{}pops", phase.prefix), result.clusterPopEvents);
+    addMetric(std::format("{}exposurePump", phase.prefix), result.exposurePumpStd);
 }
 
 std::string EngineLab::runLabel(const Run& run) const
@@ -1465,8 +1559,11 @@ void EngineLab::logDecisions() const
                     floors <= -kEffectFloors) {
                     isCafeGain = true;
                 }
-                const bool isBias = metric.info->isSignedBias && std::abs(floors) > kEffectFloors;
-                const bool isLag = name.ends_with("settle") && floors > kEffectFloors;
+                const bool isBias = metric.info->isSignedBias &&
+                    (std::abs(metric.value) - std::abs(*before)) > kEffectFloors * floorOf(reference, metric.info);
+                const bool isLag = (name.ends_with("settle") || name.ends_with("Settle") || name.ends_with(".band") ||
+                                    name.ends_with(".disoccluded")) &&
+                    floors > kEffectFloors;
                 if (isBias || isLag) {
                     regressions.push_back(std::format("{} {} {}", kLabCases[run.caseIndex].name, viewName(run.view),
                                                       metric.info->name));

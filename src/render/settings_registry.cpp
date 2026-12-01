@@ -21,7 +21,7 @@ static_assert(sizeof(NrcCache::Settings) == 28,"a new NrcCache::Settings field n
 static_assert(sizeof(SharcCache::Settings) == 52, "a new SharcCache::Settings field needs a lab switch");
 static_assert(sizeof(Dlss::Settings) == 2, "a new Dlss::Settings field needs a lab switch");
 static_assert(sizeof(Dlss::Guides) == 4, "a new Dlss::Guides field needs a lab switch");
-static_assert(sizeof(GameModeSettings) == 40, "a new GameModeSettings field needs a lab switch");
+static_assert(sizeof(GameModeSettings) == 60, "a new GameModeSettings field needs a lab switch");
 
 namespace
 {
@@ -130,8 +130,15 @@ namespace
     constexpr std::array<const char* const, 4> kGiCorrectionNames{"off", "basic", "", "raytraced"};
     constexpr std::array<const char* const, 3> kDecorrelationNames{"none", "uniform", "stagnancy"};
     constexpr std::array<const char* const, kGameDiDecorrelationModeCount> kGameDiDecorrelationNames{"off", "stagnancy"};
+    constexpr std::array<const char* const, kGameLightSamplingModeCount> kGameLightSamplingNames{
+        "default", "powerRis", "regirFixed", "neeAt"};
     constexpr std::array<const char* const, kGameIndirectSplitModeCount> kGameIndirectSplitNames{
         "singleLobe", "splitDiffSpec", "adaptive2spp"};
+    constexpr std::array<const char* const, kGameEmissiveTailModeCount> kGameEmissiveTailNames{
+        "full", "fixtureProxy", "cullFaint"};
+    constexpr std::array<const char* const, kGameGlassModeCount> kGameGlassModeNames{"full", "fast", "minimal"};
+    constexpr std::array<const char* const, kGameIndirectResolutionCount> kGameIndirectResolutionNames{
+        "full", "checkerboard"};
     constexpr std::array<const char* const, kDirectModeCount> kDirectModeNames{"off", "streamingRis", "restirDi"};
     constexpr std::array<const char* const, kDirectResamplingModeCount> kDirectResamplingNames{
         "temporalAndSpatial", "temporal", "spatial", "reference"};
@@ -764,13 +771,22 @@ namespace
              {},
              getGame<&GameModeSettings::dominantLocalLights>,
              setGame<&GameModeSettings::dominantLocalLights>,
-             "M9.3 Per-cluster deterministic top-K local lights (0..4)"},
+             "M9F.1 World-space cascade deterministic top-K physical fixtures (0..4)"},
+            {"game.secondaryDominant",
+             LabSwitchType::Bool,
+             {},
+             getGame<&GameModeSettings::isSecondaryDominantEnabled>,
+             setGame<&GameModeSettings::isSecondaryDominantEnabled>,
+             "M9F.1 Bounce-1 deterministic top-2 dominant physical fixtures"},
             {"game.regirBiasFix",
              LabSwitchType::Bool,
              {},
              getGame<&GameModeSettings::isRegirBiasFixEnabled>,
              setGame<&GameModeSettings::isRegirBiasFixEnabled>,
              "M9.3 Fix ReGIR BRDF MIS double-counting bias (C-F1-4)"},
+            {"game.lightSampling", LabSwitchType::Enum, kGameLightSamplingNames,
+             getGame<&GameModeSettings::lightSampling>, setGame<&GameModeSettings::lightSampling>,
+             "M9F.2 Local light tail sampling mode (default | powerRis | regirFixed | neeAt)"},
             {"game.indirectSplit", LabSwitchType::Enum, kGameIndirectSplitNames,
              getGame<&GameModeSettings::indirectSplit>, setGame<&GameModeSettings::indirectSplit>,
              "M9.4 Indirect GI lobe splitting / adaptive 2-SPP"},
@@ -810,6 +826,51 @@ namespace
              getGame<&GameModeSettings::isNrcSteadyQuietEnabled>,
              setGame<&GameModeSettings::isNrcSteadyQuietEnabled>,
              "M9.4 NRC annealed steady-quiet training cap (128 frames)"},
+            {"game.secondaryDiffuseOnly",
+             LabSwitchType::Bool,
+             {},
+             getGame<&GameModeSettings::isSecondaryDiffuseOnly>,
+             setGame<&GameModeSettings::isSecondaryDiffuseOnly>,
+             "M9F C2 Pure Lambert NEE on bounce >= 1 (skips secondary GGX specular NEE)"},
+            {"game.emissiveTailMode", LabSwitchType::Enum, kGameEmissiveTailNames,
+             getGame<&GameModeSettings::emissiveTailMode>, setGame<&GameModeSettings::emissiveTailMode>,
+             "M9F C3 Distant emissive tail mode (full | fixtureProxy | cullFaint)"},
+            {"game.maxSpecTraceRoughness",
+             LabSwitchType::Float,
+             {},
+             getGame<&GameModeSettings::maxSpecTraceRoughness>,
+             setGame<&GameModeSettings::maxSpecTraceRoughness>,
+             "M9F C4 Skip separate Split-Lobe specular ray above roughness threshold (1.0 = full)"},
+            {"game.earlyCacheDiffuse",
+             LabSwitchType::Bool,
+             {},
+             getGame<&GameModeSettings::isEarlyCacheDiffuseEnabled>,
+             setGame<&GameModeSettings::isEarlyCacheDiffuseEnabled>,
+             "M9F C5 Early cache diffuse termination on matte primary pixels"},
+            {"game.fastSecondaryHit",
+             LabSwitchType::Bool,
+             {},
+             getGame<&GameModeSettings::isFastSecondaryHitEnabled>,
+             setGame<&GameModeSettings::isFastSecondaryHitEnabled>,
+             "M9F C6/SO-5 Skip tangent/normal-map decode and add +2 mip bias on bounce >= 1"},
+            {"game.glassMode", LabSwitchType::Enum, kGameGlassModeNames,
+             getGame<&GameModeSettings::glassMode>, setGame<&GameModeSettings::glassMode>,
+             "M9F C7 Thin-walled glass tier (full | fast | minimal)"},
+            {"game.preDenoiserSoftClamp",
+             LabSwitchType::Float,
+             {},
+             getGame<&GameModeSettings::preDenoiserSoftClamp>,
+             setGame<&GameModeSettings::preDenoiserSoftClamp>,
+             "M9F C8 Smooth soft-knee indirect spike guard vs 5-tap median (0 = off)"},
+            {"game.indirectResolution", LabSwitchType::Enum, kGameIndirectResolutionNames,
+             getGame<&GameModeSettings::indirectResolution>, setGame<&GameModeSettings::indirectResolution>,
+             "M9F C9 Bounce-1 indirect trace resolution (full | checkerboard)"},
+            {"game.staticTriangleBlas",
+             LabSwitchType::Bool,
+             {},
+             getGame<&GameModeSettings::isStaticTriangleBlasEnabled>,
+             setGame<&GameModeSettings::isStaticTriangleBlasEnabled>,
+             "M9F SO-8 (V2) Compacted KHR Triangle BLAS for static meshes alongside CLAS"},
 
             // planned: their engine features are not built (spec §7)
             {"frame.historyConfidence", LabSwitchType::Bool, {}, planned, plannedSet, "RTXDI Confidence.md", "T8"},
@@ -934,6 +995,22 @@ namespace
         }
         if (equalsIgnoreCase(name, "gameUltra")) {
             applyPipelinePreset(config, PipelinePreset::GameCleanestUltra);
+            return true;
+        }
+        if (equalsIgnoreCase(name, "gameClean")) {
+            applyPipelinePreset(config, PipelinePreset::GameCleanMotion);
+            return true;
+        }
+        if (equalsIgnoreCase(name, "gameSmooth")) {
+            applyPipelinePreset(config, PipelinePreset::GameSmoothQuality);
+            return true;
+        }
+        if (equalsIgnoreCase(name, "gamePerformance")) {
+            applyPipelinePreset(config, PipelinePreset::GameHighFps);
+            return true;
+        }
+        if (equalsIgnoreCase(name, "gameCompetitive")) {
+            applyPipelinePreset(config, PipelinePreset::GameCompetitive);
             return true;
         }
         return false;
@@ -1125,7 +1202,11 @@ LabConfig pipelinePresetConfig(PipelinePreset preset)
     case PipelinePreset::GameBalancedNrc:
     case PipelinePreset::GamePureVulkanSharc:
     case PipelinePreset::GameRestir:
-    case PipelinePreset::GameCleanestUltra: {
+    case PipelinePreset::GameCleanestUltra:
+    case PipelinePreset::GameCleanMotion:
+    case PipelinePreset::GameSmoothQuality:
+    case PipelinePreset::GameHighFps:
+    case PipelinePreset::GameCompetitive: {
         // Common M9 Game Mode foundation: STBN, full DLSS-RR guides, 1-frame pre-exposure, mirror PSR, ReGIR bias fix
         config.dlssGuides = Dlss::Guides{
             .isSpecularHitDistanceUsed = true,
@@ -1136,7 +1217,9 @@ LabConfig pipelinePresetConfig(PipelinePreset preset)
         config.game.isStbnEnabled = true;
         config.game.isPreExposureEnabled = true;
         config.game.isPsrEnabled = true;
+        config.game.isSecondaryDominantEnabled = true;
         config.game.isRegirBiasFixEnabled = true;
+        config.game.lightSampling = GameLightSamplingMode::NeeAt;
         config.game.isPathRoughnessRegEnabled = true;
         config.game.pathRoughnessFloor = 0.25f;
         if (preset == PipelinePreset::GameBalancedNrc) {
@@ -1185,7 +1268,7 @@ LabConfig pipelinePresetConfig(PipelinePreset preset)
             config.game.diDecorrelationFactor = 0.5f;
             config.game.dominantLocalLights = 2;
             config.game.isNrcSteadyQuietEnabled = true;
-        } else {
+        } else if (preset == PipelinePreset::GameCleanestUltra) {
             config.directMode = DirectMode::StreamingRis;
             config.directResampling = DirectResamplingMode::TemporalAndSpatial;
             config.di = RtxdiContext::targetRisSettings();
@@ -1198,6 +1281,91 @@ LabConfig pipelinePresetConfig(PipelinePreset preset)
             config.game.indirectSplit = GameIndirectSplitMode::AdaptiveTwoSpp;
             config.game.indirectBounces = 2;
             config.game.isNrcSteadyQuietEnabled = true;
+        } else if (preset == PipelinePreset::GameCleanMotion) {
+            // Target 1 (Zero Disables): full-fidelity motion-clean preset with zero compromise levers
+            config.directMode = DirectMode::StreamingRis;
+            config.directResampling = DirectResamplingMode::TemporalAndSpatial;
+            config.di = RtxdiContext::targetRisSettings();
+            config.di.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode::ReGIR_RIS;
+            config.di.localLightSamples.fill(16);
+            config.gi.pathLocalLightSamples = kTargetPathLocalLightSamples;
+            config.indirectBounce = IndirectBounceMode::RawPt;
+            config.radianceCache = RadianceCacheMode::Nrc;
+            config.game.dominantLocalLights = 4;
+            config.game.indirectSplit = GameIndirectSplitMode::AdaptiveTwoSpp;
+            config.game.indirectBounces = 1;
+            config.game.isNrcSteadyQuietEnabled = true;
+        } else if (preset == PipelinePreset::GameSmoothQuality) {
+            // Target 2 Tier 1: imperceptible visual compromises (C1/C2/C4/C6/C7 fast/C8) for smooth stability + speed
+            config.directMode = DirectMode::StreamingRis;
+            config.directResampling = DirectResamplingMode::TemporalAndSpatial;
+            config.di = RtxdiContext::targetRisSettings();
+            config.di.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode::ReGIR_RIS;
+            config.di.localLightSamples.fill(16);
+            config.gi.pathLocalLightSamples = kTargetPathLocalLightSamples;
+            config.indirectBounce = IndirectBounceMode::RawPt;
+            config.radianceCache = RadianceCacheMode::Nrc;
+            config.game.dominantLocalLights = 4;
+            config.game.indirectSplit = GameIndirectSplitMode::SplitDiffuseSpecular;
+            config.game.indirectBounces = 1;
+            config.game.pathRoughnessFloor = 0.45f;
+            config.game.isNrcSteadyQuietEnabled = true;
+            config.game.isSecondaryDiffuseOnly = true;
+            config.game.maxSpecTraceRoughness = 0.45f;
+            config.game.isFastSecondaryHitEnabled = true;
+            config.game.glassMode = GameGlassMode::Fast;
+            config.game.preDenoiserSoftClamp = 5.0f;
+        } else if (preset == PipelinePreset::GameHighFps) {
+            // Target 2 Tier 2: stability + high FPS (C1..C8 + SO-8 static Triangle BLAS)
+            config.directMode = DirectMode::StreamingRis;
+            config.directResampling = DirectResamplingMode::TemporalAndSpatial;
+            config.di = RtxdiContext::targetRisSettings();
+            config.di.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode::ReGIR_RIS;
+            config.di.localLightSamples.fill(8);
+            config.gi.pathLocalLightSamples = kTargetPathLocalLightSamples;
+            config.indirectBounce = IndirectBounceMode::RawPt;
+            config.radianceCache = RadianceCacheMode::Nrc;
+            config.game.dominantLocalLights = 2;
+            config.game.indirectSplit = GameIndirectSplitMode::SingleLobe;
+            config.game.indirectBounces = 1;
+            config.game.pathRoughnessFloor = 0.45f;
+            config.game.isNrcSteadyQuietEnabled = true;
+            config.game.isSecondaryDiffuseOnly = true;
+            config.game.emissiveTailMode = GameEmissiveTailMode::FixtureProxy;
+            config.game.maxSpecTraceRoughness = 0.45f;
+            config.game.isEarlyCacheDiffuseEnabled = true;
+            config.game.isFastSecondaryHitEnabled = true;
+            config.game.glassMode = GameGlassMode::Minimal;
+            config.game.preDenoiserSoftClamp = 5.0f;
+            config.game.isStaticTriangleBlasEnabled = true;
+        } else {
+            // Target 2 Tier 3 (Competitive Pure Vulkan): zero CUDA/NRC stalls, SHaRC + C1..C9 + SO-8 + DLSS Balanced
+            config.directMode = DirectMode::StreamingRis;
+            config.directResampling = DirectResamplingMode::TemporalAndSpatial;
+            config.di = RtxdiContext::targetRisSettings();
+            config.di.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode::ReGIR_RIS;
+            config.di.localLightSamples.fill(8);
+            config.gi.pathLocalLightSamples = kTargetPathLocalLightSamples;
+            config.indirectBounce = IndirectBounceMode::RawPt;
+            config.radianceCache = RadianceCacheMode::Sharc;
+            config.sharc.maxQueryBounces = 2;
+            config.sharc.updateLocalLightSamples = 4;
+            config.dlss.quality = Dlss::Quality::Balanced;
+            config.game.dominantLocalLights = 2;
+            config.game.indirectSplit = GameIndirectSplitMode::SingleLobe;
+            config.game.indirectBounces = 1;
+            config.game.pathRoughnessFloor = 0.50f;
+            config.game.isSharcGlossyBounce2Enabled = true;
+            config.game.isSharcAntiLeakEnabled = true;
+            config.game.isSecondaryDiffuseOnly = true;
+            config.game.emissiveTailMode = GameEmissiveTailMode::CullFaint;
+            config.game.maxSpecTraceRoughness = 0.35f;
+            config.game.isEarlyCacheDiffuseEnabled = true;
+            config.game.isFastSecondaryHitEnabled = true;
+            config.game.glassMode = GameGlassMode::Minimal;
+            config.game.preDenoiserSoftClamp = 4.5f;
+            config.game.indirectResolution = GameIndirectResolution::Checkerboard;
+            config.game.isStaticTriangleBlasEnabled = true;
         }
         break;
     }
@@ -1319,7 +1487,8 @@ LabConfigParse parseLabConfig(std::string_view text, const LabConfig& base)
                 if (!applySet(config, key, value)) {
                     return {std::nullopt,
                             std::format("'{}' is not a set (pipeline=targetRis|targetTemporal|target|rtxpt|rtxdi|rtxgi|"
-                                        "gameBalanced|game|gameSharc|gameRestir|gameUltra, "
+                                        "gameBalanced|game|gameSharc|gameRestir|gameUltra|gameClean|gameSmooth|"
+                                        "gamePerformance|gameCompetitive, "
                                         "di=shipped|nvidia|converged|reference|fast|medium|unbiased|ultra|tuned, "
                                         "gi=shipped|nvidia|converged|tuned, frame=shipped)",
                                         item)};

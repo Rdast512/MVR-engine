@@ -327,10 +327,13 @@ void RtxdiContext::createRisBuffers()
     regirCellCount = regir.GetReGIROnionCalculatedParameters().regirOnionCells;
     regirCellWeightSumsAddress = 0;
     if (regirCellCount > 0) {
-        const vk::DeviceSize cellSumBytes = static_cast<vk::DeviceSize>(regirCellCount) * sizeof(uint32_t);
-        createBuffer(cellSumBytes, kUsage | vk::BufferUsageFlagBits2::eTransferDst,
-                     vk::MemoryPropertyFlagBits::eDeviceLocal, regirCellWeightSums, regirCellWeightSumsMemory,
-                     allocator.allocator, device.vkdevice, device.queueFamilyIndices, "RtxdiRegirCellWeightSums");
+        // M9F N1: per-(cell, workgroup) deterministic partial sums (zero atomics, zero fillBuffer)
+        const uint32_t partialsPerCell = std::max(regir.GetReGIRStaticParameters().lightsPerCell / kRegirBuildGroupSize, 1u);
+        const vk::DeviceSize cellSumBytes =
+            static_cast<vk::DeviceSize>(regirCellCount) * partialsPerCell * sizeof(float);
+        createBuffer(cellSumBytes, kUsage, vk::MemoryPropertyFlagBits::eDeviceLocal, regirCellWeightSums,
+                     regirCellWeightSumsMemory, allocator.allocator, device.vkdevice, device.queueFamilyIndices,
+                     "RtxdiRegirCellWeightSums");
         regirCellWeightSumsAddress = device.vkdevice.getBufferAddress({.buffer = *regirCellWeightSums});
     }
     logInfo(std::format("RIS buffers: {} entries ({:.1f} + {:.1f} MiB): {} local light tiles of {}, ReGIR {} cells "
@@ -799,8 +802,10 @@ void RtxdiContext::configure()
     RTXDI_DIInitialSamplingParameters initialSampling = rtxdi::GetDefaultReSTIRDIInitialSamplingParams();
     // Power_RIS: unbiased, and its 32 candidates converge the lamp's 5,985 bulb triangles in 1,024 frames, which
     // uniform selection does not (+0.3% residual at 8,192 frames)
-    initialSampling.localLightSamplingMode =
-        isRef ? ReSTIRDI_LocalLightSamplingMode::Power_RIS : settings.localLightSamplingMode;
+    const ReSTIRDI_LocalLightSamplingMode effectiveSamplingMode =
+        isRef ? ReSTIRDI_LocalLightSamplingMode::Power_RIS
+              : appliedSamplingModeOverride.value_or(settings.localLightSamplingMode);
+    initialSampling.localLightSamplingMode = effectiveSamplingMode;
     initialSampling.numBrdfSamples = isRef ? 0u : settings.brdfSamples;
     initialSampling.numLocalLightSamples = isRef ? kReferenceLocalLightSamples : settings.activeLocalLightSamples();
     initialSampling.numInfiniteLightSamples =
@@ -896,8 +901,9 @@ void RtxdiContext::configureGi(bool isGiReuse)
 }
 
 void RtxdiContext::prepareFrame(uint32_t frameSlot, uint32_t frameIndex, bool isGiActive,
-                                const glm::vec3& cameraPosition, uint64_t lastSubmittedFrame,
-                                bool needsDiInitialCopy)
+                                const glm::vec3& cameraPosition, uint64_t lastSubmittedFrame, bool needsDiInitialCopy,
+                                std::optional<ReSTIRDI_LocalLightSamplingMode> samplingModeOverride,
+                                bool isRegirBiasFixEnabled)
 {
     collectLightPrepResults(frameSlot);
     rtxdi::ReSTIRDIContext& context = restirDi();
@@ -906,12 +912,14 @@ void RtxdiContext::prepareFrame(uint32_t frameSlot, uint32_t frameIndex, bool is
     const uint32_t rtxdiFrame = frameIndexOverride.value_or(frameIndex);
     context.SetFrameIndex(rtxdiFrame);
     giContext.SetFrameIndex(rtxdiFrame);
+    const bool isSamplingOverrideChanged = samplingModeOverride != appliedSamplingModeOverride;
+    appliedSamplingModeOverride = samplingModeOverride;
     if (directMode != appliedDirectMode || directResampling != appliedDirectResampling) {
         configure();
         logInfo(std::format("Direct lighting: {} ({})", directModeLabel(directMode),
                             directResamplingModeLabel(directResampling)),
                 "Rtxdi");
-    } else if (settings != appliedSettings) {
+    } else if (settings != appliedSettings || isSamplingOverrideChanged) {
         configure();
     }
     const bool isGiReuse = isGiActive && !isGiReference;
@@ -1039,7 +1047,8 @@ void RtxdiContext::prepareFrame(uint32_t frameSlot, uint32_t frameIndex, bool is
         .diNeighborOffsets = diNeighborOffsets.address,
         .pathLocalLightSamples = pathLocalLightSamples(),
         .regirCellCount = regirCellCount,
-        .regirCellWeightSums = regirCellWeightSumsAddress,
+        // M9F N2 / SO-12: only populate when RegirBiasFix is active (0.00 ms on 1.0 ReGIR)
+        .regirCellWeightSums = isRegirBiasFixEnabled ? regirCellWeightSumsAddress : 0,
     };
     std::memcpy(constants[frameSlot].mapped, &data, sizeof(data));
 }
@@ -1059,9 +1068,11 @@ void RtxdiContext::recordLightPreparation(const vk::raii::CommandBuffer& cmd, ui
     const uint32_t firstQuery = frameSlot * kLightPrepQueriesPerFrame;
     const bool isTimed = lightPrepTimestampPeriodNs > 0.0f;
     isLightPrepTimed[frameSlot] = isTimed;
+    isLightPrepSkipped[frameSlot] = false;
     if (isTimed) {
         cmd.resetQueryPool(*lightPrepTimestamps, firstQuery, kLightPrepQueriesPerFrame);
-        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *lightPrepTimestamps, firstQuery);
+        // top-of-pipe avoids stalling behind the overlapping PTLAS build on the same compute queue
+        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eTopOfPipe, *lightPrepTimestamps, firstQuery);
     }
     if (isLightPdfLayoutPending) {
         // a new PDF holds nothing yet: light_world writes every mip 0 texel, the mips pass every other texel
@@ -1085,7 +1096,7 @@ void RtxdiContext::recordLightPreparation(const vk::raii::CommandBuffer& cmd, ui
                              LightPdfTarget{.mip0 = hasLightPdf ? lightPdfMipIndices.front() : kNoneIndex,
                                             .texelCount = lightPdfSide * lightPdfSide});
     if (isTimed) {
-        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *lightPrepTimestamps, firstQuery + 1);
+        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, *lightPrepTimestamps, firstQuery + 1);
     }
 
     // Uniform reads neither the PDF nor the tiles (RAB_EvaluateLocalLightSourcePdf is 1 / count then)
@@ -1093,8 +1104,8 @@ void RtxdiContext::recordLightPreparation(const vk::raii::CommandBuffer& cmd, ui
         ReSTIRDI_LocalLightSamplingMode::Uniform;
     if (isUniform || worldLights.localLightCount() == 0) {
         if (isTimed) {
-            cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *lightPrepTimestamps, firstQuery + 2);
-            cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *lightPrepTimestamps, firstQuery + 3);
+            cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, *lightPrepTimestamps, firstQuery + 2);
+            cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, *lightPrepTimestamps, firstQuery + 3);
         }
         return;
     }
@@ -1128,7 +1139,7 @@ void RtxdiContext::recordLightPreparation(const vk::raii::CommandBuffer& cmd, ui
         mip += levels;
     }
     if (isTimed) {
-        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *lightPrepTimestamps, firstQuery + 2);
+        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, *lightPrepTimestamps, firstQuery + 2);
     }
 
     const FramePushData push{.frameRoot = frameRoot};
@@ -1140,16 +1151,7 @@ void RtxdiContext::recordLightPreparation(const vk::raii::CommandBuffer& cmd, ui
         cmd.pipelineBarrier2(passDependency);
     }
     if (importanceSampling->IsReGIREnabled()) {
-        if (regirCellWeightSums != nullptr && regirCellCount > 0) {
-            cmd.fillBuffer(*regirCellWeightSums, 0, static_cast<vk::DeviceSize>(regirCellCount) * sizeof(uint32_t), 0u);
-            const vk::MemoryBarrier2 clearBarrier{
-                .srcStageMask = vk::PipelineStageFlagBits2::eClear,
-                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite,
-            };
-            cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &clearBarrier});
-        }
+        // M9F N1: deterministic workgroup partial sums overwrite every slot in place (zero fillBuffer, zero atomics)
         ShaderObjects::bindComputeShader(cmd, shaderObjects.frameShaders.rtxdiPresampleRegir);
         cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &push, .size = sizeof(push)}});
         cmd.dispatch(divideRoundUp(importanceSampling->GetReGIRContext().GetReGIRLightSlotCount(),
@@ -1157,24 +1159,29 @@ void RtxdiContext::recordLightPreparation(const vk::raii::CommandBuffer& cmd, ui
                      1, 1);
     }
     if (isTimed) {
-        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *lightPrepTimestamps, firstQuery + 3);
+        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, *lightPrepTimestamps, firstQuery + 3);
     }
 }
 
 void RtxdiContext::skipLightPreparation(uint32_t frameSlot) noexcept
 {
     isLightPrepTimed[frameSlot] = false;
-    lastLightPrepStartTick = 0;
-    lastLightPrepEndTick = 0;
-    lightPrepHistories[0][lightPrepHistoryHead] = 0.0f;
-    lightPrepHistories[1][lightPrepHistoryHead] = 0.0f;
-    lightPrepHistories[2][lightPrepHistoryHead] = 0.0f;
-    lightPrepHistoryHead = (lightPrepHistoryHead + 1) % kLightPrepHistorySize;
-    lightPrepHistoryCount = std::min(lightPrepHistoryCount + 1, kLightPrepHistorySize);
+    isLightPrepSkipped[frameSlot] = true;
 }
 
 void RtxdiContext::collectLightPrepResults(uint32_t frameSlot)
 {
+    if (isLightPrepSkipped[frameSlot]) {
+        isLightPrepSkipped[frameSlot] = false;
+        lastLightPrepStartTick = 0;
+        lastLightPrepEndTick = 0;
+        lightPrepHistories[0][lightPrepHistoryHead] = 0.0f;
+        lightPrepHistories[1][lightPrepHistoryHead] = 0.0f;
+        lightPrepHistories[2][lightPrepHistoryHead] = 0.0f;
+        lightPrepHistoryHead = (lightPrepHistoryHead + 1) % kLightPrepHistorySize;
+        lightPrepHistoryCount = std::min(lightPrepHistoryCount + 1, kLightPrepHistorySize);
+        return;
+    }
     if (!isLightPrepTimed[frameSlot]) {
         return;
     }
@@ -1183,6 +1190,8 @@ void RtxdiContext::collectLightPrepResults(uint32_t frameSlot)
         frameSlot * kLightPrepQueriesPerFrame, kLightPrepQueriesPerFrame,
         kLightPrepQueriesPerFrame * sizeof(uint64_t), sizeof(uint64_t), vk::QueryResultFlagBits::e64);
     if (result != vk::Result::eSuccess) {
+        lastLightPrepStartTick = 0;
+        lastLightPrepEndTick = 0;
         return;
     }
     const auto toMs = [this](uint64_t begin, uint64_t end) {
