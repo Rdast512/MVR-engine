@@ -26,3 +26,4 @@ reasonix.toml
 rendering_engine_idef0.md
 /reference/*
 !/reference/update-repos.ps1
+/.openidea
