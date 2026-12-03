@@ -188,8 +188,11 @@ CheckRequest CheckHarness::attach(const CheckHostContext& host)
     Renderer& renderer = host.renderer;
 
     const std::string_view benchPose = r.bench ? std::string_view(r.bench->getConfig().pose) : std::string_view();
-    if (benchPose == "courtyard") {
-        camera.lookAt(kCourtyardPose.position, kCourtyardPose.target);
+    const auto sponzaBenchPose = std::ranges::find_if(kSponzaCheckPoses, [&](const CheckPose& pose) {
+        return r.bench && !pose.isStartup && benchPose == pose.name;
+    });
+    if (sponzaBenchPose != kSponzaCheckPoses.end()) {
+        camera.lookAt(sponzaBenchPose->position, sponzaBenchPose->target);
     }
     // m8 I13's glass poses by name, under their sun (below)
     const auto glassBenchPose = std::ranges::find_if(
@@ -203,10 +206,10 @@ CheckRequest CheckHarness::attach(const CheckHostContext& host)
     if (cafeBenchPose != kBistroCafeCheckPoses.end()) {
         camera.lookAt(cafeBenchPose->position, cafeBenchPose->target);
     }
-    if (!benchPose.empty() && benchPose != "courtyard" && glassBenchPose == kBistroGlassCheckPoses.end() &&
-        cafeBenchPose == kBistroCafeCheckPoses.end()) {
-        logError(std::format("ENGINE_BENCH_POSE='{}' is unknown (courtyard, street windows, bar shelf, cafe tables, "
-                             "cafe dining); the startup view stays",
+    if (!benchPose.empty() && sponzaBenchPose == kSponzaCheckPoses.end() &&
+        glassBenchPose == kBistroGlassCheckPoses.end() && cafeBenchPose == kBistroCafeCheckPoses.end()) {
+        logError(std::format("ENGINE_BENCH_POSE='{}' is unknown (courtyard, curtain, street windows, bar shelf, "
+                             "cafe tables, cafe dining, cafe bar); the startup view stays",
                              benchPose),
                  "Bench");
     }

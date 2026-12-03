@@ -35,6 +35,7 @@ float median5(float a, float b, float c, float d, float e)
 }
 
 // M9F Phase D C9: edge-stopping 4-neighbor depth+normal bilateral fill for skipped checkerboard indirect pixels
+// (radiance plus optional hit-distance and reflection-MV guides so DLSS-RR sees zero checkerboard holes)
 float3 fillCheckerboardIndirect(GpuTargets targets, int2 pixel)
 {
     const int2 maxPx = int2(targets.renderSize) - 1;
@@ -47,10 +48,20 @@ float3 fillCheckerboardIndirect(GpuTargets targets, int2 pixel)
     const float3 centerNormal = unpackOct16(centerSurf.y);
     const float invDepth = 1.0 / max(centerDepth, 1.0e-4);
 
+    const bool fillSpecDist = targets.specularHitDistanceStorage != kNoneIndex;
+    const bool fillDiffDist = targets.diffuseHitDistanceStorage != kNoneIndex;
+    const bool fillReflMv = targets.reflectionMotionVectorsStorage != kNoneIndex;
+
     static const int2 kOffsets[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
     float3 sum = float3(0.0, 0.0, 0.0);
     float wSum = 0.0;
+    float specDistSum = 0.0;
+    float diffDistSum = 0.0;
+    float2 reflMvSum = float2(0.0, 0.0);
     float3 fallbackSum = float3(0.0, 0.0, 0.0);
+    float fallbackSpecDistSum = 0.0;
+    float fallbackDiffDistSum = 0.0;
+    float2 fallbackReflMvSum = float2(0.0, 0.0);
     float fallbackCount = 0.0;
     [unroll]
     for (uint i = 0u; i < 4u; ++i)
@@ -61,7 +72,17 @@ float3 fillCheckerboardIndirect(GpuTargets targets, int2 pixel)
         {
             continue;
         }
+        const float nbSpecDist =
+            fillSpecDist ? storageTex2D<float, kImageFormatR16f>(targets.specularHitDistanceStorage)[nb] : 0.0;
+        const float nbDiffDist =
+            fillDiffDist ? storageTex2D<float, kImageFormatR16f>(targets.diffuseHitDistanceStorage)[nb] : 0.0;
+        const float2 nbReflMv =
+            fillReflMv ? storageTex2D<float2, kImageFormatRg16f>(targets.reflectionMotionVectorsStorage)[nb]
+                       : float2(0.0, 0.0);
         fallbackSum += nbInd.rgb;
+        fallbackSpecDistSum += nbSpecDist;
+        fallbackDiffDistSum += nbDiffDist;
+        fallbackReflMvSum += nbReflMv;
         fallbackCount += 1.0;
         const uint4 nbSurf = uint4Tex2D(targets.current.sampled[kGuideSurface]).Load(int3(nb, 0));
         if (nbSurf.x == 0u)
@@ -74,13 +95,36 @@ float3 fillCheckerboardIndirect(GpuTargets targets, int2 pixel)
         const float wN = (nDot * nDot) * (nDot * nDot);
         const float w = wD * wN;
         sum += nbInd.rgb * w;
+        specDistSum += nbSpecDist * w;
+        diffDistSum += nbDiffDist * w;
+        reflMvSum += nbReflMv * w;
         wSum += w;
     }
-    if (wSum > 1.0e-5)
+    const bool useWeighted = wSum > 1.0e-5;
+    if (useWeighted || fallbackCount > 0.0)
     {
-        return sum / wSum;
+        const float invNorm = useWeighted ? (1.0 / wSum) : (1.0 / fallbackCount);
+        if (fillSpecDist)
+        {
+            const float d = (useWeighted ? specDistSum : fallbackSpecDistSum) * invNorm;
+            storageTex2D<float, kImageFormatR16f>(targets.specularHitDistanceStorage)[pixel] =
+                isfinite(d) ? clamp(d, 0.0, kMaxSpecularHitDistance) : 0.0;
+        }
+        if (fillDiffDist)
+        {
+            const float d = (useWeighted ? diffDistSum : fallbackDiffDistSum) * invNorm;
+            storageTex2D<float, kImageFormatR16f>(targets.diffuseHitDistanceStorage)[pixel] =
+                isfinite(d) ? clamp(d, 0.0, kMaxSpecularHitDistance) : 0.0;
+        }
+        if (fillReflMv)
+        {
+            const float2 mv = (useWeighted ? reflMvSum : fallbackReflMvSum) * invNorm;
+            storageTex2D<float2, kImageFormatRg16f>(targets.reflectionMotionVectorsStorage)[pixel] =
+                all(isfinite(mv)) ? mv : tex2D(targets.current.sampled[kGuideMotion]).Load(int3(pixel, 0)).xy;
+        }
+        return (useWeighted ? sum : fallbackSum) * invNorm;
     }
-    return fallbackCount > 0.0 ? (fallbackSum / fallbackCount) : float3(0.0, 0.0, 0.0);
+    return float3(0.0, 0.0, 0.0);
 }
 
 // M9F Phase D C8: smooth soft-knee clamp of indirect radiance against 5-tap spatial median luminance.
@@ -303,5 +347,13 @@ void combineMain(uint3 id : SV_DispatchThreadID)
             }
         }
     }
-    storageTex2D<float4, kImageFormatRgba16f>(targets.noisyColorStorage)[id.xy] = float4(color, 1.0);
+    float3 clean = float3(isfinite(color.r) ? max(color.r, 0.0) : 0.0,
+                          isfinite(color.g) ? max(color.g, 0.0) : 0.0,
+                          isfinite(color.b) ? max(color.b, 0.0) : 0.0);
+    const float maxChannel = max(clean.r, max(clean.g, clean.b));
+    if (maxChannel > kMaxSpecularHitDistance)
+    {
+        clean *= (kMaxSpecularHitDistance / maxChannel);
+    }
+    storageTex2D<float4, kImageFormatRgba16f>(targets.noisyColorStorage)[id.xy] = float4(clean, 1.0);
 }

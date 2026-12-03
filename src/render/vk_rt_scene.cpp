@@ -720,6 +720,10 @@ void RayTracingScene::syncTriToMeshlet(uint64_t lastSubmittedFrame)
         while (vk::Result::eTimeout == device.vkdevice.waitSemaphores(waitInfo, UINT64_MAX))
             ;
     }
+    destroyHostBuffer(allocator.allocator, ptlas.triToMeshletStaging, "GPU/TriToMeshletStaging");
+    ptlas.triToMeshletCopyBytes = 0;
+    ptlas.triToMeshletCopyFrame = 0;
+    ptlas.isTriToMeshletCopyPending = false;
     destroyAlignedBuffer(ptlas.triToMeshlet);
     ptlas.triToMeshletVersion = templates.version;
     if (!templates.isStaticTriangleBlasEnabled || templates.triToMeshlet.empty()) {
@@ -731,34 +735,13 @@ void RayTracingScene::syncTriToMeshlet(uint64_t lastSubmittedFrame)
         vk::BufferUsageFlagBits2::eStorageBuffer | vk::BufferUsageFlagBits2::eTransferDst |
             vk::BufferUsageFlagBits2::eShaderDeviceAddress,
         "PtlasTriToMeshlet");
-    HostBuffer staging = createHostBuffer(bytes, allocator.allocator, device.vkdevice, device.queueFamilyIndices,
-                                          "PtlasTriToMeshletStaging", "GPU/TriToMeshletStaging",
-                                          vk::BufferUsageFlagBits2::eTransferSrc);
-    std::memcpy(staging.mapped, templates.triToMeshlet.data(), bytes);
-    vk::raii::CommandPool pool(device.vkdevice, vk::CommandPoolCreateInfo{
-                                                    .flags = vk::CommandPoolCreateFlagBits::eTransient,
-                                                    .queueFamilyIndex = device.computeIndex,
-                                                });
-    vk::raii::CommandBuffers cmds(device.vkdevice, vk::CommandBufferAllocateInfo{
-                                                       .commandPool = *pool,
-                                                       .level = vk::CommandBufferLevel::ePrimary,
-                                                       .commandBufferCount = 1,
-                                                   });
-    cmds[0].begin(vk::CommandBufferBeginInfo{.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-    const vk::BufferCopy2 copy{.srcOffset = 0, .dstOffset = 0, .size = bytes};
-    cmds[0].copyBuffer2(vk::CopyBufferInfo2{.srcBuffer = *staging.buffer,
-                                            .dstBuffer = *ptlas.triToMeshlet.buffer,
-                                            .regionCount = 1,
-                                            .pRegions = &copy});
-    const vk::MemoryBarrier2 barrier{
-        .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
-        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eRayTracingShaderKHR,
-        .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead,
-    };
-    cmds[0].pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
-    submitAndWait(cmds[0], device.computeQueue);
-    destroyHostBuffer(allocator.allocator, staging, "GPU/TriToMeshletStaging");
+    ptlas.triToMeshletStaging = createHostBuffer(bytes, allocator.allocator, device.vkdevice, device.queueFamilyIndices,
+                                                 "PtlasTriToMeshletStaging", "GPU/TriToMeshletStaging",
+                                                 vk::BufferUsageFlagBits2::eTransferSrc);
+    std::memcpy(ptlas.triToMeshletStaging.mapped, templates.triToMeshlet.data(), bytes);
+    ptlas.triToMeshletCopyBytes = bytes;
+    ptlas.triToMeshletCopyFrame = lastSubmittedFrame + 1;
+    ptlas.isTriToMeshletCopyPending = true;
 }
 
 void RayTracingScene::destroyPtlas()
@@ -766,6 +749,10 @@ void RayTracingScene::destroyPtlas()
     destroyAlignedBuffer(ptlas.storage);
     destroyAlignedBuffer(ptlas.scratch);
     destroyAlignedBuffer(ptlas.state);
+    destroyHostBuffer(allocator.allocator, ptlas.triToMeshletStaging, "GPU/TriToMeshletStaging");
+    ptlas.triToMeshletCopyBytes = 0;
+    ptlas.triToMeshletCopyFrame = 0;
+    ptlas.isTriToMeshletCopyPending = false;
     destroyAlignedBuffer(ptlas.triToMeshlet);
     ptlas.triToMeshletVersion = ~0u;
     ptlas.sizedFor = {};
@@ -869,7 +856,30 @@ void RayTracingScene::recordBuild(const vk::raii::CommandBuffer& cmd, uint32_t f
     buffers.isSubmitted = true;
     if (buffers.isTimed) {
         cmd.resetQueryPool(*timestamps, firstQuery, kQueriesPerFrame);
-        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *timestamps, firstQuery);
+        // top-of-pipe avoids stalling behind overlapping light-prep compute passes on computeQueue
+        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eTopOfPipe, *timestamps, firstQuery);
+    }
+
+    if (ptlas.isTriToMeshletCopyPending) {
+        const vk::BufferCopy2 copy{.srcOffset = 0, .dstOffset = 0, .size = ptlas.triToMeshletCopyBytes};
+        cmd.copyBuffer2(vk::CopyBufferInfo2{.srcBuffer = *ptlas.triToMeshletStaging.buffer,
+                                            .dstBuffer = *ptlas.triToMeshlet.buffer,
+                                            .regionCount = 1,
+                                            .pRegions = &copy});
+        const vk::BufferMemoryBarrier2 triToMeshletBarrier{
+            .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eRayTracingShaderKHR,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = *ptlas.triToMeshlet.buffer,
+            .offset = 0,
+            .size = vk::WholeSize,
+        };
+        cmd.pipelineBarrier2(
+            vk::DependencyInfo{.bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &triToMeshletBarrier});
+        ptlas.isTriToMeshletCopyPending = false;
     }
 
     // last frame's build on this queue wrote the PTLAS and read the write infos; last frame's instance pass wrote the
@@ -914,7 +924,7 @@ void RayTracingScene::recordBuild(const vk::raii::CommandBuffer& cmd, uint32_t f
         cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &instanceBarrier});
     }
     if (buffers.isTimed) {
-        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *timestamps, firstQuery + 1);
+        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, *timestamps, firstQuery + 1);
     }
 
     // an empty scene still builds: the frame root always points at a valid PTLAS. In place after the first build
@@ -930,7 +940,7 @@ void RayTracingScene::recordBuild(const vk::raii::CommandBuffer& cmd, uint32_t f
     });
     ptlas.version = templates.version;
     if (buffers.isTimed) {
-        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *timestamps, firstQuery + 2);
+        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR, *timestamps, firstQuery + 2);
     }
     if (buffers.count > 0) {
         // MG-B2: copy the 4-byte argCount into host-cached memory for collectResults
@@ -953,6 +963,12 @@ void RayTracingScene::recordBuild(const vk::raii::CommandBuffer& cmd, uint32_t f
 
 void RayTracingScene::collectResults(uint32_t frameSlot)
 {
+    if (!ptlas.isTriToMeshletCopyPending && ptlas.triToMeshletStaging.memory != nullptr &&
+        frameSync.computeTimeline.getCounterValue() >= ptlas.triToMeshletCopyFrame) {
+        destroyHostBuffer(allocator.allocator, ptlas.triToMeshletStaging, "GPU/TriToMeshletStaging");
+        ptlas.triToMeshletCopyBytes = 0;
+        ptlas.triToMeshletCopyFrame = 0;
+    }
     FrameBuffers& buffers = frames[frameSlot];
     if (buffers.isSubmitted) {
         buffers.isSubmitted = false;

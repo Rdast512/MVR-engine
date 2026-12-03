@@ -16,7 +16,7 @@ namespace
     constexpr std::array<vk::Format, kGuideImageCount> kGuideFormats = {
         vk::Format::eR16G16B16A16Sfloat, // NormalRoughness
         vk::Format::eR8G8B8A8Unorm, // DiffuseAlbedo
-        vk::Format::eR8G8B8A8Unorm, // SpecAlbedo
+        vk::Format::eB10G11R11UfloatPack32, // SpecAlbedo
         vk::Format::eB10G11R11UfloatPack32, // Emissive
         vk::Format::eR16G16B16A16Sfloat, // Motion
         vk::Format::eR32G32B32A32Uint, // Surface (packed RTXDI surface guide, m8 O4)
@@ -95,6 +95,15 @@ RenderTargets::~RenderTargets()
     destroy(dlssInputAccumulation);
     destroy(accumulatedTarget);
     destroy(rawIndirectWeight);
+    destroy(diffuseHitDistanceTarget);
+    destroy(reflectionMotionVectorsTarget);
+    destroy(disocclusionMaskTarget);
+    for (Target& stagnancy : diStagnancy) {
+        destroy(stagnancy);
+    }
+    destroy(dlssDepthTarget);
+    destroy(specularHitDistanceScratchTarget);
+    destroy(diffuseHitDistanceScratchTarget);
     destroyVmaBuffer(vma, materialBins, materialBinsMemory);
     for (HostBuffer& buffer : frameTargets) {
         destroyHostBuffer(vma, buffer, nullptr);
@@ -129,13 +138,6 @@ void RenderTargets::createAttachment(AttachmentImage& target, const AttachmentDe
     // approx footprint: 4 B/pixel
     const vk::DeviceSize approxBytes = static_cast<vk::DeviceSize>(extent.width) * extent.height * 4u;
     tracyResourceAlloc(static_cast<VkImage>(*target.image), static_cast<size_t>(approxBytes), desc.tracyName);
-
-    vk::raii::CommandBuffer& cmd = frameSync.commandBuffers[0];
-    cmd.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-    transitionImageLayout(
-        &cmd, target.image, vk::ImageLayout::eUndefined, desc.layout,
-        {.aspectMask = desc.aspect, .baseMipLevel = 0, .levelCount = 1, .baseArrayLayer = 0, .layerCount = 1});
-    submitAndWait(cmd, device.graphicsQueue);
     target.view = createImageView(device.vkdevice, *target.image, desc.format, desc.aspect, 1);
 }
 
@@ -184,6 +186,7 @@ void RenderTargets::checkFormatSupport() const
     check(kReflectionMotionVectorsFormat, kStorageFeatures);
     check(kDisocclusionMaskFormat, kStorageFeatures);
     check(kDiStagnancyFormat, kStorageFeatures);
+    check(kDlssDepthFormat, kStorageFeatures);
     check(kAccumulatedFormat, kStorageFeatures);
     check(kRawIndirectWeightFormat, kStorageFeatures);
     check(kDlssInputAccumulationFormat,
@@ -256,6 +259,9 @@ void RenderTargets::destroyTargets()
     for (Target& stagnancy : diStagnancy) {
         destroyTarget(stagnancy);
     }
+    destroyTarget(dlssDepthTarget);
+    destroyTarget(specularHitDistanceScratchTarget);
+    destroyTarget(diffuseHitDistanceScratchTarget);
     isDlssInputAccumulationInitialized = false;
     isDlssInputAccumulationClearPending = false;
     isAccumulatedLayoutPending = false;
@@ -267,6 +273,9 @@ void RenderTargets::destroyTargets()
     isDisocclusionMaskLayoutPending = false;
     isDiStagnancyLayoutPending = false;
     isDiStagnancyHistoryValid = false;
+    isDlssDepthLayoutPending = false;
+    isSpecularHitDistanceScratchLayoutPending = false;
+    isDiffuseHitDistanceScratchLayoutPending = false;
     destroyVmaBuffer(vma, materialBins, materialBinsMemory);
     materialBinsDeviceAddress = 0;
     if (depthIndex != kNoneIndex) {
@@ -309,9 +318,11 @@ void RenderTargets::recreate(vk::Extent2D renderExtent, vk::Extent2D displaySize
     createTarget(exposureTarget, kExposureFormat, kStorageUsage | vk::ImageUsageFlagBits::eTransferDst,
                  vk::ImageLayout::eGeneral, "Exposure", vk::Extent2D{1, 1});
     createTarget(binIds, kBinIdsFormat, kStorageUsage, vk::ImageLayout::eGeneral, "MaterialBinIds", extent);
-    // eSampled stays on the image for NGX; engine passes read and write through storageTex2D
-    createTarget(specularHitDistanceTarget, kSpecularHitDistanceFormat, kStorageUsage, vk::ImageLayout::eGeneral,
-                 "SpecularHitDistance", extent, false);
+    // eSampled stays on the image for NGX; engine passes read and write through storageTex2D, copy to scratch reads
+    // via TransferSrc
+    createTarget(specularHitDistanceTarget, kSpecularHitDistanceFormat,
+                 kStorageUsage | vk::ImageUsageFlagBits::eTransferSrc, vk::ImageLayout::eGeneral, "SpecularHitDistance",
+                 extent, false);
     createMaterialBins();
     for (uint32_t set = 0; set < kGuideSetCount; ++set) {
         for (size_t guide = 0; guide < kGuideImageCount; ++guide) {
@@ -328,6 +339,10 @@ void RenderTargets::recreate(vk::Extent2D renderExtent, vk::Extent2D displaySize
 
     vk::raii::CommandBuffer& cmd = frameSync.commandBuffers[0];
     cmd.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+    // depth starts in eDepthStencilAttachmentOptimal cleanly in this same batched init submit (no extra submitAndWait)
+    transitionImageLayout(&cmd, *depthAttachment.image, vk::ImageLayout::eUndefined,
+                          vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                          {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1});
     // nothing to wait for: the device is idle and the content is undefined
     const auto initialize = [&cmd](vk::Image image, vk::ImageLayout layout, vk::AccessFlags2 access)
     {
@@ -469,8 +484,9 @@ void RenderTargets::ensureDiffuseHitDistance()
     if (hasDiffuseHitDistance()) {
         return;
     }
-    createTarget(diffuseHitDistanceTarget, kDiffuseHitDistanceFormat, kStorageUsage, vk::ImageLayout::eGeneral,
-                 "DiffuseHitDistance", extent, false);
+    createTarget(diffuseHitDistanceTarget, kDiffuseHitDistanceFormat,
+                 kStorageUsage | vk::ImageUsageFlagBits::eTransferSrc, vk::ImageLayout::eGeneral, "DiffuseHitDistance",
+                 extent, false);
     isDiffuseHitDistanceLayoutPending = true;
 }
 
@@ -546,6 +562,65 @@ void RenderTargets::releaseDiStagnancy()
     isDiStagnancyHistoryValid = false;
 }
 
+void RenderTargets::ensureDlssDepth()
+{
+    if (hasDlssDepth()) {
+        return;
+    }
+    createTarget(dlssDepthTarget, kDlssDepthFormat, kStorageUsage, vk::ImageLayout::eGeneral, "DlssDepth", extent,
+                 false);
+    isDlssDepthLayoutPending = true;
+}
+
+void RenderTargets::releaseDlssDepth()
+{
+    if (!hasDlssDepth()) {
+        return;
+    }
+    destroyTarget(dlssDepthTarget);
+    isDlssDepthLayoutPending = false;
+}
+
+void RenderTargets::ensureSpecularHitDistanceScratch()
+{
+    if (hasSpecularHitDistanceScratch()) {
+        return;
+    }
+    createTarget(specularHitDistanceScratchTarget, kSpecularHitDistanceFormat,
+                 kStorageUsage | vk::ImageUsageFlagBits::eTransferDst, vk::ImageLayout::eGeneral,
+                 "SpecularHitDistanceScratch", extent, true);
+    isSpecularHitDistanceScratchLayoutPending = true;
+}
+
+void RenderTargets::releaseSpecularHitDistanceScratch()
+{
+    if (!hasSpecularHitDistanceScratch()) {
+        return;
+    }
+    destroyTarget(specularHitDistanceScratchTarget);
+    isSpecularHitDistanceScratchLayoutPending = false;
+}
+
+void RenderTargets::ensureDiffuseHitDistanceScratch()
+{
+    if (hasDiffuseHitDistanceScratch()) {
+        return;
+    }
+    createTarget(diffuseHitDistanceScratchTarget, kDiffuseHitDistanceFormat,
+                 kStorageUsage | vk::ImageUsageFlagBits::eTransferDst, vk::ImageLayout::eGeneral,
+                 "DiffuseHitDistanceScratch", extent, true);
+    isDiffuseHitDistanceScratchLayoutPending = true;
+}
+
+void RenderTargets::releaseDiffuseHitDistanceScratch()
+{
+    if (!hasDiffuseHitDistanceScratch()) {
+        return;
+    }
+    destroyTarget(diffuseHitDistanceScratchTarget);
+    isDiffuseHitDistanceScratchLayoutPending = false;
+}
+
 void RenderTargets::recordPendingInit(vk::raii::CommandBuffer& cmd)
 {
     static constexpr vk::ImageSubresourceRange kColorRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
@@ -589,6 +664,18 @@ void RenderTargets::recordPendingInit(vk::raii::CommandBuffer& cmd)
             transitionLazy(*stagnancy.image);
         }
         isDiStagnancyLayoutPending = false;
+    }
+    if (isDlssDepthLayoutPending && hasDlssDepth()) {
+        transitionLazy(*dlssDepthTarget.image);
+        isDlssDepthLayoutPending = false;
+    }
+    if (isSpecularHitDistanceScratchLayoutPending && hasSpecularHitDistanceScratch()) {
+        transitionLazy(*specularHitDistanceScratchTarget.image);
+        isSpecularHitDistanceScratchLayoutPending = false;
+    }
+    if (isDiffuseHitDistanceScratchLayoutPending && hasDiffuseHitDistanceScratch()) {
+        transitionLazy(*diffuseHitDistanceScratchTarget.image);
+        isDiffuseHitDistanceScratchLayoutPending = false;
     }
     if (!isDlssInputAccumulationClearPending || dlssInputAccumulation.image == nullptr) {
         return;
@@ -671,7 +758,8 @@ void RenderTargets::prepareFrame(uint32_t frameSlot, uint32_t frameNumber, bool 
                                  bool isSpecularHitDistanceWritten, bool isDlssInputAccumulated,
                                  bool isRawIndirectWeightWritten, uint32_t stbnTextureIndex,
                                  bool isDiffuseHitDistanceWritten, bool isReflectionMotionVectorsWritten,
-                                 bool isDisocclusionMaskWritten, bool isDiStagnancyWritten)
+                                 bool isDisocclusionMaskWritten, bool isDiStagnancyWritten, bool isDlssDepthWritten,
+                                 bool isSpecularHitDistanceScratchActive, bool isDiffuseHitDistanceScratchActive)
 {
     const auto guideSet = [this](uint32_t set)
     {
@@ -726,6 +814,11 @@ void RenderTargets::prepareFrame(uint32_t frameSlot, uint32_t frameNumber, bool 
         .diStagnancyStorage = isDiStagnancyWritten ? diStagnancy[current].storageIndex : kNoneIndex,
         .diStagnancyPrevious =
             (isDiStagnancyWritten && isDiStagnancyHistoryValid) ? diStagnancy[previous].sampledIndex : kNoneIndex,
+        .dlssDepthStorage = isDlssDepthWritten ? dlssDepthTarget.storageIndex : kNoneIndex,
+        .specularHitDistanceScratch =
+            isSpecularHitDistanceScratchActive ? specularHitDistanceScratchTarget.sampledIndex : kNoneIndex,
+        .diffuseHitDistanceScratch =
+            isDiffuseHitDistanceScratchActive ? diffuseHitDistanceScratchTarget.sampledIndex : kNoneIndex,
     };
     isDiStagnancyHistoryValid = isDiStagnancyWritten;
 }

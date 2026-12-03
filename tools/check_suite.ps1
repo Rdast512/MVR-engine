@@ -1,4 +1,4 @@
-# Full runner suite (spec/m8/m8_5_stable_settings.md §1): every check runner layers-off, then core + sync + best
+﻿# Full runner suite (spec/m8/m8_5_stable_settings.md §1): every check runner layers-off, then core + sync + best
 # practices validation per pipeline and GPU-AV on two. Needs a -checks tree. Logs and summary.txt land in $OutDir
 param(
     [string]$Tree = (Join-Path $PSScriptRoot "..\build\windows-clang-release-checks"),
@@ -39,7 +39,7 @@ $gpuav = @{
     VK_ADD_LAYER_PATH = $sdkBin; VK_INSTANCE_LAYERS = "VK_LAYER_KHRONOS_validation";
     VK_KHRONOS_VALIDATION_GPUAV_ENABLE = "true"; VK_KHRONOS_VALIDATION_VALIDATE_CORE = "false"
 }
-foreach ($cfg in @("", "pipeline=targetRis", "pipeline=targetTemporal", "pipeline=rtxpt", "pipeline=rtxdi", "pipeline=rtxgi")) {
+foreach ($cfg in @("", "pipeline=targetRis", "pipeline=rtxpt", "pipeline=rtxdi", "pipeline=rtxgi")) {
     $label = if ($cfg) { $cfg.Replace("pipeline=", "") } else { "shipped" }
     $e = $validation.Clone(); $e.ENGINE_BENCH_FRAMES = "360"; $e.ENGINE_CONFIG = $cfg
     $runs += @{ name = "val_$label"; env = $e; layers = $true }

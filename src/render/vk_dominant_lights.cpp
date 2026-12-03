@@ -365,7 +365,7 @@ void DominantLights::recordBuild(const vk::raii::CommandBuffer& cmd, uint32_t fr
     isSkipped[frameSlot] = false;
     if (recordTiming) {
         cmd.resetQueryPool(*timestamps, firstQuery, kQueriesPerFrame);
-        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *timestamps, firstQuery);
+        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eTopOfPipe, *timestamps, firstQuery);
     }
 
     // Upload static fixture metadata + light->fixture ID map into this frame slot only on layout changes
@@ -404,7 +404,7 @@ void DominantLights::recordBuild(const vk::raii::CommandBuffer& cmd, uint32_t fr
     cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &push, .size = sizeof(push)}});
     cmd.dispatch(activeFixtureCount, 1, 1);
     if (recordTiming) {
-        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *timestamps, firstQuery + 1);
+        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, *timestamps, firstQuery + 1);
     }
 
     const vk::MemoryBarrier2 stageBarrier{
@@ -420,7 +420,7 @@ void DominantLights::recordBuild(const vk::raii::CommandBuffer& cmd, uint32_t fr
     cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &push, .size = sizeof(push)}});
     cmd.dispatch(kDominantClusterCount, 1, 1);
     if (recordTiming) {
-        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *timestamps, firstQuery + 2);
+        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, *timestamps, firstQuery + 2);
     }
 
     // Stage 3 (M9F.2): update per-cell NEE-AT visibility-guided tail distributions when active
@@ -448,7 +448,7 @@ void DominantLights::recordBuild(const vk::raii::CommandBuffer& cmd, uint32_t fr
         neeAtResetThisFrame = false;
     }
     if (recordTiming) {
-        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *timestamps, firstQuery + 3);
+        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, *timestamps, firstQuery + 3);
     }
 }
 

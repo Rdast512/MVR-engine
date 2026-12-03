@@ -46,13 +46,13 @@ public:
     struct Guides
     {
         // pInSpecularHitDistance from Frame::specularHitDistance
-        bool isSpecularHitDistanceUsed = false;
+        bool isSpecularHitDistanceUsed = true;
         // M9.2: pInDiffuseHitDistance from Frame::diffuseHitDistance
-        bool isDiffuseHitDistanceUsed = false;
+        bool isDiffuseHitDistanceUsed = true;
         // M9.2: pInMotionVectorsReflections from Frame::reflectionMotionVectors
-        bool isReflectionMotionVectorsUsed = false;
+        bool isReflectionMotionVectorsUsed = true;
         // M9.2: pInDisocclusionMask from Frame::disocclusionMask
-        bool isDisocclusionMaskUsed = false;
+        bool isDisocclusionMaskUsed = true;
 
         bool operator==(const Guides&) const = default;
     };

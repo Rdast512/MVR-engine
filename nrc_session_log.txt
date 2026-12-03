@@ -1,4 +1,4 @@
-[ERR][22:20:35] NRC SDK: Loading the default network config data.
+[ERR][19:19:20] NRC SDK: Loading the default network config data.
 
-[ERR][22:20:35] NRC v0.16 (1 October 2026) Context successfully initialized. 
+[ERR][19:19:20] NRC v0.16 (1 October 2026) Context successfully initialized. 
 

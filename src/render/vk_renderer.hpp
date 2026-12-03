@@ -289,11 +289,17 @@ private:
     uint32_t lastReflectionMotionVectorsFrame = 0;
     uint32_t lastDisocclusionMaskFrame = 0;
     uint32_t lastDiStagnancyFrame = 0;
+    uint32_t lastDlssDepthFrame = 0;
+    uint32_t lastSpecularHitDistanceScratchFrame = 0;
+    uint32_t lastDiffuseHitDistanceScratchFrame = 0;
     bool appliedSpecularHitDistanceWritten = false;
     bool appliedDiffuseHitDistanceWritten = false;
     bool appliedReflectionMotionVectorsWritten = false;
     bool appliedDisocclusionMaskWritten = false;
     bool appliedDiStagnancyActive = false;
+    bool appliedDlssDepthWritten = false;
+    bool appliedSpecularHitDistanceScratchActive = false;
+    bool appliedDiffuseHitDistanceScratchActive = false;
     GameModeSettings appliedGameMode{};
     float framePreExposure = 1.0f;
     bool isFramePreExposureActive = false;

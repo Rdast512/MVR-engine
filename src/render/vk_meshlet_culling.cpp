@@ -534,18 +534,18 @@ void MeshletCulling::recordCull(const vk::raii::CommandBuffer& cmd, CullPhase ph
         };
         ShaderObjects::bindComputeShader(cmd, shaderObjects.cullShaders.cullMeshlets);
         dispatchIndirectAt(cmd, phaseCounters + offsetof(GpuCullCounters, meshletDispatch), kBoundStorageAddress);
-        cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &cullBarrier});
 
         // one workgroup per early record: the early meshlet cull wrote the reject masks, the early instance cull the
-        // record count; inputBarrier made both visible
+        // record count; inputBarrier made both visible. Late cullRejectedMeshlets writes disjoint slots alongside
+        // cullMeshlets, so one barrier orders both before buildMeshSequences
         if (!isEarly) {
             ShaderObjects::bindComputeShader(cmd, shaderObjects.cullShaders.cullRejectedMeshlets);
             dispatchIndirectAt(cmd,
                                buffers.counters.address + std::to_underlying(CullPhase::Early) * sizeof(GpuCullCounters) +
                                    offsetof(GpuCullCounters, meshletDispatch),
                                kBoundStorageAddress);
-            cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &cullBarrier});
         }
+        cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &cullBarrier});
 
         ShaderObjects::bindComputeShader(cmd, shaderObjects.cullShaders.buildMeshSequences);
         cmd.dispatch(1, 1, 1);

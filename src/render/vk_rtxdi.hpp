@@ -324,7 +324,6 @@ public:
     [[nodiscard]] static Settings convergedSettings();
     // M8.3 demo-analog & Engine Target DI settings presets (spec/m8/m8_3_pipeline_toggles.md §6.1)
     [[nodiscard]] static Settings targetRisSettings();
-    [[nodiscard]] static Settings targetTemporalSettings();
     [[nodiscard]] static Settings analogUniformRisSettings();
     // UIData::ApplyDenoiserCompatDefaults: the GI fields that depend on the denoiser. Off takes ReSTIR PT's non-DLSS-RR
     // profile, DLSS-RR the shipped values, which are the engine's DLSS-RR profile (I5, I15)

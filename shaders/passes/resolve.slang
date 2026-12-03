@@ -38,7 +38,7 @@ void writeGuides(GpuGuideSet set, uint2 pixel, float4 normalRoughness, float4 di
     // formats: RenderTargets kGuideFormats
     storageTex2D<float4, kImageFormatRgba16f>(set.storage[kGuideNormalRoughness])[pixel] = normalRoughness;
     storageTex2D<float4, kImageFormatRgba8>(set.storage[kGuideDiffuseAlbedo])[pixel] = diffuseAlbedo;
-    storageTex2D<float4, kImageFormatRgba8>(set.storage[kGuideSpecAlbedo])[pixel] = float4(specAlbedo, 1.0);
+    storageTex2D<float3, kImageFormatR11g11b10f>(set.storage[kGuideSpecAlbedo])[pixel] = specAlbedo;
     storageTex2D<float3, kImageFormatR11g11b10f>(set.storage[kGuideEmissive])[pixel] = emissive;
     storageTex2D<float4, kImageFormatRgba16f>(set.storage[kGuideMotion])[pixel] = float4(motion, 0.0);
     storageTex2D<uint4, kImageFormatRgba32ui>(set.storage[kGuideSurface])[pixel] = surfaceGuide;
@@ -60,7 +60,49 @@ void resolveBackground(GpuFrameRoot root, GpuTargets targets, uint2 pixel)
     writeGuides(targets.current, pixel, none4, none4, none, none, motion, uint4(0u, 0u, 0u, 0u));
     if (targets.disocclusionMaskStorage != kNoneIndex)
     {
-        storageTex2D<float, kImageFormatR16f>(targets.disocclusionMaskStorage)[pixel] = 0.0;
+        float disocc = 0.0;
+        if (!hasHistory(root))
+        {
+            disocc = 1.0;
+        }
+        else
+        {
+            const float2 prevPos = float2(pixel) + motion.xy;
+            const int2 maxPixel = int2(targets.renderSize) - 1;
+            const int2 basePixel = int2(floor(prevPos));
+            if (any(basePixel < -1) || any(basePixel > maxPixel))
+            {
+                disocc = 1.0;
+            }
+            else
+            {
+                const Texture2D<uint4> prevGuide = uint4Tex2D(targets.previous.sampled[kGuideSurface]);
+                const int2 nearestTap = clamp(int2(round(prevPos)), int2(0, 0), maxPixel);
+                if (prevGuide.Load(int3(nearestTap, 0)).x != 0u)
+                {
+                    // Confirm across the 2x2 footprint so subpixel jitter on foreground/sky edges isn't flagged
+                    disocc = 1.0;
+                    [unroll]
+                    for (int dy = 0; dy <= 1; ++dy)
+                    {
+                        [unroll]
+                        for (int dx = 0; dx <= 1; ++dx)
+                        {
+                            const int2 tap = clamp(basePixel + int2(dx, dy), int2(0, 0), maxPixel);
+                            if (prevGuide.Load(int3(tap, 0)).x == 0u)
+                            {
+                                disocc = 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        storageTex2D<float, kImageFormatR16f>(targets.disocclusionMaskStorage)[pixel] = disocc;
+    }
+    if (targets.dlssDepthStorage != kNoneIndex)
+    {
+        storageTex2D<float, kImageFormatR32f>(targets.dlssDepthStorage)[pixel] = 0.0;
     }
 }
 
@@ -165,8 +207,12 @@ bool resolveSurface(GpuFrameRoot root, GpuTargets targets, uint2 pixel, bool isU
     const BrdfInputs brdfInputs = fromMaterial(material);
     // unlit: f0 and the DLSS specular albedo go to 0 with the weight
     const float3 f0 = brdfInputs.f0 * material.specularWeight;
-    const float3 specAlbedo = envBrdfApprox(brdfInputs.f0, saturate(dot(material.n, view)), material.roughness) *
-                              material.specularWeight;
+    float3 specAlbedo = envBrdfApprox(brdfInputs.f0, saturate(dot(material.n, view)), material.roughness) *
+                        material.specularWeight;
+    if (!isUnlit && material.specularWeight > 0.0 && dot(brdfInputs.cDiff + specAlbedo, float3(1.0 / 3.0)) < 1.0e-4)
+    {
+        specAlbedo = max(specAlbedo, float3(1.0e-4, 1.0e-4, 1.0e-4));
+    }
     const float4 currentClip = mul(camera.viewProj, float4(surface.position, 1.0));
     const float4 previousClip = mul(camera.prevViewProj, float4(surface.prevPosition, 1.0));
     const uint4 surfaceGuide = uint4(asuint(currentClip.w), packOct16(material.n), packOct16(surface.geoNormal),
@@ -183,6 +229,11 @@ bool resolveSurface(GpuFrameRoot root, GpuTargets targets, uint2 pixel, bool isU
         storageTex2D<float, kImageFormatR16f>(targets.disocclusionMaskStorage)[pixel] =
             computeDisocclusion(root, camera, targets, pixel, currentClip.w, surface.prevPosition, surface.geoNormal,
                                 motion);
+    }
+    if (targets.dlssDepthStorage != kNoneIndex)
+    {
+        storageTex2D<float, kImageFormatR32f>(targets.dlssDepthStorage)[pixel] =
+            tex2D(targets.depth).Load(int3(pixel, 0)).x;
     }
     if (!isUnlit && (root.gameFlags & kGameFlagPsr) != 0)
     {

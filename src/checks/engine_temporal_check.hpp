@@ -246,7 +246,7 @@ private:
     bool isCaptureRequested = false;
     bool isFinished = false;
     uint32_t failedCount = 0;
-    std::array<PoseView, 2> poses{};
+    std::vector<PoseView> poses;
     bool hasStartupPose = false;
     // the DI settings at the first step: DiSet::Shipped restores them (ENGINE_DI_SAMPLING included)
     std::optional<RtxdiContext::Settings> startupDiSettings;

@@ -249,10 +249,11 @@ bool traceReconnection(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigi
 
 float3 shadeFinalReservoir(GpuFrameRoot root, GpuRtxdiConstants constants, RAB_Surface surface, float3 spawnOrigin,
                            uint2 reservoirPosition, bool isInBounds, RTXDI_GIReservoir reservoir, GiBrdfEval resEval,
-                           bool isFinalVisEnabled, bool isFinalMisEnabled, bool computeSpecularDistance,
-                           out float reconnectionSpecularDistance)
+                           bool isFinalVisEnabled, bool isFinalMisEnabled, bool computeHitDistances,
+                           out float reconnectionSpecularDistance, out float reconnectionDiffuseDistance)
 {
     reconnectionSpecularDistance = 0.0;
+    reconnectionDiffuseDistance = 0.0;
     if (!RTXDI_IsValidGIReservoir(reservoir) || !resEval.isValid)
     {
         return float3(0.0, 0.0, 0.0);
@@ -274,12 +275,17 @@ float3 shadeFinalReservoir(GpuFrameRoot root, GpuRtxdiConstants constants, RAB_S
     {
         radiance *= 1.0 - glossyMisWeightFromEval(surface, resEval);
     }
-    // report true X1->X2 distance when the resampled reconnection is specular-dominated
-    if (computeSpecularDistance && any(radiance > 0.0) && any(surface.specularF0 > 0.0))
+    // report true X1->X2 hit distance for whichever lobe dominates the resampled reconnection
+    if (computeHitDistances && any(radiance > 0.0))
     {
-        if (2.0 * luminance(resEval.specNdotL) > luminance(resEval.totalNdotL))
+        const float clampedDist = min(resEval.distance, kMaxSpecularHitDistance);
+        if (any(surface.specularF0 > 0.0) && 2.0 * luminance(resEval.specNdotL) > luminance(resEval.totalNdotL))
         {
-            reconnectionSpecularDistance = min(resEval.distance, kMaxSpecularHitDistance);
+            reconnectionSpecularDistance = clampedDist;
+        }
+        else
+        {
+            reconnectionDiffuseDistance = clampedDist;
         }
     }
     if (!isFinalMisEnabled)
@@ -296,19 +302,30 @@ float3 shadeFinalReservoir(GpuFrameRoot root, GpuRtxdiConstants constants, RAB_S
         const GiBrdfEval initEval = evaluateGiBrdf(surface, initial.position);
         if (initEval.isValid)
         {
-            const float3 initialRadiance = initEval.totalNdotL * initial.radiance * initial.weightSum;
+            float3 initialRadiance = initEval.totalNdotL * initial.radiance * initial.weightSum;
             if (isGiShadowTransmitted(root))
             {
                 if (any(initialRadiance > 0.0))
                 {
                     float3 initTrans;
                     traceReconnection(root, surface, spawnOrigin, initial.position, false, initTrans);
-                    radiance += initialRadiance * initTrans * glossyMisWeightFromEval(surface, initEval);
+                    initialRadiance *= initTrans;
                 }
             }
-            else
+            const float3 misInitial = initialRadiance * glossyMisWeightFromEval(surface, initEval);
+            radiance += misInitial;
+            if (computeHitDistances && any(misInitial > 0.0))
             {
-                radiance += initialRadiance * glossyMisWeightFromEval(surface, initEval);
+                const float clampedInit = min(initEval.distance, kMaxSpecularHitDistance);
+                if (reconnectionSpecularDistance <= 0.0 && any(surface.specularF0 > 0.0) &&
+                    2.0 * luminance(initEval.specNdotL) > luminance(initEval.totalNdotL))
+                {
+                    reconnectionSpecularDistance = clampedInit;
+                }
+                else if (reconnectionDiffuseDistance <= 0.0)
+                {
+                    reconnectionDiffuseDistance = clampedInit;
+                }
             }
         }
     }
@@ -496,15 +513,30 @@ void rtxdiGiShadeMain(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
         }
         else
         {
-            const bool computeSpecularDistance = targets.specularHitDistanceStorage != kNoneIndex;
+            const bool writeSpecDist = targets.specularHitDistanceStorage != kNoneIndex;
+            const bool writeDiffDist = targets.diffuseHitDistanceStorage != kNoneIndex;
             float reconnectionSpecularDistance = 0.0;
+            float reconnectionDiffuseDistance = 0.0;
             radiance = shadeFinalReservoir(root, constants, surface, spawnOrigin, reservoirPosition, isInBounds,
                                            reservoir, resEval, isFinalVisEnabled, isFinalMisEnabled,
-                                           computeSpecularDistance, reconnectionSpecularDistance);
-            if (isInBounds && reconnectionSpecularDistance > 0.0)
+                                           writeSpecDist || writeDiffDist, reconnectionSpecularDistance,
+                                           reconnectionDiffuseDistance);
+            if (isInBounds)
             {
-                storageTex2D<float, kImageFormatR16f>(targets.specularHitDistanceStorage)[pixel] =
-                    reconnectionSpecularDistance;
+                if (writeSpecDist)
+                {
+                    storageTex2D<float, kImageFormatR16f>(targets.specularHitDistanceStorage)[pixel] =
+                        isfinite(reconnectionSpecularDistance)
+                            ? clamp(reconnectionSpecularDistance, 0.0, kMaxSpecularHitDistance)
+                            : 0.0;
+                }
+                if (writeDiffDist)
+                {
+                    storageTex2D<float, kImageFormatR16f>(targets.diffuseHitDistanceStorage)[pixel] =
+                        isfinite(reconnectionDiffuseDistance)
+                            ? clamp(reconnectionDiffuseDistance, 0.0, kMaxSpecularHitDistance)
+                            : 0.0;
+                }
             }
         }
     }

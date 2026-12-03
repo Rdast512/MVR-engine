@@ -10,5 +10,3 @@ sets    pipeline=gameBalanced
 sets    pipeline=gameSharc
 sets    pipeline=gameClean
 sets    pipeline=gameSmooth
-sets    pipeline=gamePerformance
-sets    pipeline=gameCompetitive

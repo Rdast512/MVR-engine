@@ -850,9 +850,12 @@ public struct GpuTargets
     public uint stbnTexture;                  // M9.1 sampled 64x4096 RGBA8_UNORM STBN atlas
     public uint diffuseHitDistanceStorage;    // M9.2 R16F DLSS-RR diffuse hit distance (kNoneIndex when unused)
     public uint reflectionMotionVectorsStorage; // M9.2 RG16F DLSS-RR reflection motion vectors (kNoneIndex when unused)
-    public uint disocclusionMaskStorage;      // M9.2 R8_UNORM DLSS-RR disocclusion mask (kNoneIndex when unused)
+    public uint disocclusionMaskStorage;      // M9.2 R16F DLSS-RR disocclusion mask (kNoneIndex when unused)
     public uint diStagnancyStorage;           // M9.1 R16F ReSTIR DI smoothed stagnancy, this frame
     public uint diStagnancyPrevious;          // M9.1 R16F ReSTIR DI smoothed stagnancy, previous frame (sampled)
+    public uint dlssDepthStorage;             // R32F virtual HW depth for DLSS-RR (kNoneIndex when unused)
+    public uint specularHitDistanceScratch;   // R16F sampled raw spec hit dist for guide_finalize
+    public uint diffuseHitDistanceScratch;    // R16F sampled raw diff hit dist for guide_finalize
 };
 
 // exposure histogram: bin 0 includes black, bin 255 is the ceiling

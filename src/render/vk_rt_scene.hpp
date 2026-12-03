@@ -223,6 +223,10 @@ private:
         AlignedBuffer state;
         // M9F SO-8 (V2): device-local uint32_t[] triToMeshlet lookup when static Triangle BLAS is active
         AlignedBuffer triToMeshlet;
+        HostBuffer triToMeshletStaging;
+        vk::DeviceSize triToMeshletCopyBytes = 0;
+        uint64_t triToMeshletCopyFrame = 0;
+        bool isTriToMeshletCopyPending = false;
         uint32_t triToMeshletVersion = ~0u;
         PtlasShape sizedFor;
         // template version the PTLAS was last fully built for

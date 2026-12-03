@@ -190,11 +190,20 @@ private:
     std::array<SdkBuffer, static_cast<size_t>(nrc::BufferIdx::Count)> sdkBuffers;
     nrc::vulkan::Buffers sdkBufferInfo{};
     // lazily allocated RGBA32F target for NRC's built-in Resolve debug pass (0 bytes in normal rendering)
+    struct RetiredDebugResolve
+    {
+        vk::raii::ImageView view = nullptr;
+        vk::raii::Image image = nullptr;
+        VmaAllocation memory = nullptr;
+        uint64_t retireAtEpoch = 0;
+    };
     vk::raii::Image debugResolveImage = nullptr;
     VmaAllocation debugResolveMemory = nullptr;
     vk::raii::ImageView debugResolveView = nullptr;
     vk::Extent2D debugResolveExtent{};
     bool isDebugResolveInitialized = false;
+    uint64_t prepareEpoch = 0;
+    std::vector<RetiredDebugResolve> retiredDebugResolves;
     // render extent of the current swapchain; the SDK frame (contextSettings.frameDimensions) only grows past it
     vk::Extent2D renderExtent{};
     BoundingBox configuredBounds{};

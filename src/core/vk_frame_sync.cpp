@@ -27,14 +27,18 @@ void FrameSync::recreate(uint32_t swapChainImageCount)
     const vk::raii::Device& vkDevice = device.vkdevice;
     presentCompleteSemaphore.clear();
     renderFinishedSemaphore.clear();
+    presentFences.clear();
+    presentFencePending.assign(swapChainImageCount, false);
 
     // acquire semaphore per frame-in-flight
     for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
         presentCompleteSemaphore.emplace_back(vkDevice, vk::SemaphoreCreateInfo());
     }
-    // present signal per swapchain image
+    // present signal & maintenance1 present fence per swapchain image
     for (size_t i = 0; i < swapChainImageCount; i++) {
         renderFinishedSemaphore.emplace_back(vkDevice, vk::SemaphoreCreateInfo());
+        presentFences.emplace_back(vkDevice, vk::FenceCreateInfo());
+        setDebugName(vkDevice, presentFences.back(), std::format("PresentFence_{}", i));
     }
 }
 

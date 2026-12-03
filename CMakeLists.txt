@@ -307,6 +307,7 @@ engine_add_slang_pass(passes/light_dominant.slang ENTRIES updateFixturesMain ass
 engine_add_slang_pass(passes/light_nee_at.slang ENTRIES buildNeeAtMain)
 engine_add_slang_pass(passes/light_pdf_mips.slang ENTRIES lightPdfMipsMain)
 engine_add_slang_pass(passes/psr.slang ENTRIES psrMain)
+engine_add_slang_pass(passes/guide_finalize.slang ENTRIES guideFinalizeMain)
 engine_add_slang_pass(passes/rtxdi_presample.slang ENTRIES rtxdiPresampleMain rtxdiPresampleRegirMain
     FLAGS ${RTXDI_SLANG_FLAGS})
 engine_add_slang_pass(passes/rtxdi_streaming_ris.slang ENTRIES rtxdiStreamingRisMain FLAGS ${RTXDI_SLANG_FLAGS})

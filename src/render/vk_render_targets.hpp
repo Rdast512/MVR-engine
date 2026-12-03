@@ -51,6 +51,7 @@ public:
     static constexpr vk::Format kReflectionMotionVectorsFormat = vk::Format::eR16G16Sfloat;
     static constexpr vk::Format kDisocclusionMaskFormat = vk::Format::eR16Sfloat;
     static constexpr vk::Format kDiStagnancyFormat = vk::Format::eR16Sfloat;
+    static constexpr vk::Format kDlssDepthFormat = vk::Format::eR32Sfloat;
 
     // an image with the view NGX needs; the descriptor heap does not keep views
     struct ImageRef
@@ -82,7 +83,9 @@ public:
                       bool isSpecularHitDistanceWritten = false, bool isDlssInputAccumulated = false,
                       bool isRawIndirectWeightWritten = false, uint32_t stbnTextureIndex = kNoneIndex,
                       bool isDiffuseHitDistanceWritten = false, bool isReflectionMotionVectorsWritten = false,
-                      bool isDisocclusionMaskWritten = false, bool isDiStagnancyWritten = false);
+                      bool isDisocclusionMaskWritten = false, bool isDiStagnancyWritten = false,
+                      bool isDlssDepthWritten = false, bool isSpecularHitDistanceScratchActive = false,
+                      bool isDiffuseHitDistanceScratchActive = false);
 
     // depth, vis buffer, guides and every culling size: the DLSS render resolution
     [[nodiscard]] vk::Extent2D getExtent() const noexcept { return extent; }
@@ -105,6 +108,17 @@ public:
     [[nodiscard]] ImageRef disocclusionMask() const
     {
         return imageRef(disocclusionMaskTarget, kDisocclusionMaskFormat);
+    }
+    [[nodiscard]] ImageRef dlssDepth() const { return imageRef(dlssDepthTarget, kDlssDepthFormat); }
+    [[nodiscard]] vk::Image getSpecularHitDistanceImage() const noexcept { return *specularHitDistanceTarget.image; }
+    [[nodiscard]] vk::Image getDiffuseHitDistanceImage() const noexcept { return *diffuseHitDistanceTarget.image; }
+    [[nodiscard]] vk::Image getSpecularHitDistanceScratchImage() const noexcept
+    {
+        return *specularHitDistanceScratchTarget.image;
+    }
+    [[nodiscard]] vk::Image getDiffuseHitDistanceScratchImage() const noexcept
+    {
+        return *diffuseHitDistanceScratchTarget.image;
     }
     // DLSS-RR's albedo guide blended with the glass layers (m8 I13 §4 variant b): DiffuseAlbedo or SpecAlbedo, written
     // by passes/glass.slang; the shared guides stay the surface's, since RTXDI reads them again next frame
@@ -159,6 +173,21 @@ public:
     void ensureDiStagnancy();
     void releaseDiStagnancy();
     [[nodiscard]] bool hasDiStagnancy() const noexcept { return diStagnancy[0].image != nullptr; }
+    void ensureDlssDepth();
+    void releaseDlssDepth();
+    [[nodiscard]] bool hasDlssDepth() const noexcept { return dlssDepthTarget.image != nullptr; }
+    void ensureSpecularHitDistanceScratch();
+    void releaseSpecularHitDistanceScratch();
+    [[nodiscard]] bool hasSpecularHitDistanceScratch() const noexcept
+    {
+        return specularHitDistanceScratchTarget.image != nullptr;
+    }
+    void ensureDiffuseHitDistanceScratch();
+    void releaseDiffuseHitDistanceScratch();
+    [[nodiscard]] bool hasDiffuseHitDistanceScratch() const noexcept
+    {
+        return diffuseHitDistanceScratchTarget.image != nullptr;
+    }
     // display resolution, eGeneral: tonemapped, what Lit presents
     [[nodiscard]] ImageRef post() const { return imageRef(postTarget, kPostFormat); }
     // the slot's GpuTargets, for the frame root
@@ -264,6 +293,9 @@ private:
     Target reflectionMotionVectorsTarget;
     Target disocclusionMaskTarget;
     std::array<Target, kGuideSetCount> diStagnancy;
+    Target dlssDepthTarget;
+    Target specularHitDistanceScratchTarget;
+    Target diffuseHitDistanceScratchTarget;
     bool isAccumulatedLayoutPending = false;
     bool isGiStagnancyLayoutPending = false;
     bool isGiDuplicationLayoutPending = false;
@@ -273,6 +305,9 @@ private:
     bool isDisocclusionMaskLayoutPending = false;
     bool isDiStagnancyLayoutPending = false;
     bool isDiStagnancyHistoryValid = false;
+    bool isDlssDepthLayoutPending = false;
+    bool isSpecularHitDistanceScratchLayoutPending = false;
+    bool isDiffuseHitDistanceScratchLayoutPending = false;
     bool isDlssInputAccumulationInitialized = false;
     bool isDlssInputAccumulationClearPending = false;
     // sampled depth for the resolve and debug views

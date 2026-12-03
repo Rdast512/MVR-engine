@@ -20,6 +20,5 @@ sets    di=tuned gi=tuned frame.indirectBounce=restirGi
 sets    di=nvidia di.permutation=on di.boilingFilter=off di.history=4
 # the pipeline presets
 sets    pipeline=targetRis
-sets    pipeline=targetTemporal
 sets    pipeline=rtxpt
 sets    pipeline=rtxdi

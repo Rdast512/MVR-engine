@@ -1,6 +1,6 @@
 ﻿# M8.5 ABBA GPU benchmark runner (spec/m8/m8_5_perf_and_nvidia_benchmark.md §2)
 # Needs a -checks build (ENGINE_BENCH_FRAMES). Array parameters take comma-separated values:
-#   .\tools\bench_m85.ps1 -Frames 2000 -Rounds 1 -Columns targetRis,targetTemporal,rtxpt,rtxgi
+#   .\tools\bench_m85.ps1 -Frames 2000 -Rounds 1 -Columns targetRis,rtxpt,rtxgi
 #   .\tools\bench_m85.ps1 -Frames 2000 -Rounds 2 -Poses "sponza.gallery","cafe tables" `
 #       -ABBA "pipeline=rtxpt","pipeline=rtxpt sharc.queryBounces=1" -ABBALabels "q2,q1"
 # A run fails when a validation layer DLL is loaded into the engine (vkconfig overrides survive the loader filter).
@@ -12,7 +12,7 @@ param(
     [int]$Frames = 2000,
     [int]$Rounds = 1,
     [string[]]$Poses = @("sponza.gallery", "sponza.courtyard", "cafe tables", "cafe dining", "street windows"),
-    [string[]]$Columns = @("shipped", "targetRis", "targetTemporal", "rtxpt", "rtxgi", "rtxdi"),
+    [string[]]$Columns = @("shipped", "targetRis", "rtxpt", "rtxgi", "rtxdi"),
     [string[]]$ABBA = @(),
     [string]$ABBALabels = ""
 )
@@ -32,9 +32,6 @@ $colDefs = @{
     "targetRis"           = "pipeline=targetRis"
     "targetRis_sharc"     = "pipeline=targetRis frame.radianceCache=sharc"
     "targetRis_sharc_q1"  = "pipeline=targetRis frame.radianceCache=sharc sharc.queryBounces=1"
-    "targetTemporal"      = "pipeline=targetTemporal"
-    "targetTemp_sharc"    = "pipeline=targetTemporal frame.radianceCache=sharc"
-    "targetTemp_sharc_q1" = "pipeline=targetTemporal frame.radianceCache=sharc sharc.queryBounces=1"
     "rtxpt"               = "pipeline=rtxpt"
     "rtxpt_q1"            = "pipeline=rtxpt sharc.queryBounces=1"
     "rtxgi"               = "pipeline=rtxgi"

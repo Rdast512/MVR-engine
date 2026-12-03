@@ -4,7 +4,6 @@
 #include "core/vk_descriptors.hpp"
 #include "core/vk_allocator.hpp"
 #include "core/vk_device.hpp"
-#include "core/vk_frame_sync.hpp"
 #include "vk_render_targets.hpp"
 #include "vk_shader_objects.hpp"
 
@@ -16,8 +15,8 @@
 class HiZPyramid
 {
 public:
-    HiZPyramid(const Device& device, const VkAllocator& allocator, FrameSync& frameSync,
-               DescriptorManager& descriptorManager, const ShaderObjects& shaderObjects);
+    HiZPyramid(const Device& device, const VkAllocator& allocator, DescriptorManager& descriptorManager,
+               const ShaderObjects& shaderObjects);
     ~HiZPyramid();
 
     HiZPyramid(const HiZPyramid&) = delete;
@@ -44,7 +43,6 @@ private:
 
     const Device& device;
     const VkAllocator& allocator;
-    FrameSync& frameSync;
     DescriptorManager& descriptorManager;
     const ShaderObjects& shaderObjects;
 
@@ -64,4 +62,5 @@ private:
     // sampler heap index; samplers are never freed
     uint32_t farSamplerIndex = 0;
     bool isBuilt = false;
+    bool isLayoutInitialized = false;
 };

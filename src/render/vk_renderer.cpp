@@ -42,7 +42,7 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
     descriptorManager(descriptorManager), camera(camera), shaderObjects(shaderObjects),
     dgc(device, allocator, descriptorManager, shaderObjects),
     culling(device, allocator, scene, assets, frameData, shaderObjects, dgc),
-    hiz(device, allocator, frameSync, descriptorManager, shaderObjects),
+    hiz(device, allocator, descriptorManager, shaderObjects),
     targets(device, allocator, frameSync, descriptorManager),
     blueNoise(device, allocator, frameSync, descriptorManager),
     dominantLights(device, allocator, shaderObjects),
@@ -230,6 +230,10 @@ void Renderer::drawFrame()
     if (isGameModeChanged) {
         isDlssHistoryValid = false;
     }
+    const bool isCleanDlssInput = (extraFrameFlags & FrameFlag::CleanDlssInput) != 0;
+    const uint32_t currentGlassFlags = glass.flags(rtScene.glassRowCount() > 0);
+    const bool isIndirectActiveForDlss =
+        indirectBounce != IndirectBounceMode::Off && (extraFrameFlags & FrameFlag::DlssInputDirectOnly) == 0;
     const bool isSpecularHitDistanceWritten =
         ((isLitDlss && dlss.guides.isSpecularHitDistanceUsed) || debugView.view == DebugView::SpecularHitDistance) &&
         indirectBounce != IndirectBounceMode::Off;
@@ -239,18 +243,29 @@ void Renderer::drawFrame()
         isLitDlss && dlss.guides.isReflectionMotionVectorsUsed && indirectBounce != IndirectBounceMode::Off;
     const bool isDisocclusionMaskWritten = (isLitDlss && dlss.guides.isDisocclusionMaskUsed) ||
         (indirectBounce == IndirectBounceMode::RawPt && gameMode.indirectSplit == GameIndirectSplitMode::AdaptiveTwoSpp);
+    const bool isDlssDepthWritten = isLitDlss && !isCleanDlssInput &&
+        ((gameMode.isPsrEnabled && isIndirectActiveForDlss) ||
+         ((currentGlassFlags & (GlassFlag::Pass | GlassFlag::BlendGuides)) ==
+          (GlassFlag::Pass | GlassFlag::BlendGuides)));
+    const bool isSpecularHitDistanceScratchActive =
+        isIndirectActiveForDlss && isSpecularHitDistanceWritten && !isCleanDlssInput;
+    const bool isDiffuseHitDistanceScratchActive =
+        isIndirectActiveForDlss && isDiffuseHitDistanceWritten && !isCleanDlssInput;
     if (isLitDlss &&
         (isSpecularHitDistanceWritten != appliedSpecularHitDistanceWritten ||
          isDiffuseHitDistanceWritten != appliedDiffuseHitDistanceWritten ||
          isReflectionMotionVectorsWritten != appliedReflectionMotionVectorsWritten ||
-         isDisocclusionMaskWritten != appliedDisocclusionMaskWritten)) {
+         isDisocclusionMaskWritten != appliedDisocclusionMaskWritten ||
+         isDlssDepthWritten != appliedDlssDepthWritten)) {
         isDlssHistoryValid = false;
     }
     appliedSpecularHitDistanceWritten = isSpecularHitDistanceWritten;
     appliedDiffuseHitDistanceWritten = isDiffuseHitDistanceWritten;
     appliedReflectionMotionVectorsWritten = isReflectionMotionVectorsWritten;
     appliedDisocclusionMaskWritten = isDisocclusionMaskWritten;
-    const bool isCleanDlssInput = (extraFrameFlags & FrameFlag::CleanDlssInput) != 0;
+    appliedDlssDepthWritten = isDlssDepthWritten;
+    appliedSpecularHitDistanceScratchActive = isSpecularHitDistanceScratchActive;
+    appliedDiffuseHitDistanceScratchActive = isDiffuseHitDistanceScratchActive;
     const DlssInputAccumulationMode accumulationMode = isCleanDlssInput ? DlssInputAccumulationMode::None
         : (extraFrameFlags & FrameFlag::DlssInputAccumulate) != 0       ? DlssInputAccumulationMode::Accumulate
         : (extraFrameFlags & FrameFlag::DlssInputFrozen) != 0           ? DlssInputAccumulationMode::Frozen
@@ -463,10 +478,31 @@ void Renderer::drawFrame()
     } else if (targets.hasDiStagnancy() && frameNumber >= lastDiStagnancyFrame + MAX_FRAMES_IN_FLIGHT) {
         targets.releaseDiStagnancy();
     }
+    if (isDlssDepthWritten) {
+        targets.ensureDlssDepth();
+        lastDlssDepthFrame = frameNumber;
+    } else if (targets.hasDlssDepth() && frameNumber >= lastDlssDepthFrame + MAX_FRAMES_IN_FLIGHT) {
+        targets.releaseDlssDepth();
+    }
+    if (isSpecularHitDistanceScratchActive) {
+        targets.ensureSpecularHitDistanceScratch();
+        lastSpecularHitDistanceScratchFrame = frameNumber;
+    } else if (targets.hasSpecularHitDistanceScratch() &&
+               frameNumber >= lastSpecularHitDistanceScratchFrame + MAX_FRAMES_IN_FLIGHT) {
+        targets.releaseSpecularHitDistanceScratch();
+    }
+    if (isDiffuseHitDistanceScratchActive) {
+        targets.ensureDiffuseHitDistanceScratch();
+        lastDiffuseHitDistanceScratchFrame = frameNumber;
+    } else if (targets.hasDiffuseHitDistanceScratch() &&
+               frameNumber >= lastDiffuseHitDistanceScratchFrame + MAX_FRAMES_IN_FLIGHT) {
+        targets.releaseDiffuseHitDistanceScratch();
+    }
     targets.prepareFrame(currentFrame, frameNumber, isLitPresented(), isSpecularHitDistanceWritten,
                          accumulationMode != DlssInputAccumulationMode::None, needsRawIndirectWeight,
                          blueNoise.descriptorIndex(), isDiffuseHitDistanceWritten, isReflectionMotionVectorsWritten,
-                         isDisocclusionMaskWritten, needsDiStagnancy);
+                         isDisocclusionMaskWritten, needsDiStagnancy, isDlssDepthWritten,
+                         isSpecularHitDistanceScratchActive, isDiffuseHitDistanceScratchActive);
     const bool isGlassChanged = glass != appliedGlass && rtScene.glassRowCount() > 0;
     const bool isNrcChanged = isNrcOutputChanged(nrc.settings, appliedNrcSettings);
     prepareAccumulation(isDiModeChanged || isDiSettingsChanged || isJitterChanged || isGlassChanged || isNrcChanged ||
@@ -637,10 +673,14 @@ void Renderer::drawFrame()
     for (uint32_t i = 0; i < raySegmentCount; ++i) {
         rayCmdInfos[i].commandBuffer = *raySegments[i];
     }
-    // the next frame's in-place PTLAS update and light prep wait for this frame's rays
-    const vk::SemaphoreSubmitInfo raySignal{.semaphore = *frameSync.rayTimeline,
-                                            .value = frameNumber,
-                                            .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
+    // the next frame's in-place PTLAS update and light prep wait for this frame's rays; keep eAllCommands only when NRC
+    // CU launches run in the ray sequence
+    const vk::PipelineStageFlags2 raySignalStages = isNrcRecorded
+        ? vk::PipelineStageFlagBits2::eAllCommands
+        : (vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eRayTracingShaderKHR |
+           vk::PipelineStageFlagBits2::eCopy | vk::PipelineStageFlagBits2::eClear);
+    const vk::SemaphoreSubmitInfo raySignal{
+        .semaphore = *frameSync.rayTimeline, .value = frameNumber, .stageMask = raySignalStages};
     // MG-P7 (I4 §3): submit the pure-Vulkan ray work before the first SDK segment (NRC, else DLSS-RR) ahead of
     // AcquireImage so acquire/present CPU latency never enters RayStartWait; keep the SDK work and all after it with
     // presentCmd in one post-acquire submit so no second submit arrives while NRC/NGX CUDA runs (C-G3-6)
@@ -701,6 +741,16 @@ void Renderer::drawFrame()
         throw std::runtime_error("failed to acquire swap chain image!");
     }
     if (isImageAcquired) {
+        if (frameSync.presentFencePending[imageIndex]) {
+            ZoneScopedN("PresentFenceWait");
+            const auto waitStart = std::chrono::steady_clock::now();
+            const vk::Fence presentFence = *frameSync.presentFences[imageIndex];
+            while (vk::Result::eTimeout == deviceRef.waitForFences(presentFence, vk::True, UINT64_MAX))
+                ;
+            deviceRef.resetFences(presentFence);
+            frameSync.presentFencePending[imageIndex] = false;
+            cpuWaitsMs += toMs(waitStart, std::chrono::steady_clock::now());
+        }
         ZoneScopedN("RecordPresentCommands");
         const auto presentRecStart = std::chrono::steady_clock::now();
         presentCmd.reset();
@@ -802,7 +852,16 @@ void Renderer::finishPreviousFrame()
     }
     const PendingPresent present = *pendingPresent;
     pendingPresent.reset();
-    const vk::PresentInfoKHR presentInfo{.waitSemaphoreCount = 1,
+    const vk::Fence presentFence = *frameSync.presentFences[present.imageIndex];
+    if (frameSync.presentFencePending[present.imageIndex]) {
+        while (vk::Result::eTimeout == device.vkdevice.waitForFences(presentFence, vk::True, UINT64_MAX))
+            ;
+        device.vkdevice.resetFences(presentFence);
+        frameSync.presentFencePending[present.imageIndex] = false;
+    }
+    const vk::SwapchainPresentFenceInfoKHR presentFenceInfo{.swapchainCount = 1, .pFences = &presentFence};
+    const vk::PresentInfoKHR presentInfo{.pNext = &presentFenceInfo,
+                                         .waitSemaphoreCount = 1,
                                          .pWaitSemaphores = &present.renderSemaphore,
                                          .swapchainCount = 1,
                                          .pSwapchains = &*swapChain.swapChain,
@@ -811,6 +870,9 @@ void Renderer::finishPreviousFrame()
     {
         ZoneScopedN("Present");
         result = device.presentQueue.presentKHR(presentInfo);
+    }
+    if (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR) {
+        frameSync.presentFencePending[present.imageIndex] = true;
     }
     if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR) {
         requestSwapchainRecreate();
@@ -1079,9 +1141,11 @@ void Renderer::submitComputeCommands()
     // frame numbers only grow, so every signal is larger than the last
     computeTimelineValues[currentFrame] = frameNumber;
     const vk::CommandBufferSubmitInfo cmdInfo{.commandBuffer = *cmd};
-    const vk::SemaphoreSubmitInfo signalInfo{.semaphore = *frameSync.computeTimeline,
-                                             .value = frameNumber,
-                                             .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
+    const vk::SemaphoreSubmitInfo signalInfo{
+        .semaphore = *frameSync.computeTimeline,
+        .value = frameNumber,
+        .stageMask = vk::PipelineStageFlagBits2::eComputeShader |
+            vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR | vk::PipelineStageFlagBits2::eCopy};
     // the PTLAS is updated in place, and the light rows written here are the previous frame's previous-frame rows:
     // its ray passes must have finished with both. Its ray submit is already queued, so the wait never precedes its
     // signal
@@ -1604,18 +1668,6 @@ void Renderer::bindHeaps(const vk::raii::CommandBuffer& cmd) const
 
 const vk::raii::CommandBuffer& Renderer::recordReconstruction(const vk::raii::CommandBuffer& cmd)
 {
-    const vk::AccessFlags2 accumulationAccess = appliedAccumulationMode != DlssInputAccumulationMode::None
-        ? (vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite)
-        : vk::AccessFlags2{};
-    // directRadiance, indirectRadiance and guide writes -> the combine's reads; previous combine's accumulation
-    // writes -> combine's accumulation read-modify-write
-    const vk::MemoryBarrier2 combineBarrier{
-        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead | accumulationAccess,
-    };
-    cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &combineBarrier});
     const bool isDirectEnabled =
         rtxdi.getAppliedDirectMode() != DirectMode::Off && (extraFrameFlags & FrameFlag::DlssInputIndirectOnly) == 0;
     const bool isIndirectEnabled =
@@ -1626,15 +1678,65 @@ const vk::raii::CommandBuffer& Renderer::recordReconstruction(const vk::raii::Co
         rtxdi.giReferenceBounces > 0 || isCacheView || rtxdi.isSecondaryResamplingEffective();
     const bool isCheckerboardIndirect = isIndirectEnabled && indirectBounce == IndirectBounceMode::RawPt &&
         !isGeneralIndirect && appliedGameMode.indirectResolution == GameIndirectResolution::Checkerboard;
+    const bool hasCheckerboardGuideFill = isCheckerboardIndirect &&
+        (appliedSpecularHitDistanceWritten || appliedDiffuseHitDistanceWritten ||
+         appliedReflectionMotionVectorsWritten);
+    const vk::AccessFlags2 combineStorageAccess =
+        (appliedAccumulationMode != DlssInputAccumulationMode::None || hasCheckerboardGuideFill)
+        ? (vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite)
+        : vk::AccessFlags2{};
+    // directRadiance, indirectRadiance and guide writes -> the combine's reads; previous combine's accumulation
+    // writes and checkerboard guide buffers -> combine's storage read-modify-write
+    const vk::MemoryBarrier2 combineBarrier{
+        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+        .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead | combineStorageAccess,
+    };
+    cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &combineBarrier});
     const bool hasSoftClamp = isIndirectEnabled && appliedGameMode.preDenoiserSoftClamp > 0.0f;
     const bool hasAccumulation = appliedAccumulationMode != DlssInputAccumulationMode::None;
     dispatchFullscreen(cmd, shaderObjects.getCombineShader(isDirectEnabled, isIndirectEnabled, hasSoftClamp,
                                                            isCheckerboardIndirect, hasAccumulation));
     gpuTimer.end(cmd, GpuTimerScope::Combine);
+    if (isIndirectEnabled && (appliedSpecularHitDistanceScratchActive || appliedDiffuseHitDistanceScratchActive)) {
+        ZoneScopedN("GuideFinalize");
+        const vk::MemoryBarrier2 copySrcBarrier{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite,
+        };
+        cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &copySrcBarrier});
+        const vk::Extent2D extent = targets.getExtent();
+        const vk::ImageCopy copyRegion{
+            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .srcOffset = {0, 0, 0},
+            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .dstOffset = {0, 0, 0},
+            .extent = {extent.width, extent.height, 1},
+        };
+        if (appliedSpecularHitDistanceScratchActive) {
+            cmd.copyImage(targets.getSpecularHitDistanceImage(), vk::ImageLayout::eGeneral,
+                          targets.getSpecularHitDistanceScratchImage(), vk::ImageLayout::eGeneral, copyRegion);
+        }
+        if (appliedDiffuseHitDistanceScratchActive) {
+            cmd.copyImage(targets.getDiffuseHitDistanceImage(), vk::ImageLayout::eGeneral,
+                          targets.getDiffuseHitDistanceScratchImage(), vk::ImageLayout::eGeneral, copyRegion);
+        }
+        const vk::MemoryBarrier2 finalizeBarrier{
+            .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead |
+                vk::AccessFlagBits2::eShaderStorageWrite,
+        };
+        cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &finalizeBarrier});
+        dispatchFullscreen(cmd, shaderObjects.frameShaders.guideFinalize);
+    }
     // M9.2 / M9F SO-3: tile-indirect mirror Primary Surface Replacement runs before glass so glass-refined specular
     // hit distances are preserved (A12); dispatches 0 groups on mirror-free scenes
-    if (isDlssEvaluated() && appliedGameMode.isPsrEnabled &&
-        (appliedReflectionMotionVectorsWritten || appliedSpecularHitDistanceWritten)) {
+    if (isDlssEvaluated() && appliedGameMode.isPsrEnabled && isIndirectEnabled) {
         ZoneScopedN("MirrorPsr");
 #ifdef TRACY_ENABLE
         const bool gpuTrace = tracyContext != nullptr && tracyContext->isActive();
@@ -1707,7 +1809,8 @@ const vk::raii::CommandBuffer& Renderer::recordReconstruction(const vk::raii::Co
         isLightSetChanged || isDiHistoryReset;
     const Dlss::Frame frame{
         .color = toDlss(targets.noisyColor()),
-        .depth = toDlss(targets.depth(), vk::ImageAspectFlagBits::eDepth),
+        .depth = appliedDlssDepthWritten ? toDlss(targets.dlssDepth())
+                                         : toDlss(targets.depth(), vk::ImageAspectFlagBits::eDepth),
         .motion = toDlss(targets.guide(frameNumber, GuideImage::Motion)),
         // m8 I13 §4 variant b: the albedo guides blended with the glass layers
         .diffuseAlbedo = toDlss(isGlassGuideBlended ? targets.glassAlbedo(GuideImage::DiffuseAlbedo)
@@ -1831,16 +1934,18 @@ void Renderer::recordGlass(const vk::raii::CommandBuffer& cmd)
     if (!isGlassRecorded[currentFrame]) {
         return;
     }
+    // Zero the slot counters before the single barrier so both combine/psr writes and fillMemoryKHR synchronize together
+    cmd.fillMemoryKHR({.address = glassCounters[currentFrame].address, .size = glassCounters[currentFrame].size},
+                      kBoundStorageAddress, 0);
     // combine's noisyColor and psr's guide/hit-distance/reflection-MV writes -> the glass pass's reads & RMW
     const vk::MemoryBarrier2 colorBarrier{
-        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eClear,
+        .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite | vk::AccessFlagBits2::eTransferWrite,
         .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
         .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead |
             vk::AccessFlagBits2::eShaderStorageWrite,
     };
     cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &colorBarrier});
-    recordCounterReset(cmd, glassCounters[currentFrame]);
     const bool hasGlassShadow = (frameGlassFlags & GlassFlag::ShadowTransmittance) != 0;
     const bool hasDominant = dominantLights.isDominantActive();
     const bool hasSecondaryDominant = hasDominant && appliedGameMode.isSecondaryDominantEnabled;

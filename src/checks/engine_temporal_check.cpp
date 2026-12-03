@@ -456,8 +456,10 @@ EngineTemporalCheck::Request EngineTemporalCheck::beginFrame(Camera& camera, Ren
     }
     if (!hasStartupPose) {
         // the startup camera after its first frames: forward is current
-        for (size_t index = 0; index < poses.size(); ++index) {
-            const CheckPose& pose = checkPoses(scene)[index];
+        const std::span<const CheckPose> scenePoses = checkPoses(scene);
+        poses.resize(scenePoses.size());
+        for (size_t index = 0; index < scenePoses.size(); ++index) {
+            const CheckPose& pose = scenePoses[index];
             poses[index] = pose.isStartup
                 ? PoseView{camera.cameraData.cameraPos, camera.cameraData.cameraPos + camera.getForward()}
                 : PoseView{pose.position, pose.target};

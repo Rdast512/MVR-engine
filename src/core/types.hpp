@@ -1128,8 +1128,13 @@ struct GpuTargets
     // M9.1 R16F ReSTIR DI smoothed stagnancy ping-pong (lazy; kNoneIndex outside DI stagnancy decorrelation)
     uint32_t diStagnancyStorage = kNoneIndex;
     uint32_t diStagnancyPrevious = kNoneIndex;
+    // R32F virtual HW depth for DLSS-RR when Mirror PSR / glass replaces primary depth (lazy; kNoneIndex unused)
+    uint32_t dlssDepthStorage = kNoneIndex;
+    // R16F sampled raw hit distances copied before guide_finalize repairs SingleLobe / ReSTIR GI holes
+    uint32_t specularHitDistanceScratch = kNoneIndex;
+    uint32_t diffuseHitDistanceScratch = kNoneIndex;
 };
-static_assert(sizeof(GpuTargets) == 244);
+static_assert(sizeof(GpuTargets) == 256);
 static_assert(offsetof(GpuTargets, stbnTexture) == 220);
 static_assert(offsetof(GpuTargets, diffuseHitDistanceStorage) == 224);
 static_assert(offsetof(GpuTargets, reflectionMotionVectorsStorage) == 228);

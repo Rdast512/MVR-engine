@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <tuple>
 #include <vector>
 
@@ -102,7 +103,7 @@ private:
         // shares of the ground truth's summed luminance, per pose (kSponzaCheckPoses order) and set from the five-seed spread
         // (spec/fixesM1-6/i1_check_runners.md §5); maxBias 0: logged, not gated. A compared phase's tile limit is at
         // least kNoiseFloorTileFactor times the noise floor's tile p90; 0 on a noise floor: bias gated alone
-        std::array<double, 2> maxBias;
+        std::array<double, 3> maxBias;
         double maxTileP90;
     };
 
@@ -125,43 +126,43 @@ private:
     static constexpr IndirectStagePair kRestirGiOnly{IndirectBounceMode::RestirGi, RadianceCacheMode::Off};
     static constexpr std::array<PhaseInfo, static_cast<size_t>(Phase::Count)> kPhases = {{
         {"ground truth", Role::GroundTruth, kNrcRestirGi, kTraced, true, GiSettingsSet::Converged, 4,
-         2048, {0.0, 0.0}, 0.0},
+         2048, {0.0, 0.0, 0.0}, 0.0},
         // gallery: a firefly in either 2048- or 512-frame multi-bounce estimate moves the pair by up to 2% (I1 seeds)
         {"ground truth again (noise floor)", Role::NoiseFloor, kNrcRestirGi, kTraced, true,
-         GiSettingsSet::Converged, 4, 512, {0.03, 0.01}, 0.06},
+         GiSettingsSet::Converged, 4, 512, {0.03, 0.01, 0.0}, 0.06},
         {"ReSTIR GI (converged settings, traced paths)", Role::Compared, kNrcRestirGi, kTraced, false,
-         GiSettingsSet::Converged, 64, 512, {0.02, 0.015}, 0.08},
+         GiSettingsSet::Converged, 64, 512, {0.02, 0.015, 0.0}, 0.08},
         // NRC retrains after the pause; gated from five-seed spread after M8 I7's sentinel zero-continuation fix
         // (gallery -3.93..-1.74% / p90 11.6..17.9%, courtyard +0.74..+1.07% / p90 7.6..12.5%; NRC non-deterministic C-T-5)
         {"NRC + ReSTIR GI (converged settings)", Role::Compared, kNrcRestirGi, 0, false,
-         GiSettingsSet::Converged, 512, 512, {0.05, 0.02}, 0.22},
+         GiSettingsSet::Converged, 512, 512, {0.05, 0.02, 0.0}, 0.22},
         {"NRC + ReSTIR GI (NVIDIA defaults)", Role::Compared, kNrcRestirGi, 0, false,
-         GiSettingsSet::Nvidia, 64, 512, {0.0, 0.0}, 0.0},
+         GiSettingsSet::Nvidia, 64, 512, {0.0, 0.0, 0.0}, 0.0},
         // five-seed spread: gallery -3.63..-0.98% / p90 6.1..13.1%, courtyard -0.44..-0.06% / p90 3.3..9.0%
-        {"NRC mode", Role::Compared, kRawPtNrc, 0, false, GiSettingsSet::Converged, 64, 512, {0.05, 0.015},
+        {"NRC mode", Role::Compared, kRawPtNrc, 0, false, GiSettingsSet::Converged, 64, 512, {0.05, 0.015, 0.0},
          0.18},
         {"one-bounce ground truth (ReSTIR GI mode, no reuse)", Role::GroundTruth, kRestirGiOnly, 0, true,
-         GiSettingsSet::Converged, 4, 2048, {0.0, 0.0}, 0.0},
+         GiSettingsSet::Converged, 4, 2048, {0.0, 0.0, 0.0}, 0.0},
         {"one-bounce ground truth again (noise floor)", Role::NoiseFloor, kRestirGiOnly, 0, true,
-         GiSettingsSet::Converged, 4, 512, {0.01, 0.01}, 0.0},
+         GiSettingsSet::Converged, 4, 512, {0.01, 0.01, 0.0}, 0.0},
         {"ReSTIR GI mode (converged settings) against one bounce", Role::Compared, kRestirGiOnly, 0, false,
-         GiSettingsSet::Converged, 64, 512, {0.015, 0.015}, 0.08},
+         GiSettingsSet::Converged, 64, 512, {0.015, 0.015, 0.0}, 0.08},
         // what ships, and what it replaced (spec/fixesM1-6/m8_optimization_and_fixes.md O1, I5): gated from five-seed
         // spread (+0.67..+1.09% gallery / -1.36..-0.90% courtyard, tile p90 22.0..28.8% vs NVIDIA's 52..70%)
         {"ReSTIR GI mode (shipped defaults) against one bounce", Role::Compared, kRestirGiOnly, 0, false,
-         GiSettingsSet::Shipped, 64, 512, {0.02, 0.02}, 0.35},
+         GiSettingsSet::Shipped, 64, 512, {0.02, 0.02, 0.0}, 0.35},
         {"ReSTIR GI mode (NVIDIA defaults) against one bounce", Role::Compared, kRestirGiOnly, 0, false,
-         GiSettingsSet::Nvidia, 64, 512, {0.0, 0.0}, 0.0},
+         GiSettingsSet::Nvidia, 64, 512, {0.0, 0.0, 0.0}, 0.0},
         {"ReSTIR GI mode (shipped + secondary DI resampling) against one bounce", Role::Compared,
-         kRestirGiOnly, 0, false, GiSettingsSet::ShippedSecondary, 64, 512, {0.0, 0.0}, 0.0},
+         kRestirGiOnly, 0, false, GiSettingsSet::ShippedSecondary, 64, 512, {0.0, 0.0, 0.0}, 0.0},
         {"ReSTIR GI mode (shipped + firefly clamp) against one bounce", Role::Compared, kRestirGiOnly, 0,
-         false, GiSettingsSet::ShippedClamp, 64, 512, {0.0, 0.0}, 0.0},
+         false, GiSettingsSet::ShippedClamp, 64, 512, {0.0, 0.0, 0.0}, 0.0},
         {"ReSTIR GI mode (shipped + both) against one bounce", Role::Compared, kRestirGiOnly, 0, false,
-         GiSettingsSet::ShippedSecondaryClamp, 64, 512, {0.0, 0.0}, 0.0},
+         GiSettingsSet::ShippedSecondaryClamp, 64, 512, {0.0, 0.0, 0.0}, 0.0},
         {"ReSTIR GI mode (shipped without secondary roughness floor) against one bounce", Role::Compared,
-         kRestirGiOnly, 0, false, GiSettingsSet::ShippedNoFloor, 64, 512, {0.0, 0.0}, 0.0},
+         kRestirGiOnly, 0, false, GiSettingsSet::ShippedNoFloor, 64, 512, {0.0, 0.0, 0.0}, 0.0},
         {"ReSTIR GI mode (shipped without DLSS-RR profile) against one bounce", Role::Compared,
-         kRestirGiOnly, 0, false, GiSettingsSet::ShippedNoRrProfile, 64, 512, {0.0, 0.0}, 0.0},
+         kRestirGiOnly, 0, false, GiSettingsSet::ShippedNoRrProfile, 64, 512, {0.0, 0.0, 0.0}, 0.0},
     }};
     static_assert(kSponzaCheckPoses.size() == std::tuple_size_v<decltype(PhaseInfo::maxBias)>);
     static_assert(kBistroCafeCheckPoses.size() == kSponzaCheckPoses.size());
@@ -175,7 +176,7 @@ private:
     {
         return scene == CheckScene::Sponza ? kPhases[static_cast<size_t>(phase)].maxBias[poseIndex] : 0.0;
     }
-    [[nodiscard]] const std::array<CheckPose, 2>& poses() const noexcept { return checkPoses(scene); }
+    [[nodiscard]] std::span<const CheckPose> poses() const noexcept { return checkPoses(scene); }
     [[nodiscard]] bool isGated() const noexcept { return maxBias() > 0.0; }
     // logs the phase's metrics; true when within its limits. A noise floor keeps its tile p90
     [[nodiscard]] bool evaluatePhase();

@@ -67,8 +67,6 @@ enum class PipelinePreset : uint8_t
     Custom = 0,
     // Streaming RIS + Raw 1-Bounce PT + NRC + DLSS-RR
     EngineTargetRis,
-    // ReSTIR DI Temporal (Basic, History 6, Spatial OFF) + Raw 1-Bounce PT + NRC + DLSS-RR
-    EngineTargetTemporal,
     // reference/RTXPT-main IntroSample analog (Uniform 8 local / 1 inf / 0 BRDF, RawPt, SHaRC)
     RtxptAnalog,
     // reference/RTXDI/Samples/FullSample analog (ReSTIR DI Medium, ReSTIR GI, Cache Off)
@@ -80,12 +78,9 @@ enum class PipelinePreset : uint8_t
     GameBalancedNrc,
     GamePureVulkanSharc,
     GameRestir,
-    GameCleanestUltra,
     // M9F Phase D curated presets (spec/m9/m9_followup.md §4): Target 1 (Clean Motion) + Target 2 compromise tiers
     GameCleanMotion,
     GameSmoothQuality,
-    GameHighFps,
-    GameCompetitive,
     Count,
 };
 inline constexpr size_t kPipelinePresetCount = std::to_underlying(PipelinePreset::Count);
@@ -93,12 +88,11 @@ inline constexpr size_t kPipelinePresetCount = std::to_underlying(PipelinePreset
 [[nodiscard]] constexpr bool isGameModePreset(PipelinePreset preset) noexcept
 {
     return preset == PipelinePreset::GameBalancedNrc || preset == PipelinePreset::GamePureVulkanSharc ||
-        preset == PipelinePreset::GameRestir || preset == PipelinePreset::GameCleanestUltra ||
-        preset == PipelinePreset::GameCleanMotion || preset == PipelinePreset::GameSmoothQuality ||
-        preset == PipelinePreset::GameHighFps || preset == PipelinePreset::GameCompetitive;
+        preset == PipelinePreset::GameRestir || preset == PipelinePreset::GameCleanMotion ||
+        preset == PipelinePreset::GameSmoothQuality;
 }
 
-// Shipped startup toggles until M8.5 selects the 1.0 default between EngineTargetRis and EngineTargetTemporal
+// Shipped startup toggles
 inline constexpr DirectMode kDefaultDirectMode = DirectMode::RestirDi;
 inline constexpr DirectResamplingMode kDefaultDirectResamplingMode = DirectResamplingMode::TemporalAndSpatial;
 inline constexpr IndirectBounceMode kDefaultIndirectBounceMode = IndirectBounceMode::RawPt;
@@ -178,8 +172,6 @@ inline constexpr RadianceCacheMode kDefaultRadianceCacheMode = RadianceCacheMode
         return "(Custom)";
     case PipelinePreset::EngineTargetRis:
         return "Engine Target (RIS)";
-    case PipelinePreset::EngineTargetTemporal:
-        return "Engine Target (Temporal)";
     case PipelinePreset::RtxptAnalog:
         return "RTXPT Analog";
     case PipelinePreset::RtxdiAnalog:
@@ -192,16 +184,10 @@ inline constexpr RadianceCacheMode kDefaultRadianceCacheMode = RadianceCacheMode
         return "Game: Pure Vulkan (SHaRC)";
     case PipelinePreset::GameRestir:
         return "Game: ReSTIR (DI + GI)";
-    case PipelinePreset::GameCleanestUltra:
-        return "Game: Cleanest Ultra";
     case PipelinePreset::GameCleanMotion:
         return "Game: Clean Motion (Full)";
     case PipelinePreset::GameSmoothQuality:
         return "Game: Smooth Quality";
-    case PipelinePreset::GameHighFps:
-        return "Game: High FPS";
-    case PipelinePreset::GameCompetitive:
-        return "Game: Competitive (Pure Vulkan)";
     case PipelinePreset::Count:
         return "";
     }

@@ -119,6 +119,8 @@ public:
         vk::raii::ShaderEXT lightNeeAt = nullptr;
         // passes/psr.slang (M9.2): wave-early-out mirror Primary Surface Replacement reflection guides
         vk::raii::ShaderEXT psr = nullptr;
+        // passes/guide_finalize.slang: bilateral repair for SingleLobe / ReSTIR GI hit-distance holes
+        vk::raii::ShaderEXT guideFinalize = nullptr;
         // passes/light_pdf_mips.slang (LightPdfMipsPushData) and passes/rtxdi_presample.slang: the local light PDF's
         // mips, Power_RIS tiles and ReGIR cells, async compute after light_world
         vk::raii::ShaderEXT lightPdfMips = nullptr;

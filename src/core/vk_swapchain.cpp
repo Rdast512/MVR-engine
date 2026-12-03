@@ -12,8 +12,6 @@ namespace
 constexpr uint32_t kPreferredImageCount = 3;
 } // namespace
 
-// TODO use swapchain maintenance1 special fence so i can remove other present fences
-
 SwapChain::SwapChain(SDL_Window *window, const Device &device)
     : window(window),
       device(device),

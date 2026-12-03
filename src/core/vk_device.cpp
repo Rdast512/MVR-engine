@@ -824,11 +824,15 @@ void Device::createLogicalDevice()
     const auto duplicates = std::ranges::unique(queueFamilyIndices);
     queueFamilyIndices.erase(duplicates.begin(), duplicates.end());
 
-    constexpr float queuePriority = 0.0f;
+    std::vector<float> queuePriorities;
+    queuePriorities.reserve(queueFamilyIndices.size());
     std::vector<vk::DeviceQueueCreateInfo> queueCreateInfos;
     queueCreateInfos.reserve(queueFamilyIndices.size());
     for (const uint32_t family : queueFamilyIndices) {
-        queueCreateInfos.push_back({.queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &queuePriority});
+        const float priority = (family == graphicsIndex || family == presentIndex) ? 1.0f : 0.75f;
+        queuePriorities.push_back(priority);
+        queueCreateInfos.push_back(
+            {.queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &queuePriorities.back()});
     }
 
     vk::DeviceCreateInfo deviceCreateInfo{.pNext = &featureChain.get<vk::PhysicalDeviceFeatures2>(),

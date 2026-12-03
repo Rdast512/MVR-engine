@@ -135,6 +135,7 @@ void ShaderObjects::createFrameShaders()
         createComputeShader("light_dominant.spv", "assignCascadeDominantLightsMain", "DominantCascadeAssign");
     frameShaders.lightNeeAt = createComputeShader("light_nee_at.spv", "buildNeeAtMain", "LightNeeAtBuild");
     frameShaders.psr = createComputeShader("psr.spv", "psrMain", "Psr");
+    frameShaders.guideFinalize = createComputeShader("guide_finalize.spv", "guideFinalizeMain", "GuideFinalize");
     frameShaders.lightPdfMips = createComputeShader("light_pdf_mips.spv", "lightPdfMipsMain", "LightPdfMips");
     frameShaders.rtxdiPresample = createComputeShader("rtxdi_presample.spv", "rtxdiPresampleMain", "RtxdiPresample");
     frameShaders.rtxdiPresampleRegir =

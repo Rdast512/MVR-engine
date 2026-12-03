@@ -75,11 +75,16 @@ namespace labCases
     constexpr LabSun kSunOff{false, std::nullopt, std::nullopt};
 } // namespace labCases
 
-inline constexpr std::array<LabCase, 13> kLabCases = {{
+inline constexpr std::array<LabCase, 15> kLabCases = {{
     {"sponza.gallery", "models/Sponza", LabFraming::Startup, {}, {}, {}, kAllLabKinds,
      "sun bounce, indirect-dominated"},
     {"sponza.courtyard", "models/Sponza", LabFraming::Pose, kCourtyardPose.position, kCourtyardPose.target, {},
      kAllLabKinds, "direct sun, hard shadows"},
+    {"sponza.curtain", "models/Sponza", LabFraming::Pose, kSponzaCheckPoses[2].position,
+     kSponzaCheckPoses[2].target, {},
+     labCases::kStabilityBiasKinds | labKindBit(LabKind::ScreenEdge) | labKindBit(LabKind::Motion) |
+         labKindBit(LabKind::Cost),
+     "backlit curtain hem, ivy pillar, sharp dark cloister transition"},
     {"bistro.street", "models/bistro/bistro.gltf", LabFraming::Startup, {}, {}, {},
      labKindBit(LabKind::Stability) | labKindBit(LabKind::DiBias) | labKindBit(LabKind::Motion) |
          labKindBit(LabKind::Cost),
@@ -92,6 +97,11 @@ inline constexpr std::array<LabCase, 13> kLabCases = {{
      kBistroCafeCheckPoses[1].target, {},
      labCases::kStabilityBiasKinds | labKindBit(LabKind::ScreenEdge) | labKindBit(LabKind::Motion),
      "emissive-only interior, small wall lights, frosted glass"},
+    {"cafe.bar", "models/bistro/bistro.gltf", LabFraming::Pose, kBistroCafeCheckPoses[2].position,
+     kBistroCafeCheckPoses[2].target, {},
+     labCases::kStabilityBiasKinds | labKindBit(LabKind::ScreenEdge) | labKindBit(LabKind::Motion) |
+         labKindBit(LabKind::Cost),
+     "elevated bar counter overview, pendant lamps, glossy metal, stools"},
     {"cafe.door", "models/bistro/bistro.gltf", LabFraming::Pose, {}, {}, {},
      labKindBit(LabKind::DiBias) | labKindBit(LabKind::GiBias),
      "a bright exterior next to a dark interior: the leak case for DI and GI",

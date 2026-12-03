@@ -150,8 +150,12 @@ void glassMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
     float3 glassSpecAlbedo = float3(0.0, 0.0, 0.0);
     float glassReflectionDistance = 0.0;
     float3 glassReflectionPos = float3(0.0, 0.0, 0.0);
+    float3 glassReflectionNormal = float3(0.0, 0.0, 1.0);
     float3 glassReflectedWorldPos = float3(0.0, 0.0, 0.0);
     float3 glassReflectedPrevPos = float3(0.0, 0.0, 0.0);
+    float3 glassFirstPos = float3(0.0, 0.0, 0.0);
+    float3 glassFirstPrevPos = float3(0.0, 0.0, 0.0);
+    float glassFirstHitDistance = 0.0;
     bool glassReflectionIsHit = false;
     bool hasGlassReflection = false;
     float travelled = 0.0;
@@ -200,6 +204,18 @@ void glassMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
             }
             ++layers;
             const float hitDistance = originDistance + travelled + hit.t;
+            if (layers == 1u && targets.disocclusionMaskStorage != kNoneIndex)
+            {
+                const GpuRayInstance glassInst = bdaPtr<GpuRayInstance>(root.rayInstances)[hit.rayInstance];
+                const GpuNodeInstance glassNode =
+                    bdaPtr<GpuNodeInstance>(root.nodeInstances)[glassInst.nodeInstanceIndex];
+                const float3 glassObjPos =
+                    hit.objectPos[0] + (hit.objectPos[1] - hit.objectPos[0]) * hit.barycentrics.x +
+                    (hit.objectPos[2] - hit.objectPos[0]) * hit.barycentrics.y;
+                glassFirstPos = layer.position;
+                glassFirstPrevPos = mul(glassNode.prevWorldMatrix, float4(glassObjPos, 1.0)).xyz;
+                glassFirstHitDistance = hitDistance;
+            }
             float3 terms = float3(0.0, 0.0, 0.0);
             if ((flags & kGlassFlagEmission) != 0)
             {
@@ -229,6 +245,7 @@ void glassMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
                         {
                             glassReflectionDistance = reflectedDistance;
                             glassReflectionPos = layer.position;
+                            glassReflectionNormal = layer.normal;
                             glassReflectedWorldPos = reflWorldPos;
                             glassReflectedPrevPos = reflPrevPos;
                             glassReflectionIsHit = reflHit;
@@ -285,8 +302,8 @@ void glassMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
         // formats: RenderTargets kGuideFormats
         storageTex2D<float4, kImageFormatRgba8>(targets.glassDiffuseAlbedoStorage)[pixel] =
             float4(saturate(throughput * diffuseBehind.rgb + glassDiffuseAlbedo), diffuseBehind.a);
-        storageTex2D<float4, kImageFormatRgba8>(targets.glassSpecAlbedoStorage)[pixel] =
-            float4(saturate(throughput * specBehind + glassSpecAlbedo), 1.0);
+        storageTex2D<float3, kImageFormatR11g11b10f>(targets.glassSpecAlbedoStorage)[pixel] =
+            saturate(throughput * specBehind + glassSpecAlbedo);
         const bool isGlassSpecDominant =
             hasGlassReflection && luminance(glassSpecAlbedo) >= luminance(throughput * specBehind);
         if (targets.specularHitDistanceStorage != kNoneIndex && hasGlassReflection)
@@ -300,17 +317,27 @@ void glassMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
             }
         }
         // M9F.4: write virtual-image reflection motion vectors for dominant glass reflections (moving objects included)
-        if (targets.reflectionMotionVectorsStorage != kNoneIndex && isGlassSpecDominant)
+        if (isGlassSpecDominant)
         {
+            const float3 virtualCur = glassReflectionIsHit
+                ? (glassReflectionPos + ray.Direction * glassReflectionDistance)
+                : float3(0.0, 0.0, 0.0);
+            const float4 curClip = glassReflectionIsHit ? mul(camera.viewProj, float4(virtualCur, 1.0))
+                                                        : mul(camera.viewProj, float4(ray.Direction, 0.0));
+            if (targets.dlssDepthStorage != kNoneIndex && glassReflectionIsHit && curClip.w > 0.0)
+            {
+                storageTex2D<float, kImageFormatR32f>(targets.dlssDepthStorage)[pixel] =
+                    clamp(curClip.z / curClip.w, 0.0, 1.0);
+            }
             float2 glassReflMv = float2(0.0, 0.0);
             if (hasHistory(root))
             {
                 const float2 targetSize = float2(targets.renderSize);
                 if (glassReflectionIsHit)
                 {
-                    const float3 virtualCur = glassReflectionPos + ray.Direction * glassReflectionDistance;
-                    const float3 virtualPrev = virtualCur + (glassReflectedPrevPos - glassReflectedWorldPos);
-                    const float4 curClip = mul(camera.viewProj, float4(virtualCur, 1.0));
+                    const float3 disp = glassReflectedPrevPos - glassReflectedWorldPos;
+                    const float3 reflectedDisp = disp - 2.0 * dot(disp, glassReflectionNormal) * glassReflectionNormal;
+                    const float3 virtualPrev = virtualCur + reflectedDisp;
                     const float4 prevClip = mul(camera.prevViewProj, float4(virtualPrev, 1.0));
                     if (curClip.w > 0.0 && prevClip.w > 0.0)
                     {
@@ -319,7 +346,6 @@ void glassMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
                 }
                 else
                 {
-                    const float4 curClip = mul(camera.viewProj, float4(ray.Direction, 0.0));
                     const float4 prevClip = mul(camera.prevViewProj, float4(ray.Direction, 0.0));
                     if (curClip.w > 0.0 && prevClip.w > 0.0)
                     {
@@ -327,7 +353,33 @@ void glassMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
                     }
                 }
             }
-            storageTex2D<float2, kImageFormatRg16f>(targets.reflectionMotionVectorsStorage)[pixel] = glassReflMv;
+            const float2 safeGlassMv = all(isfinite(glassReflMv)) ? glassReflMv : float2(0.0, 0.0);
+            if (targets.reflectionMotionVectorsStorage != kNoneIndex)
+            {
+                storageTex2D<float2, kImageFormatRg16f>(targets.reflectionMotionVectorsStorage)[pixel] = safeGlassMv;
+            }
+            if (targets.disocclusionMaskStorage != kNoneIndex)
+            {
+                const float2 prevPos = float2(pixel) + safeGlassMv;
+                const bool outOfBounds =
+                    any(prevPos < float2(0.0, 0.0)) || any(prevPos >= float2(targets.renderSize));
+                const float3 glassDelta = glassFirstPos - glassFirstPrevPos;
+                const bool movedGlass =
+                    dot(glassDelta, glassDelta) > 1.0e-6 * max(glassFirstHitDistance * glassFirstHitDistance, 1.0);
+                if (!hasHistory(root) || outOfBounds || movedGlass)
+                {
+                    storageTex2D<float, kImageFormatR16f>(targets.disocclusionMaskStorage)[pixel] = 1.0;
+                }
+            }
+        }
+    }
+    if (layers > 0u && targets.disocclusionMaskStorage != kNoneIndex)
+    {
+        const float3 glassDelta = glassFirstPos - glassFirstPrevPos;
+        if (!hasHistory(root) ||
+            dot(glassDelta, glassDelta) > 1.0e-6 * max(glassFirstHitDistance * glassFirstHitDistance, 1.0))
+        {
+            storageTex2D<float, kImageFormatR16f>(targets.disocclusionMaskStorage)[pixel] = 1.0;
         }
     }
 
@@ -349,5 +401,14 @@ void glassMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
     const float3 behindColor = storageTex2D<float4, kImageFormatRgba16f>(color)[pixel].rgb;
     // M8.2 BUG-E5: match combine.slang's dlssInputScale (root.exposure) on glass overlay when != 1.0
     const float3 scaledOverlay = root.exposure != 1.0 ? overlay * max(root.exposure, 1e-6) : overlay;
-    storageTex2D<float4, kImageFormatRgba16f>(color)[pixel] = float4(scaledOverlay + throughput * behindColor, 1.0);
+    const float3 composited = scaledOverlay + throughput * behindColor;
+    float3 clean = float3(isfinite(composited.r) ? max(composited.r, 0.0) : 0.0,
+                          isfinite(composited.g) ? max(composited.g, 0.0) : 0.0,
+                          isfinite(composited.b) ? max(composited.b, 0.0) : 0.0);
+    const float maxChannel = max(clean.r, max(clean.g, clean.b));
+    if (maxChannel > kMaxSpecularHitDistance)
+    {
+        clean *= (kMaxSpecularHitDistance / maxChannel);
+    }
+    storageTex2D<float4, kImageFormatRgba16f>(color)[pixel] = float4(clean, 1.0);
 }

@@ -965,10 +965,6 @@ namespace
             applyPipelinePreset(config, PipelinePreset::EngineTargetRis);
             return true;
         }
-        if (equalsIgnoreCase(name, "targetTemporal") || equalsIgnoreCase(name, "target")) {
-            applyPipelinePreset(config, PipelinePreset::EngineTargetTemporal);
-            return true;
-        }
         if (equalsIgnoreCase(name, "rtxpt")) {
             applyPipelinePreset(config, PipelinePreset::RtxptAnalog);
             return true;
@@ -993,24 +989,12 @@ namespace
             applyPipelinePreset(config, PipelinePreset::GameRestir);
             return true;
         }
-        if (equalsIgnoreCase(name, "gameUltra")) {
-            applyPipelinePreset(config, PipelinePreset::GameCleanestUltra);
-            return true;
-        }
         if (equalsIgnoreCase(name, "gameClean")) {
             applyPipelinePreset(config, PipelinePreset::GameCleanMotion);
             return true;
         }
         if (equalsIgnoreCase(name, "gameSmooth")) {
             applyPipelinePreset(config, PipelinePreset::GameSmoothQuality);
-            return true;
-        }
-        if (equalsIgnoreCase(name, "gamePerformance")) {
-            applyPipelinePreset(config, PipelinePreset::GameHighFps);
-            return true;
-        }
-        if (equalsIgnoreCase(name, "gameCompetitive")) {
-            applyPipelinePreset(config, PipelinePreset::GameCompetitive);
             return true;
         }
         return false;
@@ -1169,14 +1153,6 @@ LabConfig pipelinePresetConfig(PipelinePreset preset)
         config.indirectBounce = IndirectBounceMode::RawPt;
         config.radianceCache = RadianceCacheMode::Nrc;
         break;
-    case PipelinePreset::EngineTargetTemporal:
-        config.directMode = DirectMode::RestirDi;
-        config.directResampling = DirectResamplingMode::Temporal;
-        config.di = RtxdiContext::targetTemporalSettings();
-        config.gi.pathLocalLightSamples = kTargetPathLocalLightSamples;
-        config.indirectBounce = IndirectBounceMode::RawPt;
-        config.radianceCache = RadianceCacheMode::Nrc;
-        break;
     case PipelinePreset::RtxptAnalog:
         config.directMode = DirectMode::StreamingRis;
         config.directResampling = DirectResamplingMode::TemporalAndSpatial;
@@ -1202,11 +1178,8 @@ LabConfig pipelinePresetConfig(PipelinePreset preset)
     case PipelinePreset::GameBalancedNrc:
     case PipelinePreset::GamePureVulkanSharc:
     case PipelinePreset::GameRestir:
-    case PipelinePreset::GameCleanestUltra:
     case PipelinePreset::GameCleanMotion:
-    case PipelinePreset::GameSmoothQuality:
-    case PipelinePreset::GameHighFps:
-    case PipelinePreset::GameCompetitive: {
+    case PipelinePreset::GameSmoothQuality: {
         // Common M9 Game Mode foundation: STBN, full DLSS-RR guides, 1-frame pre-exposure, mirror PSR, ReGIR bias fix
         config.dlssGuides = Dlss::Guides{
             .isSpecularHitDistanceUsed = true,
@@ -1268,19 +1241,6 @@ LabConfig pipelinePresetConfig(PipelinePreset preset)
             config.game.diDecorrelationFactor = 0.5f;
             config.game.dominantLocalLights = 2;
             config.game.isNrcSteadyQuietEnabled = true;
-        } else if (preset == PipelinePreset::GameCleanestUltra) {
-            config.directMode = DirectMode::StreamingRis;
-            config.directResampling = DirectResamplingMode::TemporalAndSpatial;
-            config.di = RtxdiContext::targetRisSettings();
-            config.di.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode::ReGIR_RIS;
-            config.di.localLightSamples.fill(32);
-            config.gi.pathLocalLightSamples = kTargetPathLocalLightSamples;
-            config.indirectBounce = IndirectBounceMode::RawPt;
-            config.radianceCache = RadianceCacheMode::Nrc;
-            config.game.dominantLocalLights = 4;
-            config.game.indirectSplit = GameIndirectSplitMode::AdaptiveTwoSpp;
-            config.game.indirectBounces = 2;
-            config.game.isNrcSteadyQuietEnabled = true;
         } else if (preset == PipelinePreset::GameCleanMotion) {
             // Target 1 (Zero Disables): full-fidelity motion-clean preset with zero compromise levers
             config.directMode = DirectMode::StreamingRis;
@@ -1315,57 +1275,6 @@ LabConfig pipelinePresetConfig(PipelinePreset preset)
             config.game.isFastSecondaryHitEnabled = true;
             config.game.glassMode = GameGlassMode::Fast;
             config.game.preDenoiserSoftClamp = 5.0f;
-        } else if (preset == PipelinePreset::GameHighFps) {
-            // Target 2 Tier 2: stability + high FPS (C1..C8 + SO-8 static Triangle BLAS)
-            config.directMode = DirectMode::StreamingRis;
-            config.directResampling = DirectResamplingMode::TemporalAndSpatial;
-            config.di = RtxdiContext::targetRisSettings();
-            config.di.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode::ReGIR_RIS;
-            config.di.localLightSamples.fill(8);
-            config.gi.pathLocalLightSamples = kTargetPathLocalLightSamples;
-            config.indirectBounce = IndirectBounceMode::RawPt;
-            config.radianceCache = RadianceCacheMode::Nrc;
-            config.game.dominantLocalLights = 2;
-            config.game.indirectSplit = GameIndirectSplitMode::SingleLobe;
-            config.game.indirectBounces = 1;
-            config.game.pathRoughnessFloor = 0.45f;
-            config.game.isNrcSteadyQuietEnabled = true;
-            config.game.isSecondaryDiffuseOnly = true;
-            config.game.emissiveTailMode = GameEmissiveTailMode::FixtureProxy;
-            config.game.maxSpecTraceRoughness = 0.45f;
-            config.game.isEarlyCacheDiffuseEnabled = true;
-            config.game.isFastSecondaryHitEnabled = true;
-            config.game.glassMode = GameGlassMode::Minimal;
-            config.game.preDenoiserSoftClamp = 5.0f;
-            config.game.isStaticTriangleBlasEnabled = true;
-        } else {
-            // Target 2 Tier 3 (Competitive Pure Vulkan): zero CUDA/NRC stalls, SHaRC + C1..C9 + SO-8 + DLSS Balanced
-            config.directMode = DirectMode::StreamingRis;
-            config.directResampling = DirectResamplingMode::TemporalAndSpatial;
-            config.di = RtxdiContext::targetRisSettings();
-            config.di.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode::ReGIR_RIS;
-            config.di.localLightSamples.fill(8);
-            config.gi.pathLocalLightSamples = kTargetPathLocalLightSamples;
-            config.indirectBounce = IndirectBounceMode::RawPt;
-            config.radianceCache = RadianceCacheMode::Sharc;
-            config.sharc.maxQueryBounces = 2;
-            config.sharc.updateLocalLightSamples = 4;
-            config.dlss.quality = Dlss::Quality::Balanced;
-            config.game.dominantLocalLights = 2;
-            config.game.indirectSplit = GameIndirectSplitMode::SingleLobe;
-            config.game.indirectBounces = 1;
-            config.game.pathRoughnessFloor = 0.50f;
-            config.game.isSharcGlossyBounce2Enabled = true;
-            config.game.isSharcAntiLeakEnabled = true;
-            config.game.isSecondaryDiffuseOnly = true;
-            config.game.emissiveTailMode = GameEmissiveTailMode::CullFaint;
-            config.game.maxSpecTraceRoughness = 0.35f;
-            config.game.isEarlyCacheDiffuseEnabled = true;
-            config.game.isFastSecondaryHitEnabled = true;
-            config.game.glassMode = GameGlassMode::Minimal;
-            config.game.preDenoiserSoftClamp = 4.5f;
-            config.game.indirectResolution = GameIndirectResolution::Checkerboard;
-            config.game.isStaticTriangleBlasEnabled = true;
         }
         break;
     }
@@ -1486,9 +1395,8 @@ LabConfigParse parseLabConfig(std::string_view text, const LabConfig& base)
             if (isSet) {
                 if (!applySet(config, key, value)) {
                     return {std::nullopt,
-                            std::format("'{}' is not a set (pipeline=targetRis|targetTemporal|target|rtxpt|rtxdi|rtxgi|"
-                                        "gameBalanced|game|gameSharc|gameRestir|gameUltra|gameClean|gameSmooth|"
-                                        "gamePerformance|gameCompetitive, "
+                            std::format("'{}' is not a set (pipeline=targetRis|rtxpt|rtxdi|rtxgi|"
+                                        "gameBalanced|game|gameSharc|gameRestir|gameClean|gameSmooth, "
                                         "di=shipped|nvidia|converged|reference|fast|medium|unbiased|ultra|tuned, "
                                         "gi=shipped|nvidia|converged|tuned, frame=shipped)",
                                         item)};

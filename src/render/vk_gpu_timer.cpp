@@ -66,7 +66,8 @@ void GpuTimer::begin(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot)
     frame = frameSlot;
     splitScopes[frameSlot].reset();
     cmd.resetQueryPool(*pool, frameSlot * kQueriesPerFrame, kQueriesPerFrame);
-    cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *pool, frameSlot * kQueriesPerFrame);
+    // top-of-pipe avoids stalling frame start behind prior frame submits on the same queue
+    cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eTopOfPipe, *pool, frameSlot * kQueriesPerFrame);
     isWritten[frameSlot] = true;
 }
 

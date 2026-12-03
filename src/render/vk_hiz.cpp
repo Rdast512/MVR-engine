@@ -33,10 +33,9 @@ namespace
     }
 } // namespace
 
-HiZPyramid::HiZPyramid(const Device& device, const VkAllocator& allocator, FrameSync& frameSync,
-                       DescriptorManager& descriptorManager, const ShaderObjects& shaderObjects) :
-    device(device), allocator(allocator), frameSync(frameSync), descriptorManager(descriptorManager),
-    shaderObjects(shaderObjects)
+HiZPyramid::HiZPyramid(const Device& device, const VkAllocator& allocator, DescriptorManager& descriptorManager,
+                       const ShaderObjects& shaderObjects) :
+    device(device), allocator(allocator), descriptorManager(descriptorManager), shaderObjects(shaderObjects)
 {
     checkFormatSupport(device);
     // reverse Z: the farthest depth is the minimum (core/culling.slang farthestDepth)
@@ -75,6 +74,7 @@ void HiZPyramid::recreate(const RenderTargets& targets)
     freeDescriptors();
     destroyVmaImage(allocator.allocator, image, memory);
     isBuilt = false;
+    isLayoutInitialized = false;
 
     depthImage = targets.getDepthImage();
     depthExtent = targets.getExtent();
@@ -85,15 +85,6 @@ void HiZPyramid::recreate(const RenderTargets& targets)
                             "HiZPyramidMemory");
     // recreated only on resize: not a Tracy memory pool
     setDebugName(device.vkdevice, image, "HiZPyramid");
-
-    vk::raii::CommandBuffer& cmd = frameSync.commandBuffers[0];
-    cmd.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-    transitionImageLayout(&cmd, *image, vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral,
-                          {vk::ImageAspectFlagBits::eColor, 0, mipCount, 0, 1}, VK_QUEUE_FAMILY_IGNORED,
-                          VK_QUEUE_FAMILY_IGNORED, vk::PipelineStageFlagBits2::eTopOfPipe,
-                          vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eNone,
-                          vk::AccessFlagBits2::eShaderStorageWrite | vk::AccessFlagBits2::eShaderSampledRead);
-    submitAndWait(cmd, device.graphicsQueue);
 
     const auto pyramidView = [this](uint32_t baseMip, uint32_t levels) {
         return vk::ImageViewCreateInfo{.image = *image,
@@ -138,17 +129,40 @@ void HiZPyramid::recordBuild(const vk::raii::CommandBuffer& cmd, bool isFrozen)
         .image = depthImage,
         .subresourceRange = {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1},
     };
-    // fragment: the Hi-Z debug view samples it in the late raster pass
-    const vk::MemoryBarrier2 previousBuildBarrier{
-        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eFragmentShader,
-        .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-    };
-    cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1,
-                                            .pMemoryBarriers = &previousBuildBarrier,
-                                            .imageMemoryBarrierCount = 1,
-                                            .pImageMemoryBarriers = &depthBarrier});
+    // fragment: the Hi-Z debug view samples it in the late raster pass. On the first build after recreate, transition
+    // the full mip chain from eUndefined -> eGeneral here instead of blocking on a separate submitAndWait
+    if (!isLayoutInitialized) {
+        const std::array initBarriers{
+            depthBarrier,
+            vk::ImageMemoryBarrier2{
+                .srcStageMask = vk::PipelineStageFlagBits2::eNone,
+                .srcAccessMask = vk::AccessFlagBits2::eNone,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite | vk::AccessFlagBits2::eShaderSampledRead,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = *image,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, static_cast<uint32_t>(mipIndices.size()), 0,
+                                     1},
+            },
+        };
+        cmd.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = static_cast<uint32_t>(initBarriers.size()),
+                                                .pImageMemoryBarriers = initBarriers.data()});
+        isLayoutInitialized = true;
+    } else {
+        const vk::MemoryBarrier2 previousBuildBarrier{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eFragmentShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+        };
+        cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1,
+                                                .pMemoryBarriers = &previousBuildBarrier,
+                                                .imageMemoryBarrierCount = 1,
+                                                .pImageMemoryBarriers = &depthBarrier});
+    }
     // the next raster pass expects depth in eShaderReadOnlyOptimal either way
     if (isFrozen) {
         return;

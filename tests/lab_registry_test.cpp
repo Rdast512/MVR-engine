@@ -78,10 +78,10 @@ int main()
          {"di=shipped gi=shipped frame=shipped", "di=nvidia gi=nvidia", "di=converged gi=converged", "di=reference",
           "gi=nvidia frame.indirectMode=nrc", "di=fast", "di=medium", "di=unbiased", "di=ultra",
           "frame.denoiser=off frame.aa=accumulation frame.accumulationFrames=64", "di.temporalOnly=1", "di=tuned gi=tuned",
-          "pipeline=targetRis", "pipeline=targetTemporal", "pipeline=target", "pipeline=rtxpt", "pipeline=rtxdi",
+          "pipeline=targetRis", "pipeline=rtxpt", "pipeline=rtxdi",
           "pipeline=rtxgi", "pipeline=gameBalanced", "pipeline=game", "pipeline=gameSharc", "pipeline=gameRestir",
-          "pipeline=gameUltra", "pipeline=gameClean", "pipeline=gameSmooth", "pipeline=gamePerformance",
-          "pipeline=gameCompetitive", "frame.directMode=off frame.indirectBounce=off frame.radianceCache=off",
+          "pipeline=gameClean", "pipeline=gameSmooth",
+          "frame.directMode=off frame.indirectBounce=off frame.radianceCache=off",
           "frame.radianceCache=sharc", "frame.radianceCache=sharc sharc.capacityShift=20 sharc.debugMode=occupancy"}) {
         const LabConfigParse parse = parseLabConfig(text);
         test::check(parse.config.has_value() && roundTrips(*parse.config),
@@ -109,18 +109,14 @@ int main()
                     "pipeline= applies before di= domain sets");
         const std::array kPresets{
             std::pair{"targetRis", PipelinePreset::EngineTargetRis},
-            std::pair{"targetTemporal", PipelinePreset::EngineTargetTemporal},
             std::pair{"rtxpt", PipelinePreset::RtxptAnalog},
             std::pair{"rtxdi", PipelinePreset::RtxdiAnalog},
             std::pair{"rtxgi", PipelinePreset::RtxgiAnalog},
             std::pair{"gameBalanced", PipelinePreset::GameBalancedNrc},
             std::pair{"gameSharc", PipelinePreset::GamePureVulkanSharc},
             std::pair{"gameRestir", PipelinePreset::GameRestir},
-            std::pair{"gameUltra", PipelinePreset::GameCleanestUltra},
             std::pair{"gameClean", PipelinePreset::GameCleanMotion},
             std::pair{"gameSmooth", PipelinePreset::GameSmoothQuality},
-            std::pair{"gamePerformance", PipelinePreset::GameHighFps},
-            std::pair{"gameCompetitive", PipelinePreset::GameCompetitive},
         };
         for (size_t i = 0; i < kPresets.size(); ++i) {
             const auto& [name, preset] = kPresets[i];
@@ -137,14 +133,14 @@ int main()
             customBase.glass.maxLayers = 8;
             customBase.nrc.trainingIterations = 3;
             customBase.isJitterEnabled = false;
-            customBase.dlssGuides.isSpecularHitDistanceUsed = true;
+            customBase.dlssGuides.isSpecularHitDistanceUsed = false;
             customBase.sharc.maxQueryBounces = 1;
             const LabConfigParse preserved = parseLabConfig("pipeline=rtxpt", customBase);
             test::check(preserved.config && preserved.config->directMode == DirectMode::StreamingRis &&
                             preserved.config->radianceCache == RadianceCacheMode::Sharc &&
-                            preserved.config->glass.maxLayers == 8 &&
-                            preserved.config->nrc.trainingIterations == 3 && !preserved.config->isJitterEnabled &&
-                            preserved.config->dlssGuides.isSpecularHitDistanceUsed &&
+                            preserved.config->glass.maxLayers == 8 && preserved.config->nrc.trainingIterations == 3 &&
+                            !preserved.config->isJitterEnabled &&
+                            !preserved.config->dlssGuides.isSpecularHitDistanceUsed &&
                             preserved.config->sharc.maxQueryBounces == 1,
                         "1.0 pipeline= preserves non-preset base fields, dlssGuides, and sharc settings");
         }
@@ -240,11 +236,9 @@ int main()
         comparisons.push_back(config);
     }
     for (const PipelinePreset preset :
-         {PipelinePreset::EngineTargetRis, PipelinePreset::EngineTargetTemporal, PipelinePreset::RtxptAnalog,
-          PipelinePreset::RtxdiAnalog, PipelinePreset::RtxgiAnalog, PipelinePreset::GameBalancedNrc,
-          PipelinePreset::GamePureVulkanSharc, PipelinePreset::GameRestir, PipelinePreset::GameCleanestUltra,
-          PipelinePreset::GameCleanMotion, PipelinePreset::GameSmoothQuality, PipelinePreset::GameHighFps,
-          PipelinePreset::GameCompetitive}) {
+         {PipelinePreset::EngineTargetRis, PipelinePreset::RtxptAnalog, PipelinePreset::RtxdiAnalog,
+          PipelinePreset::RtxgiAnalog, PipelinePreset::GameBalancedNrc, PipelinePreset::GamePureVulkanSharc,
+          PipelinePreset::GameRestir, PipelinePreset::GameCleanMotion, PipelinePreset::GameSmoothQuality}) {
         comparisons.push_back(pipelinePresetConfig(preset));
     }
     comparisons.emplace_back();
@@ -321,6 +315,16 @@ int main()
         test::check(caseNames.insert(labCase.name).second && labCase.kinds != 0,
                     std::format("case {} is unique and has kinds", labCase.name).c_str());
     }
+    for (const char* name : {"sponza.curtain", "cafe.bar"}) {
+        const LabCase* labCase = findLabCase(name);
+        test::check(labCase != nullptr && labCase->notBuilt == nullptr && labCase->framing == LabFraming::Pose,
+                    std::format("user test scene {} is built and framed by pose", name).c_str());
+    }
+    test::check(checkPoses(CheckScene::Sponza).size() == 3 &&
+                    std::string_view(checkPoses(CheckScene::Sponza)[2].name) == "curtain" &&
+                    checkPoses(CheckScene::BistroCafe).size() == 3 &&
+                    std::string_view(checkPoses(CheckScene::BistroCafe)[2].name) == "cafe bar",
+                "checkPoses exposes sponza curtain and bistro cafe bar");
     const std::vector<std::string> planNames = allPlanNames();
     test::check(planNames.size() > kBuiltInPlanNames.size(), "discovered .lab plan files under tests/lab");
     for (const std::string& name : planNames) {

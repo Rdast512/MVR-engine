@@ -77,7 +77,6 @@ void createBuffer(vk::DeviceSize size, vk::BufferUsageFlags2 usage, vk::MemoryPr
                   vk::DeviceSize minAlignment)
 {
     ZoneScopedN("createBuffer");
-    logInfo("createBuffer() started", "Utils");
 
     // maintenance5: usage lives in BufferUsageFlags2CreateInfo
     const vk::BufferUsageFlags2CreateInfo usage2{.usage = usage};
@@ -230,25 +229,35 @@ void destroyCounterReadback(VmaAllocator allocator, CounterReadback& target)
 void recordCounterReset(const vk::raii::CommandBuffer& cmd, const CounterReadback& target)
 {
     cmd.fillMemoryKHR({.address = target.address, .size = target.size}, kBoundStorageAddress, 0);
-    const vk::MemoryBarrier2 resetBarrier{
+    const vk::BufferMemoryBarrier2 resetBarrier{
         .srcStageMask = vk::PipelineStageFlagBits2::eClear,
         .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
         .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
         .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = *target.counters,
+        .offset = 0,
+        .size = vk::WholeSize,
     };
-    cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &resetBarrier});
+    cmd.pipelineBarrier2(vk::DependencyInfo{.bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &resetBarrier});
 }
 
 void recordCounterReadback(const vk::raii::CommandBuffer& cmd, const CounterReadback& target,
                            vk::PipelineStageFlags2 writerStages)
 {
-    const vk::MemoryBarrier2 copyBarrier{
+    const vk::BufferMemoryBarrier2 copyBarrier{
         .srcStageMask = writerStages,
         .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
         .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
         .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = *target.counters,
+        .offset = 0,
+        .size = vk::WholeSize,
     };
-    cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &copyBarrier});
+    cmd.pipelineBarrier2(vk::DependencyInfo{.bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &copyBarrier});
     const vk::DeviceMemoryCopyKHR region{
         .srcRange = {.address = target.address, .size = target.size},
         .srcFlags = kBoundStorageAddress,
@@ -257,13 +266,18 @@ void recordCounterReadback(const vk::raii::CommandBuffer& cmd, const CounterRead
     };
     cmd.copyMemoryKHR(vk::CopyDeviceMemoryInfoKHR{.regionCount = 1, .pRegions = &region});
     // a fence wait alone does not make device writes visible to the host
-    const vk::MemoryBarrier2 hostBarrier{
+    const vk::BufferMemoryBarrier2 hostBarrier{
         .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
         .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
         .dstStageMask = vk::PipelineStageFlagBits2::eHost,
         .dstAccessMask = vk::AccessFlagBits2::eHostRead,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = *target.readback.buffer,
+        .offset = 0,
+        .size = vk::WholeSize,
     };
-    cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &hostBarrier});
+    cmd.pipelineBarrier2(vk::DependencyInfo{.bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &hostBarrier});
 }
 
 vk::Format findSupportedFormat(const vk::raii::PhysicalDevice& physicalDevice, std::span<const vk::Format> candidates,

@@ -14,14 +14,15 @@ namespace
     constexpr vk::DeviceSize kHistogramBytes = kExposureHistogramBins * sizeof(uint64_t);
 
     // compute writes -> the next pass's reads and writes
-    void postComputeBarrier(const vk::raii::CommandBuffer& cmd)
+    void postComputeBarrier(const vk::raii::CommandBuffer& cmd, vk::AccessFlags2 dstAccessMask,
+                            vk::PipelineStageFlags2 srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                            vk::AccessFlags2 srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite)
     {
         const vk::MemoryBarrier2 barrier{
-            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .srcStageMask = srcStageMask,
+            .srcAccessMask = srcAccessMask,
             .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead |
-                vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstAccessMask = dstAccessMask,
         };
         cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
     }
@@ -76,36 +77,36 @@ void PostProcess::record(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot,
     const vk::PushDataInfoEXT exposurePushInfo{.offset = 0,
                                                .data = {.address = &exposurePush, .size = sizeof(exposurePush)}};
 
+    vk::PipelineStageFlags2 entrySrcStages = vk::PipelineStageFlagBits2::eComputeShader;
+    vk::AccessFlags2 entrySrcAccess = vk::AccessFlagBits2::eShaderStorageWrite;
     if (!isHistogramZeroed) {
         cmd.fillMemoryKHR({.address = histogramAddress, .size = kHistogramBytes}, kBoundStorageAddress, 0);
-        const vk::MemoryBarrier2 fillBarrier{
-            .srcStageMask = vk::PipelineStageFlagBits2::eClear,
-            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite,
-        };
-        cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &fillBarrier});
+        entrySrcStages |= vk::PipelineStageFlagBits2::eClear;
+        entrySrcAccess |= vk::AccessFlagBits2::eTransferWrite;
         isHistogramZeroed = true;
     }
-    // the input's writes and the last exposure pass's histogram clear -> the histogram
-    postComputeBarrier(cmd);
+    // the input's writes and any initial histogram clear -> exposureHistogram
+    postComputeBarrier(cmd,
+                       vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead |
+                           vk::AccessFlagBits2::eShaderStorageWrite,
+                       entrySrcStages, entrySrcAccess);
     ShaderObjects::bindComputeShader(cmd, shaderObjects.frameShaders.exposureHistogram);
     cmd.pushDataEXT(exposurePushInfo);
     cmd.dispatch(postGroupCount(displayExtent.width, kPostHistogramTile), postGroupCount(displayExtent.height, kPostHistogramTile),
                  1);
-    postComputeBarrier(cmd);
+    postComputeBarrier(cmd, vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite);
     ShaderObjects::bindComputeShader(cmd, shaderObjects.frameShaders.exposureAdapt);
     cmd.pushDataEXT(exposurePushInfo);
     cmd.dispatch(1, 1, 1);
-    postComputeBarrier(cmd);
+    // postMain reads only exposureStorage, not readbacks; overlap the scoped readback copy with tonemapping
+    recordCounterReadback(cmd, readbacks[frameSlot]);
+    isReadbackPending[frameSlot] = true;
+    postComputeBarrier(cmd, vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead);
 
     const PostPushData postPush{.frameRoot = frameRoot, .input = input, .pad0 = 0};
     ShaderObjects::bindComputeShader(cmd, shaderObjects.frameShaders.post);
     cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &postPush, .size = sizeof(postPush)}});
     cmd.dispatch(postGroupCount(displayExtent.width, kPostTonemapTile), postGroupCount(displayExtent.height, kPostTonemapTile), 1);
-
-    recordCounterReadback(cmd, readbacks[frameSlot]);
-    isReadbackPending[frameSlot] = true;
 }
 
 void PostProcess::readBack(uint32_t frameSlot)

@@ -35,9 +35,11 @@ public:
     [[nodiscard]] OneTimeCommands computeCommands();
     [[nodiscard]] std::span<vk::raii::CommandBuffer> raySegments(uint32_t frameSlot);
 
-    // Acquire: one per frame-in-flight. Present signal: one per swapchain image.
+    // Acquire: one per frame-in-flight. Present signal & fence: one per swapchain image.
     std::vector<vk::raii::Semaphore> presentCompleteSemaphore;
     std::vector<vk::raii::Semaphore> renderFinishedSemaphore;
+    std::vector<vk::raii::Fence> presentFences;
+    std::vector<bool> presentFencePending;
     std::vector<vk::raii::Fence> inFlightFences;
     // async compute work of the frame slots signals frame numbers; not recreated with the swapchain
     vk::raii::Semaphore computeTimeline = nullptr;

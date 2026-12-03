@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <span>
 #include <string_view>
 
 // the sunlit Sponza courtyard view of the GI check, the temporal checks and ENGINE_BENCH_POSE=courtyard; the gallery
@@ -35,16 +36,19 @@ struct CheckPose
     glm::vec3 target;
 };
 
-inline constexpr std::array<CheckPose, 2> kSponzaCheckPoses = {{
+inline constexpr std::array<CheckPose, 3> kSponzaCheckPoses = {{
     {"gallery (startup)", true, {}, {}},
     {"courtyard", false, kCourtyardPose.position, kCourtyardPose.target},
+    // backlit ground-floor blue curtain hem & ivy column next to dark occluded cloister wall
+    {"curtain", false, {-2.55f, 1.50f, 3.10f}, {-5.35f, 1.00f, 1.25f}},
 }};
 // the room spans x -12.3..1.5, z 0.9..16.1, floor y 0.4, ceiling ~3.7; ceiling lamps at x -3..-7, wall lights on the
 // x -10.5 and z 14 walls. Tables: across the room toward the bar; dining: the back room's tables, wall lights and
-// frosted windows
-inline constexpr std::array<CheckPose, 2> kBistroCafeCheckPoses = {{
+// frosted windows; cafe bar: elevated corner overlooking the curved metal bar counter, pendant lamps and stools
+inline constexpr std::array<CheckPose, 3> kBistroCafeCheckPoses = {{
     {"cafe tables", false, {-0.5f, 1.7f, 9.0f}, {-10.5f, 1.2f, 8.0f}},
     {"cafe dining", false, {-5.5f, 1.7f, 8.0f}, {-7.0f, 1.0f, 15.5f}},
+    {"cafe bar", false, {-7.15f, 3.30f, 10.65f}, {-2.1f, 1.25f, 9.05f}},
 }};
 
 // the café's big street windows face +z at z 13.6..16.1 (normal (-0.37, 0, 0.93)); the bar shelf's bottles stand at
@@ -68,7 +72,7 @@ inline constexpr float kBistroGlassSunElevationDegrees = 35.0f;
     return scene == "bistro" ? CheckScene::Bistro : CheckScene::Sponza;
 }
 
-[[nodiscard]] inline const std::array<CheckPose, 2>& checkPoses(CheckScene scene)
+[[nodiscard]] inline std::span<const CheckPose> checkPoses(CheckScene scene)
 {
     switch (scene) {
     case CheckScene::BistroCafe:

@@ -173,6 +173,15 @@ void NrcCache::resetHealth() noexcept
 void NrcCache::prepareFrame(uint32_t frameSlot, const BoundingBox& sceneBounds, bool isPaused, bool isSceneChanged,
                             uint32_t maxIdleTrainingFrames, bool isHardCut)
 {
+    ++prepareEpoch;
+    std::erase_if(retiredDebugResolves, [this](RetiredDebugResolve& retired) {
+        if (prepareEpoch < retired.retireAtEpoch) {
+            return false;
+        }
+        retired.view = nullptr;
+        destroyVmaImage(allocator.allocator, retired.image, retired.memory);
+        return true;
+    });
     if (isPaused) {
         wasPaused = true;
         isTrainingFrame = false;
@@ -207,7 +216,16 @@ void NrcCache::prepareFrame(uint32_t frameSlot, const BoundingBox& sceneBounds, 
         if (isDebugResolveActive() &&
             (!*debugResolveImage || debugResolveExtent.width != contextSettings.frameDimensions.x ||
              debugResolveExtent.height != contextSettings.frameDimensions.y)) {
-            device.vkdevice.waitIdle();
+            if (*debugResolveImage) {
+                retiredDebugResolves.push_back(RetiredDebugResolve{
+                    .view = std::move(debugResolveView),
+                    .image = std::move(debugResolveImage),
+                    .memory = std::exchange(debugResolveMemory, nullptr),
+                    .retireAtEpoch = prepareEpoch + MAX_FRAMES_IN_FLIGHT,
+                });
+                debugResolveExtent = {};
+                isDebugResolveInitialized = false;
+            }
             ensureDebugResolveTarget();
         }
     }
@@ -429,6 +447,11 @@ void NrcCache::destroyDebugResolveTarget()
     destroyVmaImage(allocator.allocator, debugResolveImage, debugResolveMemory);
     debugResolveExtent = {};
     isDebugResolveInitialized = false;
+    for (RetiredDebugResolve& retired : retiredDebugResolves) {
+        retired.view = nullptr;
+        destroyVmaImage(allocator.allocator, retired.image, retired.memory);
+    }
+    retiredDebugResolves.clear();
 }
 
 nrc::FrameSettings NrcCache::frameSettings() const

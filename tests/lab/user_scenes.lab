@@ -1,0 +1,10 @@
+# User regression scenes: Sponza backlit curtain / dark cloister slit and Bistro elevated bar counter
+base    pipeline=targetRis
+seeds   2
+cases   sponza.curtain cafe.bar
+views   Lit "Indirect radiance"
+kinds   stability diBias giBias screenEdge motion
+sets    pipeline=rtxpt
+sets    pipeline=gameBalanced
+sets    pipeline=gameClean
+sets    pipeline=gameSmooth

@@ -236,7 +236,8 @@ void SharcCache::recordUpdate(const vk::raii::CommandBuffer& cmd, uint32_t frame
     ZoneScopedN("SharcCache::recordUpdate");
 
     // rayStartBarrier (vk_renderer.cpp) already orders previous frame's compute work before this frame's compute
-    // dispatches; only vkCmdFillBuffer (eClear) needs an explicit compute -> transfer-write barrier when clearing
+    // dispatches; only vkCmdFillBuffer (eClear) needs an explicit compute -> transfer-write barrier when clearing.
+    // Merge the counter zero-fill into the same clear/barrier block when clearing the cache.
     if (isClearPending) {
         const vk::MemoryBarrier2 preClearBarrier{
             .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
@@ -248,6 +249,8 @@ void SharcCache::recordUpdate(const vk::raii::CommandBuffer& cmd, uint32_t frame
         cmd.fillBuffer(*activeBuffers.hashEntries.buffer, 0, vk::WholeSize, 0);
         cmd.fillBuffer(*activeBuffers.accumulation.buffer, 0, vk::WholeSize, 0);
         cmd.fillBuffer(*activeBuffers.resolved.buffer, 0, vk::WholeSize, 0);
+        cmd.fillMemoryKHR({.address = counters[frameSlot].address, .size = counters[frameSlot].size},
+                          kBoundStorageAddress, 0);
         isClearPending = false;
         const vk::MemoryBarrier2 clearBarrier{
             .srcStageMask = vk::PipelineStageFlagBits2::eClear,
@@ -256,10 +259,10 @@ void SharcCache::recordUpdate(const vk::raii::CommandBuffer& cmd, uint32_t frame
             .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite,
         };
         cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &clearBarrier});
+    } else {
+        // Per-slot counters (host-waited by slot fence); resetBarrier only waits on eClear, never stalling DirectLight
+        recordCounterReset(cmd, counters[frameSlot]);
     }
-
-    // Per-slot counters (host-waited by slot fence); resetBarrier only waits on eClear, never stalling DirectLight
-    recordCounterReset(cmd, counters[frameSlot]);
 
     // M9F.4 C-M84-6: sharc_resolve clears accumulationBuffer in place; skip update when resolve is disabled to avoid
     // unbounded u32 accumulation wrap

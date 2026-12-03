@@ -18,6 +18,15 @@ import raytracing.trace;
 
 [[vk::push_constant]] ConstantBuffer<ResolvePushData> push;
 
+float3 reflectDisplacement(float3 disp, float3 bounceNormals[2], uint bounceCount)
+{
+    if (bounceCount == 2u)
+    {
+        disp = disp - 2.0 * dot(disp, bounceNormals[1]) * bounceNormals[1];
+    }
+    return disp - 2.0 * dot(disp, bounceNormals[0]) * bounceNormals[0];
+}
+
 [shader("compute")]
 [numthreads(kMaterialTileSize, kMaterialTileSize, 1)]
 void psrMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
@@ -27,12 +36,6 @@ void psrMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
     const uint tile = bdaPtr<uint>(push.tileList)[groupId.x];
     const uint2 pixel = uint2(tile & 0xffffu, tile >> 16) * kMaterialTileSize + threadId.xy;
     const bool inBounds = all(pixel < targets.renderSize);
-    const bool hasOutputs = targets.reflectionMotionVectorsStorage != kNoneIndex ||
-                            targets.specularHitDistanceStorage != kNoneIndex;
-    if (!hasOutputs)
-    {
-        return;
-    }
 
     uint4 packed = uint4(0u, 0u, 0u, 0u);
     bool isMirror = false;
@@ -168,15 +171,18 @@ void psrMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
 
     float2 reflMv = float2(0.0, 0.0);
     float virtualDepthDelta = 0.0;
+    const float3 virtualCur = hitReflected ? (primaryPos - viewDir * totalDist) : float3(0.0, 0.0, 0.0);
+    const float4 curClip = hitReflected ? mul(camera.viewProj, float4(virtualCur, 1.0))
+                                        : mul(camera.viewProj, float4(-viewDir, 0.0));
     if (hasHistory(root))
     {
         const float2 targetSize = float2(targets.renderSize);
         if (hitReflected)
         {
-            // Virtual-image reflection reprojection: place reflected hit at totalDist along -viewDir
-            const float3 virtualCur = primaryPos - viewDir * totalDist;
-            const float3 virtualPrev = virtualCur + (lastHitPrevPos - lastHitWorldPos);
-            const float4 curClip = mul(camera.viewProj, float4(virtualCur, 1.0));
+            // Virtual-image reflection reprojection: place reflected hit at totalDist along -viewDir and reflect
+            // the object's displacement across the mirror plane(s) into virtual-image space
+            const float3 virtualPrev =
+                virtualCur + reflectDisplacement(lastHitPrevPos - lastHitWorldPos, bounceNormals, mirrorBounceCount);
             const float4 prevClip = mul(camera.prevViewProj, float4(virtualPrev, 1.0));
             if (curClip.w > 0.0 && prevClip.w > 0.0)
             {
@@ -187,7 +193,6 @@ void psrMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
         else
         {
             // Sky reflection: virtual image of a point at infinity lies along -viewDir (w = 0)
-            const float4 curClip = mul(camera.viewProj, float4(-viewDir, 0.0));
             const float4 prevClip = mul(camera.prevViewProj, float4(-viewDir, 0.0));
             if (curClip.w > 0.0 && prevClip.w > 0.0)
             {
@@ -220,13 +225,74 @@ void psrMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
         const float dlssRoughness = (root.frameFlags & kFrameFlagSquareDlssRoughness) != 0
             ? hitRoughness * hitRoughness
             : hitRoughness;
+        const float3 virtDiff = saturate(hitDiffuseAlbedo * mirrorReflectance);
+        float3 virtSpec = saturate(hitSpecAlbedo * mirrorReflectance);
+        if (dot(virtDiff + virtSpec, float3(1.0 / 3.0)) < 1.0e-4)
+        {
+            virtSpec = max(virtSpec, float3(1.0e-4, 1.0e-4, 1.0e-4));
+        }
         storageTex2D<float4, kImageFormatRgba16f>(targets.current.storage[kGuideNormalRoughness])[pixel] =
             float4(dlssNormal, dlssRoughness);
         storageTex2D<float4, kImageFormatRgba8>(targets.current.storage[kGuideDiffuseAlbedo])[pixel] =
-            float4(saturate(hitDiffuseAlbedo * mirrorReflectance), hitAo);
-        storageTex2D<float4, kImageFormatRgba8>(targets.current.storage[kGuideSpecAlbedo])[pixel] =
-            float4(saturate(hitSpecAlbedo * mirrorReflectance), 1.0);
+            float4(virtDiff, hitAo);
+        storageTex2D<float3, kImageFormatR11g11b10f>(targets.current.storage[kGuideSpecAlbedo])[pixel] = virtSpec;
         storageTex2D<float4, kImageFormatRgba16f>(targets.current.storage[kGuideMotion])[pixel] =
             float4(reflMv, virtualDepthDelta, 0.0);
+        if (targets.dlssDepthStorage != kNoneIndex && curClip.w > 0.0)
+        {
+            storageTex2D<float, kImageFormatR32f>(targets.dlssDepthStorage)[pixel] =
+                clamp(curClip.z / curClip.w, 0.0, 1.0);
+        }
+        if (targets.disocclusionMaskStorage != kNoneIndex)
+        {
+            float reflDisocc = 0.0;
+            if (!hasHistory(root))
+            {
+                reflDisocc = 1.0;
+            }
+            else
+            {
+                const float2 prevPos = float2(pixel) + reflMv;
+                const int2 maxPixel = int2(targets.renderSize) - 1;
+                const int2 basePixel = int2(floor(prevPos));
+                if (any(basePixel < -1) || any(basePixel > maxPixel))
+                {
+                    reflDisocc = 1.0;
+                }
+                else
+                {
+                    const Texture2D prevNormRough = tex2D(targets.previous.sampled[kGuideNormalRoughness]);
+                    const int2 nearestTap = clamp(int2(round(prevPos)), int2(0, 0), maxPixel);
+                    const float4 nrNearest = prevNormRough.Load(int3(nearestTap, 0));
+                    bool matched =
+                        dot(nrNearest.xyz, dlssNormal) >= 0.7 && abs(nrNearest.w - dlssRoughness) <= 0.25;
+                    if (!matched)
+                    {
+                        [unroll]
+                        for (int dy = 0; dy <= 1; ++dy)
+                        {
+                            [unroll]
+                            for (int dx = 0; dx <= 1; ++dx)
+                            {
+                                const int2 tap = clamp(basePixel + int2(dx, dy), int2(0, 0), maxPixel);
+                                const float4 nrTap = prevNormRough.Load(int3(tap, 0));
+                                if (dot(nrTap.xyz, dlssNormal) >= 0.7 && abs(nrTap.w - dlssRoughness) <= 0.25)
+                                {
+                                    matched = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!matched)
+                    {
+                        reflDisocc = 1.0;
+                    }
+                }
+            }
+            if (reflDisocc > 0.0)
+            {
+                storageTex2D<float, kImageFormatR16f>(targets.disocclusionMaskStorage)[pixel] = 1.0;
+            }
+        }
     }
 }

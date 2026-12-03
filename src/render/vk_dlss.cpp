@@ -324,8 +324,9 @@ void Dlss::evaluate(const vk::raii::CommandBuffer& cmd, const Frame& frame) cons
     eval.pInDiffuseHitDistance = useDiffuseHitDistance ? &diffuseHitDistance : nullptr;
     eval.pInMotionVectorsReflections = useReflectionMvs ? &reflectionMvs : nullptr;
     eval.pInDisocclusionMask = useDisocclusionMask ? &disocclusionMask : nullptr;
-    // keep the post exposure feedback outside ray reconstruction
+    // keep the post exposure feedback outside ray reconstruction; post.slang applies ACES
     eval.pInExposureTexture = nullptr;
+    eval.InToneMapperType = NVSDK_NGX_TONEMAPPER_ACES;
     eval.InPreExposure = debug.preExposure != 1.0f ? debug.preExposure : frame.preExposure;
     // same sign as the raster offset: measured, the opposite sign shimmers ~20x more on a still camera
     const float jitterSign = debug.isJitterInverted ? -1.0f : 1.0f;

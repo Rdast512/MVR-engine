@@ -150,18 +150,14 @@ namespace
         "None",
         "Shipped",
         "Engine Target (RIS)",
-        "Engine Target (Temporal)",
         "RTXPT Analog",
         "RTXDI Analog",
         "RTXGI Analog",
         "Game: Balanced (NRC)",
         "Game: Pure Vulkan (SHaRC)",
         "Game: ReSTIR (DI + GI)",
-        "Game: Cleanest Ultra",
         "Game: Clean Motion (Full)",
         "Game: Smooth Quality",
-        "Game: High FPS",
-        "Game: Competitive (Pure Vulkan)",
         "NVIDIA Fast",
         "NVIDIA Medium",
         "NVIDIA Unbiased",
@@ -237,9 +233,6 @@ void SettingsWindow::drawCompareWith()
     case CompareEntry::EngineTargetRis:
         comparison = pipelinePresetConfig(PipelinePreset::EngineTargetRis);
         break;
-    case CompareEntry::EngineTargetTemporal:
-        comparison = pipelinePresetConfig(PipelinePreset::EngineTargetTemporal);
-        break;
     case CompareEntry::RtxptAnalog:
         comparison = pipelinePresetConfig(PipelinePreset::RtxptAnalog);
         break;
@@ -258,20 +251,11 @@ void SettingsWindow::drawCompareWith()
     case CompareEntry::GameRestir:
         comparison = pipelinePresetConfig(PipelinePreset::GameRestir);
         break;
-    case CompareEntry::GameCleanestUltra:
-        comparison = pipelinePresetConfig(PipelinePreset::GameCleanestUltra);
-        break;
     case CompareEntry::GameCleanMotion:
         comparison = pipelinePresetConfig(PipelinePreset::GameCleanMotion);
         break;
     case CompareEntry::GameSmoothQuality:
         comparison = pipelinePresetConfig(PipelinePreset::GameSmoothQuality);
-        break;
-    case CompareEntry::GameHighFps:
-        comparison = pipelinePresetConfig(PipelinePreset::GameHighFps);
-        break;
-    case CompareEntry::GameCompetitive:
-        comparison = pipelinePresetConfig(PipelinePreset::GameCompetitive);
         break;
     case CompareEntry::NvidiaFast:
         comparison = nvidiaConfig(Preset::Fast);
@@ -313,11 +297,9 @@ PipelinePreset SettingsWindow::currentPipelinePreset() const
 {
     const LabConfig current = captureLabConfig(renderer, camera);
     for (const PipelinePreset preset :
-         {PipelinePreset::EngineTargetRis, PipelinePreset::EngineTargetTemporal, PipelinePreset::RtxptAnalog,
-          PipelinePreset::RtxdiAnalog, PipelinePreset::RtxgiAnalog, PipelinePreset::GameBalancedNrc,
-          PipelinePreset::GamePureVulkanSharc, PipelinePreset::GameRestir, PipelinePreset::GameCleanestUltra,
-          PipelinePreset::GameCleanMotion, PipelinePreset::GameSmoothQuality, PipelinePreset::GameHighFps,
-          PipelinePreset::GameCompetitive}) {
+         {PipelinePreset::EngineTargetRis, PipelinePreset::RtxptAnalog, PipelinePreset::RtxdiAnalog,
+          PipelinePreset::RtxgiAnalog, PipelinePreset::GameBalancedNrc, PipelinePreset::GamePureVulkanSharc,
+          PipelinePreset::GameRestir, PipelinePreset::GameCleanMotion, PipelinePreset::GameSmoothQuality}) {
         const LabConfig target = pipelinePresetConfig(preset);
         const bool isGamePreset = isGameModePreset(preset);
         if (current.directMode == target.directMode && current.directResampling == target.directResampling &&

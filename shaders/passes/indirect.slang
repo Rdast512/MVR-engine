@@ -165,9 +165,10 @@ NrcContext nrcQueryContext(GpuFrameRoot root, uint2 pixel)
 }
 
 // M9.2 / M9F.3 virtual-image reflection motion vector (render pixels from current to previous frame),
-// accounting for moving reflected instances via hitPrevPos - hitWorldPos.
+// reflecting the moving hit's displacement across the primary normal into virtual-image space.
 float2 computeReflectionMotionVector(GpuFrameRoot root, GpuCameraData camera, float2 targetSize, float3 primaryPos,
-                                     float3 viewDir, bool isHit, float hitT, float3 hitWorldPos, float3 hitPrevPos)
+                                     float3 primaryNormal, float3 viewDir, bool isHit, float hitT, float3 hitWorldPos,
+                                     float3 hitPrevPos)
 {
     if (!hasHistory(root))
     {
@@ -176,7 +177,9 @@ float2 computeReflectionMotionVector(GpuFrameRoot root, GpuCameraData camera, fl
     if (isHit)
     {
         const float3 virtualCur = primaryPos - viewDir * hitT;
-        const float3 virtualPrev = virtualCur + (hitPrevPos - hitWorldPos);
+        const float3 disp = hitPrevPos - hitWorldPos;
+        const float3 reflectedDisp = disp - 2.0 * dot(disp, primaryNormal) * primaryNormal;
+        const float3 virtualPrev = virtualCur + reflectedDisp;
         const float4 curClip = mul(camera.viewProj, float4(virtualCur, 1.0));
         const float4 prevClip = mul(camera.prevViewProj, float4(virtualPrev, 1.0));
         if (curClip.w > 0.0 && prevClip.w > 0.0)
@@ -816,8 +819,8 @@ void indirectMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
                 if (writeReflMv && !hasReflMotion && primary.roughness <= 0.35)
                 {
                     reflMotion = computeReflectionMotionVector(root, camera, targetSize, primary.position,
-                                                               primary.viewDir, res.isHit, res.hitT, res.x2Position,
-                                                               res.x2PrevPosition);
+                                                               primary.normal, primary.viewDir, res.isHit, res.hitT,
+                                                               res.x2Position, res.x2PrevPosition);
                     hasReflMotion = true;
                 }
             }
@@ -892,14 +895,17 @@ void indirectMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
 
     if (gRtxdiBridge.specularHitDistanceStorage != kNoneIndex)
     {
-        storageTex2D<float, kImageFormatR16f>(gRtxdiBridge.specularHitDistanceStorage)[pixel] = specularHitDistance;
+        storageTex2D<float, kImageFormatR16f>(gRtxdiBridge.specularHitDistanceStorage)[pixel] =
+            isfinite(specularHitDistance) ? clamp(specularHitDistance, 0.0, 65504.0) : 0.0;
     }
     if (targets.diffuseHitDistanceStorage != kNoneIndex)
     {
-        storageTex2D<float, kImageFormatR16f>(targets.diffuseHitDistanceStorage)[pixel] = diffuseHitDistance;
+        storageTex2D<float, kImageFormatR16f>(targets.diffuseHitDistanceStorage)[pixel] =
+            isfinite(diffuseHitDistance) ? clamp(diffuseHitDistance, 0.0, 65504.0) : 0.0;
     }
     if (writeReflMv)
     {
-        storageTex2D<float2, kImageFormatRg16f>(targets.reflectionMotionVectorsStorage)[pixel] = reflMotion;
+        const float2 safeReflMv = all(isfinite(reflMotion)) ? reflMotion : float2(0.0, 0.0);
+        storageTex2D<float2, kImageFormatRg16f>(targets.reflectionMotionVectorsStorage)[pixel] = safeReflMv;
     }
 }

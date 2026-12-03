@@ -574,6 +574,9 @@ namespace
             LAYOUT_FIELD(GpuTargets, disocclusionMaskStorage),
             LAYOUT_FIELD(GpuTargets, diStagnancyStorage),
             LAYOUT_FIELD(GpuTargets, diStagnancyPrevious),
+            LAYOUT_FIELD(GpuTargets, dlssDepthStorage),
+            LAYOUT_FIELD(GpuTargets, specularHitDistanceScratch),
+            LAYOUT_FIELD(GpuTargets, diffuseHitDistanceScratch),
         }},
         {"GpuExposureReadback", sizeof(GpuExposureReadback), {
             LAYOUT_FIELD(GpuExposureReadback, exposure),

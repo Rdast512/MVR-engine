@@ -108,7 +108,7 @@ uint32_t DescriptorManager::writeImageDescriptor(const vk::ImageViewCreateInfo& 
 
     const uint32_t heapIndex = static_cast<uint32_t>(currentResOffset / imageDescriptorSize);
 
-    logInfo(std::format("Descriptor heap image write: type={} offset={} size={} align={} index={} nextOffset={}",
+    logDebug(std::format("Descriptor heap image write: type={} offset={} size={} align={} index={} nextOffset={}",
                          vk::to_string(type), currentResOffset, imageDescriptorSize, imageDescriptorAlignment,
                          heapIndex, textureDescriptorOffset),
              "DescriptorHeap");

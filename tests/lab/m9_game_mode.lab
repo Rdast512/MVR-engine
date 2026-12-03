@@ -9,4 +9,3 @@ sets    pipeline=rtxdi
 sets    pipeline=gameBalanced
 sets    pipeline=gameSharc
 sets    pipeline=gameRestir
-sets    pipeline=gameUltra

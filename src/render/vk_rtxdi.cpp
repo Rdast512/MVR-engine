@@ -627,21 +627,6 @@ RtxdiContext::Settings RtxdiContext::targetRisSettings()
     return s;
 }
 
-RtxdiContext::Settings RtxdiContext::targetTemporalSettings()
-{
-    Settings s = nvidiaSettings();
-    s.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode::Power_RIS;
-    s.localLightSamples.fill(8);
-    s.infiniteLightSamples = 1;
-    s.brdfSamples = 0;
-    s.maxHistoryLength = 6;
-    s.temporalBiasCorrection = ReSTIRDI_TemporalBiasCorrectionMode::Basic;
-    s.areInfiniteLightsShadedExactly = true;
-    s.areLightTilesPerPixel = true;
-    s.isFinalVisibilityReused = false;
-    return s;
-}
-
 RtxdiContext::Settings RtxdiContext::analogUniformRisSettings()
 {
     // Matches RTXPT IntroSample (IntroRTXDIBridge.hlsli:76-96) and RTXGI IndirectDiffuse (Pathtracer.hlsl:35)
@@ -1148,7 +1133,6 @@ void RtxdiContext::recordLightPreparation(const vk::raii::CommandBuffer& cmd, ui
         ShaderObjects::bindComputeShader(cmd, shaderObjects.frameShaders.rtxdiPresample);
         cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &push, .size = sizeof(push)}});
         cmd.dispatch(divideRoundUp(tiles.tileSize, kPresampleGroupSize), tiles.tileCount, 1);
-        cmd.pipelineBarrier2(passDependency);
     }
     if (importanceSampling->IsReGIREnabled()) {
         // M9F N1: deterministic workgroup partial sums overwrite every slot in place (zero fillBuffer, zero atomics)

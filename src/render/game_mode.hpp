@@ -206,9 +206,9 @@ struct GameModeSettings
     GameDiDecorrelationMode diDecorrelation = GameDiDecorrelationMode::Off;
     float diDecorrelationFactor = 0.5f;
     // M9.2: 1-frame-lagged auto-exposure fed into combine & DLSS-RR InPreExposure (C-H2-1)
-    bool isPreExposureEnabled = false;
+    bool isPreExposureEnabled = true;
     // M9.2: Wave-early-out mirror Primary Surface Replacement (PSR) for reflection motion vectors & hit distance
-    bool isPsrEnabled = false;
+    bool isPsrEnabled = true;
     float psrRoughnessThreshold = 0.04f;
     // M9.3 / M9F.1: World-space cascade deterministic top-K physical light fixtures (0 = off, 1..4)
     uint32_t dominantLocalLights = 0;
