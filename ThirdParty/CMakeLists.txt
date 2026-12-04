@@ -287,7 +287,14 @@ engine_fetch_declare(omm
         SOURCE_SUBDIR skip-add-subdirectory
 )
 
-set(_tp_rtx_names rtxdi sharc omm)
+set(_tp_rtx_names rtxdi sharc omm nrd)
+
+# NRD (NVIDIA Real-Time Denoisers v4.17.3, RELAX SPIR-V)
+engine_fetch_declare(nrd
+        GIT_REPOSITORY https://github.com/NVIDIA-RTX/NRD.git
+        GIT_TAG 792eff196afdd350fd9c3f862119017ccb438a0e # v4.17.3
+        SOURCE_SUBDIR skip-add-subdirectory
+)
 
 # 19. bcdec: header-only BC decoder for the OMM bake's BC7 alpha; its CMake builds only a test
 engine_fetch_declare(bcdec
@@ -423,6 +430,51 @@ set_target_properties(omm-lib PROPERTIES
         ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
 )
 add_library(ThirdParty::omm ALIAS omm-lib)
+
+# --- NRD (RELAX SPIR-V denoiser) ---
+block()
+        set(BUILD_SHARED_LIBS OFF)
+        set(BUILD_STATIC_LIBS ON)
+        set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+        set(NRD_STATIC_LIBRARY ON CACHE BOOL "" FORCE)
+        set(NRD_NRI OFF CACHE BOOL "" FORCE)
+        set(NRD_EMBEDS_DXIL_SHADERS OFF CACHE BOOL "" FORCE)
+        set(NRD_EMBEDS_DXBC_SHADERS OFF CACHE BOOL "" FORCE)
+        set(NRD_EMBEDS_SPIRV_SHADERS ON CACHE BOOL "" FORCE)
+        set(NRD_SUPPORTS_VIEWPORT_OFFSET OFF CACHE BOOL "" FORCE)
+        set(NRD_SUPPORTS_CHECKERBOARD OFF CACHE BOOL "" FORCE)
+        # RGBA16_SNORM (can be used with RGBA16_SFLOAT without 101010A2 oct-packing errors)
+        set(NRD_NORMAL_ENCODING "4" CACHE STRING "" FORCE)
+        set(NRD_ROUGHNESS_ENCODING "1" CACHE STRING "" FORCE)
+        set(SHADERMAKE_FIND_FXC OFF CACHE BOOL "" FORCE)
+        set(SHADERMAKE_FIND_DXC OFF CACHE BOOL "" FORCE)
+        set(SHADERMAKE_FIND_DXC_VK OFF CACHE BOOL "" FORCE)
+        set(SHADERMAKE_DXC_VK_PATH "${VULKAN_SDK_ROOT}/Bin/dxc.exe" CACHE STRING "" FORCE)
+        set(SHADERMAKE_DXC_PATH "${VULKAN_SDK_ROOT}/Bin/dxc.exe" CACHE STRING "" FORCE)
+        set(NRD_SHADERS_PATH "${ENGINE_TP_BIN}/nrd-shaders" CACHE STRING "" FORCE)
+        set(DXC_SPIRV_PATH "${VULKAN_SDK_ROOT}/Bin/dxc.exe" CACHE STRING "" FORCE)
+        # Build ShaderMake in-tree (rather than ExternalProject_Add) so toolchain flags & headers apply cleanly
+        set(SHADERMAKE_TOOL OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${nrd_SOURCE_DIR}" "${ENGINE_TP_BIN}/nrd" EXCLUDE_FROM_ALL)
+        if (TARGET ShaderMake)
+                # ShaderMake v18f5a344 calls std::unique without <algorithm> under libc++ 23
+                target_compile_options(ShaderMake PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-include algorithm>)
+                set_target_properties(ShaderMake PROPERTIES
+                        RUNTIME_OUTPUT_DIRECTORY "${ENGINE_TP_BIN}/shadermake"
+                )
+        endif ()
+        if (TARGET NRD)
+                set_target_properties(NRD PROPERTIES
+                        POSITION_INDEPENDENT_CODE ON
+                        ARCHIVE_OUTPUT_DIRECTORY "${ENGINE_TP_BIN}/nrd"
+                        LIBRARY_OUTPUT_DIRECTORY "${ENGINE_TP_BIN}/nrd"
+                )
+        endif ()
+        if (TARGET MathLib)
+                set_target_properties(MathLib PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        endif ()
+endblock()
+add_library(ThirdParty::nrd ALIAS NRD)
 
 # --- bcdec: BCDEC_IMPLEMENTATION lives in its one user (src/core/omm_baker.cpp), not in ThirdParty::all ---
 add_library(bcdec INTERFACE)

@@ -34,13 +34,19 @@ void rtxdiStreamingRisMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_Group
     rtxdiBridgeInit(root);
     const uint2 numGroups = (gRtxdiBridge.renderSize + kRtxdiTile - 1u) / kRtxdiTile;
     const uint2 pixel = swizzleTile2D(groupId.xy, numGroups, threadId.xy, kRtxdiTile);
+    const GpuTargets targets = loadTargets(root);
     // RenderTargets::kDirectRadianceFormat
-    const uint output = bdaPtr<GpuTargets>(root.targets)[0].directRadianceStorage;
+    const uint output = targets.directRadianceStorage;
     if (gRtxdiBridge.lightCount == 0)
     {
         if (all(pixel < gRtxdiBridge.renderSize))
         {
             storageTex2D<float4, kImageFormatRgba16f>(output)[pixel] = float4(0.0, 0.0, 0.0, 1.0);
+            if (targets.directSpecularStorage != kNoneIndex)
+            {
+                storageTex2D<float4, kImageFormatRgba16f>(targets.directSpecularStorage)[pixel] =
+                    float4(0.0, 0.0, 0.0, 1.0);
+            }
         }
         return;
     }
@@ -53,7 +59,8 @@ void rtxdiStreamingRisMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_Group
     const bool isInfiniteExact =
         kDiInfiniteExactSpec == 2u ? ((constants.diFlags & kDiFlagExactInfiniteLights) != 0) : (kDiInfiniteExactSpec == 1u);
 
-    float3 radiance = float3(0.0, 0.0, 0.0);
+    float3 directDiffuse = float3(0.0, 0.0, 0.0);
+    float3 directSpecular = float3(0.0, 0.0, 0.0);
     if (RAB_IsSurfaceValid(surface) && surface.isLit)
     {
         const float3 spawnOrigin = rasterRayOrigin(surface);
@@ -156,8 +163,10 @@ void rtxdiStreamingRisMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_Group
                     const float invPdf = RTXDI_GetDIReservoirInvPdf(reservoir);
                     if (invPdf > 0.0)
                     {
-                        const float3 shade = shadeLightSamplePrepared(surface, gRtxdiBridge.risBrdf, lightSample);
-                        if (any(shade > 0.0))
+                        float3 shadeDiff;
+                        float3 shadeSpec;
+                        shadeLightSamplePreparedSplit(surface, gRtxdiBridge.risBrdf, lightSample, shadeDiff, shadeSpec);
+                        if (any((shadeDiff + shadeSpec) > 0.0))
                         {
                             float3 transmittance;
                             const bool isVisible =
@@ -165,8 +174,12 @@ void rtxdiStreamingRisMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_Group
                             float3 stratumRadiance = float3(0.0, 0.0, 0.0);
                             if (isVisible)
                             {
-                                stratumRadiance = shade * (invPdf * transmittance);
-                                radiance += stratumRadiance * strataScale;
+                                const float3 scale = invPdf * transmittance;
+                                const float3 stratumDiff = shadeDiff * scale;
+                                const float3 stratumSpec = shadeSpec * scale;
+                                stratumRadiance = stratumDiff + stratumSpec;
+                                directDiffuse += stratumDiff * strataScale;
+                                directSpecular += stratumSpec * strataScale;
                             }
                             if (kGameNeeAtSpec && lightSample.lightIndex < gRtxdiBridge.localLightCount)
                             {
@@ -180,13 +193,31 @@ void rtxdiStreamingRisMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_Group
         }
         if (kGameDominantLightsSpec && gRtxdiBridge.dominantLightCount > 0u)
         {
-            radiance += shadeDominantLightsDeterministically(root, surface, spawnOrigin, pixel,
-                                                             constants.runtime.frameIndex);
+            float3 domDiff;
+            float3 domSpec;
+            shadeDominantLightsDeterministicallySplit(root, surface, spawnOrigin, pixel,
+                                                      constants.runtime.frameIndex, domDiff, domSpec);
+            directDiffuse += domDiff;
+            directSpecular += domSpec;
         }
         if (isInfiniteExact)
         {
-            radiance += shadeInfiniteLightsExactly(root, surface, spawnOrigin, constants.lightBuffer.infiniteLightBufferRegion);
+            float3 infDiff;
+            float3 infSpec;
+            shadeInfiniteLightsExactlySplit(root, surface, spawnOrigin,
+                                            constants.lightBuffer.infiniteLightBufferRegion, pixel,
+                                            constants.runtime.frameIndex, infDiff, infSpec);
+            directDiffuse += infDiff;
+            directSpecular += infSpec;
         }
     }
-    storageTex2D<float4, kImageFormatRgba16f>(output)[pixel] = float4(radiance, 1.0);
+    if (targets.directSpecularStorage != kNoneIndex)
+    {
+        storageTex2D<float4, kImageFormatRgba16f>(output)[pixel] = float4(directDiffuse, 1.0);
+        storageTex2D<float4, kImageFormatRgba16f>(targets.directSpecularStorage)[pixel] = float4(directSpecular, 1.0);
+    }
+    else
+    {
+        storageTex2D<float4, kImageFormatRgba16f>(output)[pixel] = float4(directDiffuse + directSpecular, 1.0);
+    }
 }

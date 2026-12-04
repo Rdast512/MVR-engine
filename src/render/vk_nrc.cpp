@@ -233,19 +233,22 @@ void NrcCache::prepareFrame(uint32_t frameSlot, const BoundingBox& sceneBounds, 
         ? (settings.idleTrainingFrames == 0 ? maxIdleTrainingFrames
                                             : std::min(settings.idleTrainingFrames, maxIdleTrainingFrames))
         : settings.idleTrainingFrames;
-    const bool shouldReloadTraining = isNewScene || isTrainingBounceChanged || wasPaused || isSceneChanged ||
-        isHardCut || (settings.isTrainingEnabled && !lastIsTrainingEnabled) ||
-        settings.trainingIterations != lastTrainingIterations ||
-        effectiveIdleFrames != lastIdleTrainingFrames;
-    if (shouldReloadTraining) {
+    const bool isHardReload = isNewScene || isTrainingBounceChanged || wasPaused || isHardCut ||
+        (settings.isTrainingEnabled && !lastIsTrainingEnabled) ||
+        settings.trainingIterations != lastTrainingIterations || effectiveIdleFrames != lastIdleTrainingFrames;
+    const uint32_t motionFrames = std::max(effectiveIdleFrames / 4u, 1u);
+    if (isHardReload) {
         trainingFramesRemaining = effectiveIdleFrames;
+    } else if (isSceneChanged && effectiveIdleFrames > 0) {
+        // Smooth camera/light/scene motion refreshes the tail window without locking the network at 2x / LR=1e-2.
+        trainingFramesRemaining = std::max(trainingFramesRemaining, motionFrames);
     }
     // M9F.4 3-state motion-aware cadence when Game Mode steady-quiet is active:
     //   cut / light-change / new scene -> 2 training iters (rapid convergence),
     //   smooth motion                  -> 1 training iter (tracks motion at 1x cost),
     //   static settled (> 128 frames)  -> 0 training iters (frozen weights, 0% flicker)
     if (maxIdleTrainingFrames > 0) {
-        if (isNewScene || isHardCut || trainingFramesRemaining > (effectiveIdleFrames / 4u)) {
+        if (isNewScene || isHardCut || trainingFramesRemaining > motionFrames) {
             activeTrainingIterations = std::max(settings.trainingIterations, 2u);
         } else if (isSceneChanged) {
             activeTrainingIterations = 1u;

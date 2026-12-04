@@ -14,13 +14,14 @@
 
 // a new lighting field must become a lab switch (or be excluded in labSwitches with a reason); these break the build
 // until it does
-static_assert(sizeof(RtxdiContext::Settings) == 84, "a new RtxdiContext::Settings field needs a lab switch");
+static_assert(sizeof(RtxdiContext::Settings) == 88, "a new RtxdiContext::Settings field needs a lab switch");
 static_assert(sizeof(RtxdiContext::GiSettings) == 96, "a new RtxdiContext::GiSettings field needs a lab switch");
 static_assert(sizeof(NrcCache::Settings) == 28,"a new NrcCache::Settings field needs a lab switch");
 // SharcCache::Settings::isContinuousClearEnabled is a debug-only continuous-clear flag not registered in labSwitches
 static_assert(sizeof(SharcCache::Settings) == 52, "a new SharcCache::Settings field needs a lab switch");
 static_assert(sizeof(Dlss::Settings) == 2, "a new Dlss::Settings field needs a lab switch");
 static_assert(sizeof(Dlss::Guides) == 4, "a new Dlss::Guides field needs a lab switch");
+static_assert(sizeof(NrdDenoiser::Settings) == 48, "a new NrdDenoiser::Settings field needs a lab switch");
 static_assert(sizeof(GameModeSettings) == 60, "a new GameModeSettings field needs a lab switch");
 
 namespace
@@ -112,6 +113,18 @@ namespace
     }
 
     template <auto Field>
+    double getNrd(const LabConfig& config)
+    {
+        return toDouble(config.nrd.*Field);
+    }
+    template <auto Field>
+    void setNrd(LabConfig& config, double value)
+    {
+        using T = std::remove_cvref_t<decltype(config.nrd.*Field)>;
+        config.nrd.*Field = fromDouble<T>(value);
+    }
+
+    template <auto Field>
     double getGame(const LabConfig& config)
     {
         return toDouble(config.game.*Field);
@@ -127,6 +140,7 @@ namespace
     // RTXDI_BIAS_CORRECTION_* values: off 0, basic 1, pairwise 2, raytraced 3; empty slots are never valid input
     constexpr std::array<const char* const, 4> kDiTemporalCorrectionNames{"off", "basic", "", "raytraced"};
     constexpr std::array<const char* const, 4> kDiSpatialCorrectionNames{"off", "basic", "pairwise", "raytraced"};
+    constexpr std::array<const char* const, 2> kDiSpatialSamplingNames{"lowDiscrepancy", "stratifiedLowDiscrepancy"};
     constexpr std::array<const char* const, 4> kGiCorrectionNames{"off", "basic", "", "raytraced"};
     constexpr std::array<const char* const, 3> kDecorrelationNames{"none", "uniform", "stagnancy"};
     constexpr std::array<const char* const, kGameDiDecorrelationModeCount> kGameDiDecorrelationNames{"off", "stagnancy"};
@@ -148,7 +162,8 @@ namespace
         "radiance", "hash", "occupancy", "collisions", "voxelSize", "level"};
     constexpr std::array<const char* const, std::to_underlying(DlssInputTerms::Count)> kDlssInputTermNames{
         "all", "direct", "indirect"};
-    constexpr std::array<const char* const, std::to_underlying(DenoiserMode::Count)> kDenoiserNames{"dlssRr", "off"};
+    constexpr std::array<const char* const, std::to_underlying(DenoiserMode::Count)> kDenoiserNames{"dlssRr", "nrdRelax",
+                                                                                                    "off"};
     constexpr std::array<const char* const, std::to_underlying(AaMode::Count)> kAaNames{"none", "accumulation"};
     constexpr std::array<const char* const, 5> kDlssQualityNames{"dlaa", "quality", "balanced", "performance",
                                                                  "ultraPerformance"};
@@ -252,6 +267,8 @@ namespace
              kDiDefaults},
             {"di.spatialCorrection", LabSwitchType::Enum, kDiSpatialCorrectionNames,
              getDi<&DiSettings::spatialBiasCorrection>, setDi<&DiSettings::spatialBiasCorrection>, kDiDefaults},
+            {"di.spatialSampling", LabSwitchType::Enum, kDiSpatialSamplingNames,
+             getDi<&DiSettings::spatialSamplingMode>, setDi<&DiSettings::spatialSamplingMode>, kDiDefaults},
             {"di.materialTest",
              LabSwitchType::Bool,
              {},
@@ -547,7 +564,32 @@ namespace
              "DLSS-RR pInDisocclusionMask (M9.2)"},
             {"frame.denoiser", LabSwitchType::Enum, kDenoiserNames,
              [](const LabConfig& config) { return toDouble(config.denoiser); }, [](LabConfig& config, double value)
-             { config.denoiser = fromDouble<DenoiserMode>(value); }, "RTXDI FullSample DenoiserMode (NONE, DLSS_RR)"},
+             { config.denoiser = fromDouble<DenoiserMode>(value); },
+             "DenoiserMode (DLSS-RR, NRD RELAX, Off)"},
+            {"nrd.maxFrames", LabSwitchType::Uint, {}, getNrd<&NrdDenoiser::Settings::maxAccumulatedFrames>,
+             setNrd<&NrdDenoiser::Settings::maxAccumulatedFrames>, "NRD RELAX max accumulated frames"},
+            {"nrd.maxFastFrames", LabSwitchType::Uint, {}, getNrd<&NrdDenoiser::Settings::maxFastAccumulatedFrames>,
+             setNrd<&NrdDenoiser::Settings::maxFastAccumulatedFrames>, "NRD RELAX max fast accumulated frames"},
+            {"nrd.diffuseBlur", LabSwitchType::Float, {}, getNrd<&NrdDenoiser::Settings::diffusePrepassBlurRadius>,
+             setNrd<&NrdDenoiser::Settings::diffusePrepassBlurRadius>, "NRD RELAX diffuse prepass blur radius"},
+            {"nrd.specularBlur", LabSwitchType::Float, {}, getNrd<&NrdDenoiser::Settings::specularPrepassBlurRadius>,
+             setNrd<&NrdDenoiser::Settings::specularPrepassBlurRadius>, "NRD RELAX specular prepass blur radius"},
+            {"nrd.minHitDistWeight", LabSwitchType::Float, {}, getNrd<&NrdDenoiser::Settings::minHitDistanceWeight>,
+             setNrd<&NrdDenoiser::Settings::minHitDistanceWeight>, "NRD RELAX min hit distance weight"},
+            {"nrd.diffusePhi", LabSwitchType::Float, {}, getNrd<&NrdDenoiser::Settings::diffusePhiLuminance>,
+             setNrd<&NrdDenoiser::Settings::diffusePhiLuminance>, "NRD RELAX diffuse luminance phi"},
+            {"nrd.specularPhi", LabSwitchType::Float, {}, getNrd<&NrdDenoiser::Settings::specularPhiLuminance>,
+             setNrd<&NrdDenoiser::Settings::specularPhiLuminance>, "NRD RELAX specular luminance phi"},
+            {"nrd.atrousIterations", LabSwitchType::Uint, {}, getNrd<&NrdDenoiser::Settings::atrousIterations>,
+             setNrd<&NrdDenoiser::Settings::atrousIterations>, "NRD RELAX A-trous iteration count"},
+            {"nrd.depthThreshold", LabSwitchType::Float, {}, getNrd<&NrdDenoiser::Settings::depthThreshold>,
+             setNrd<&NrdDenoiser::Settings::depthThreshold>, "NRD RELAX depth threshold"},
+            {"nrd.lobeAngle", LabSwitchType::Float, {}, getNrd<&NrdDenoiser::Settings::lobeAngleFraction>,
+             setNrd<&NrdDenoiser::Settings::lobeAngleFraction>, "NRD RELAX normal lobe angle fraction"},
+            {"nrd.roughnessFraction", LabSwitchType::Float, {}, getNrd<&NrdDenoiser::Settings::roughnessFraction>,
+             setNrd<&NrdDenoiser::Settings::roughnessFraction>, "NRD RELAX roughness fraction"},
+            {"nrd.antiFirefly", LabSwitchType::Bool, {}, getNrd<&NrdDenoiser::Settings::isAntiFireflyEnabled>,
+             setNrd<&NrdDenoiser::Settings::isAntiFireflyEnabled>, "NRD RELAX anti-firefly filter"},
             {"frame.aa", LabSwitchType::Enum, kAaNames, [](const LabConfig& config) { return toDouble(config.aaMode); },
              [](LabConfig& config, double value) { config.aaMode = fromDouble<AaMode>(value); },
              "RTXDI FullSample AntiAliasingMode (None, Accumulation)"},
@@ -948,7 +990,8 @@ namespace
                 {"medium", RtxdiContext::nvidiaPreset(Preset::Medium), std::nullopt},
                 {"unbiased", RtxdiContext::nvidiaPreset(Preset::Unbiased), std::nullopt},
                 {"ultra", RtxdiContext::nvidiaPreset(Preset::Ultra), std::nullopt},
-                {"tuned", RtxdiContext::tunedSettings(), std::nullopt}};
+                {"tuned", RtxdiContext::tunedSettings(), std::nullopt},
+                {"solis", RtxdiContext::solisSettings(), std::nullopt}};
     }
 
     std::vector<NamedSet> giSets()
@@ -956,7 +999,8 @@ namespace
         return {{"shipped", std::nullopt, RtxdiContext::defaultGiSettings()},
                 {"nvidia", std::nullopt, RtxdiContext::nvidiaGiSettings()},
                 {"converged", std::nullopt, RtxdiContext::convergedGiSettings()},
-                {"tuned", std::nullopt, RtxdiContext::tunedGiSettings()}};
+                {"tuned", std::nullopt, RtxdiContext::tunedGiSettings()},
+                {"solis", std::nullopt, RtxdiContext::solisGiSettings()}};
     }
 
     bool isSameValue(double left, double right)
@@ -1001,6 +1045,10 @@ namespace
         }
         if (equalsIgnoreCase(name, "gameSmooth")) {
             applyPipelinePreset(config, PipelinePreset::GameSmoothQuality);
+            return true;
+        }
+        if (equalsIgnoreCase(name, "solis")) {
+            applyPipelinePreset(config, PipelinePreset::Solis);
             return true;
         }
         return false;
@@ -1285,6 +1333,31 @@ LabConfig pipelinePresetConfig(PipelinePreset preset)
         }
         break;
     }
+    case PipelinePreset::Solis:
+        // D:\Solis-style ReSTIR DI (Uniform 8+1+0, initial vis, Pairwise 1x LowDiscrepancy, M=20) + stabilized NRC
+        // replacing DDGI
+        config.dlssGuides = Dlss::Guides{
+            .isSpecularHitDistanceUsed = true,
+            .isDiffuseHitDistanceUsed = true,
+            .isReflectionMotionVectorsUsed = true,
+            .isDisocclusionMaskUsed = false,
+        };
+        config.directMode = DirectMode::RestirDi;
+        config.directResampling = DirectResamplingMode::TemporalAndSpatial;
+        config.di = RtxdiContext::solisSettings();
+        config.gi = RtxdiContext::solisGiSettings();
+        config.indirectBounce = IndirectBounceMode::RawPt;
+        config.radianceCache = RadianceCacheMode::Nrc;
+        config.game.isStbnEnabled = true;
+        config.game.isPreExposureEnabled = true;
+        config.game.isPsrEnabled = true;
+        config.game.indirectSplit = GameIndirectSplitMode::SplitDiffuseSpecular;
+        config.game.indirectBounces = 1;
+        config.game.isPathRoughnessRegEnabled = true;
+        config.game.pathRoughnessFloor = 0.40f;
+        config.game.isNrcSteadyQuietEnabled = true;
+        config.game.preDenoiserSoftClamp = 4.0f;
+        break;
     }
     return config;
 }
@@ -1304,8 +1377,8 @@ void applyPipelinePreset(LabConfig& config, PipelinePreset preset)
     config.denoiser = target.denoiser;
     config.dlss.quality = target.dlss.quality;
     config.game = target.game;
-    // Only M9 Game Mode presets own dlssGuides and SHaRC overrides; 1.0 presets leave them untouched
-    if (isGameModePreset(preset)) {
+    // M9 Game Mode presets and Solis own dlssGuides; 1.0 presets leave them untouched
+    if (isGameModePreset(preset) || preset == PipelinePreset::Solis) {
         config.dlssGuides = target.dlssGuides;
         config.sharc.maxQueryBounces = target.sharc.maxQueryBounces;
         config.sharc.updateLocalLightSamples = target.sharc.updateLocalLightSamples;
@@ -1403,9 +1476,9 @@ LabConfigParse parseLabConfig(std::string_view text, const LabConfig& base)
                 if (!applySet(config, key, value)) {
                     return {std::nullopt,
                             std::format("'{}' is not a set (pipeline=targetRis|rtxpt|rtxdi|rtxgi|"
-                                        "gameBalanced|game|gameSharc|gameRestir|gameClean|gameSmooth, "
-                                        "di=shipped|nvidia|converged|reference|fast|medium|unbiased|ultra|tuned, "
-                                        "gi=shipped|nvidia|converged|tuned, frame=shipped)",
+                                        "gameBalanced|game|gameSharc|gameRestir|gameClean|gameSmooth|solis, "
+                                        "di=shipped|nvidia|converged|reference|fast|medium|unbiased|ultra|tuned|solis, "
+                                        "gi=shipped|nvidia|converged|tuned|solis, frame=shipped)",
                                         item)};
                 }
                 continue;
@@ -1513,6 +1586,7 @@ void applyLabConfig(const LabConfig& config, Renderer& renderer, Camera& camera)
     renderer.accumulationFrameLimit = config.accumulationFrameLimit;
     renderer.getDlss().settings = config.dlss;
     renderer.getDlss().guides = config.dlssGuides;
+    renderer.getNrd().settings = config.nrd;
     renderer.getNrc().settings = config.nrc;
     renderer.getSharc().settings = config.sharc;
     camera.isJitterEnabled = config.isJitterEnabled;
@@ -1543,6 +1617,7 @@ LabConfig captureLabConfig(Renderer& renderer, const Camera& camera)
     config.accumulationFrameLimit = renderer.accumulationFrameLimit;
     config.dlss = renderer.getDlss().settings;
     config.dlssGuides = renderer.getDlss().guides;
+    config.nrd = renderer.getNrd().settings;
     config.nrc = renderer.getNrc().settings;
     config.sharc = renderer.getSharc().settings;
     config.isJitterEnabled = camera.isJitterEnabled;

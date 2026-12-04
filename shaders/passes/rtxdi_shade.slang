@@ -83,6 +83,11 @@ void rtxdiShadeMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadI
         if (all(pixel < gRtxdiBridge.renderSize))
         {
             storageTex2D<float4, kImageFormatRgba16f>(output)[pixel] = float4(0.0, 0.0, 0.0, 1.0);
+            if (targets.directSpecularStorage != kNoneIndex)
+            {
+                storageTex2D<float4, kImageFormatRgba16f>(targets.directSpecularStorage)[pixel] =
+                    float4(0.0, 0.0, 0.0, 1.0);
+            }
             if (kGameDiDecorrelationSpec && targets.diStagnancyStorage != kNoneIndex)
             {
                 storageTex2D<float, kImageFormatR16f>(targets.diStagnancyStorage)[pixel] = 0.0;
@@ -139,7 +144,8 @@ void rtxdiShadeMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadI
         }
     }
 
-    float3 radiance = float3(0.0, 0.0, 0.0);
+    float3 directDiffuse = float3(0.0, 0.0, 0.0);
+    float3 directSpecular = float3(0.0, 0.0, 0.0);
     const bool isLitSurface = RAB_IsSurfaceValid(surface) && surface.isLit;
     const float3 spawnOrigin = isLitSurface ? rasterRayOrigin(surface) : float3(0.0, 0.0, 0.0);
     // M9.1 unbiased DI stagnancy decorrelation: keep the resampled reservoir in history, but stochastically shade
@@ -190,8 +196,10 @@ void rtxdiShadeMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadI
             const float2 lightUv = RTXDI_GetDIReservoirSampleUV(shadedReservoir);
             sample = RAB_SamplePolymorphicLight(lightInfo, surface, lightUv);
         }
-        const float3 shade = shadeLightSample(surface, sample);
-        if (any(shade > 0.0))
+        float3 shadeDiff;
+        float3 shadeSpec;
+        shadeLightSampleSplit(surface, sample, shadeDiff, shadeSpec);
+        if (any((shadeDiff + shadeSpec) > 0.0))
         {
             float3 visibility = float3(0.0, 0.0, 0.0);
             bool isReused = false;
@@ -217,11 +225,17 @@ void rtxdiShadeMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadI
                 }
             }
             const bool isSampleVisible = any(visibility > 0.0);
+            float3 winSampleRadiance = float3(0.0, 0.0, 0.0);
             if (isSampleVisible)
             {
                 const float3 transmittance =
                     hasSegment ? shadowTransmittance(root, spawnOrigin, dir, tMax) : float3(1.0, 1.0, 1.0);
-                radiance = shade * visibility * (RTXDI_GetDIReservoirInvPdf(shadedReservoir) * transmittance);
+                const float3 scale = visibility * (RTXDI_GetDIReservoirInvPdf(shadedReservoir) * transmittance);
+                const float3 radDiff = shadeDiff * scale;
+                const float3 radSpec = shadeSpec * scale;
+                directDiffuse += radDiff;
+                directSpecular += radSpec;
+                winSampleRadiance = radDiff + radSpec;
             }
             if (kGameNeeAtSpec)
             {
@@ -229,22 +243,39 @@ void rtxdiShadeMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadI
                 if (winLight < gRtxdiBridge.localLightCount)
                 {
                     recordNeeAtFeedback(root, surface.position, pixel, constants.runtime.frameIndex, winLight,
-                                        isSampleVisible, isSampleVisible ? luminance(radiance) : 0.0);
+                                        isSampleVisible, isSampleVisible ? luminance(winSampleRadiance) : 0.0);
                 }
             }
         }
     }
     if (kGameDominantLightsSpec && isLitSurface && gRtxdiBridge.dominantLightCount > 0u)
     {
-        radiance += shadeDominantLightsDeterministically(root, surface, spawnOrigin, pixel,
-                                                         constants.runtime.frameIndex);
+        float3 domDiff;
+        float3 domSpec;
+        shadeDominantLightsDeterministicallySplit(root, surface, spawnOrigin, pixel, constants.runtime.frameIndex,
+                                                  domDiff, domSpec);
+        directDiffuse += domDiff;
+        directSpecular += domSpec;
     }
     if (isInfiniteExact && isLitSurface)
     {
-        radiance += shadeInfiniteLightsExactly(root, surface, spawnOrigin, constants.lightBuffer.infiniteLightBufferRegion);
+        float3 infDiff;
+        float3 infSpec;
+        shadeInfiniteLightsExactlySplit(root, surface, spawnOrigin, constants.lightBuffer.infiniteLightBufferRegion,
+                                        pixel, constants.runtime.frameIndex, infDiff, infSpec);
+        directDiffuse += infDiff;
+        directSpecular += infSpec;
     }
     // empty without candidates: the next frame with candidates never reads stale reservoirs
     RTXDI_StoreDIReservoir(reservoir, constants.reservoirBuffer, reservoirPosition,
                            constants.bufferIndices.shadingInputBufferIndex);
-    storageTex2D<float4, kImageFormatRgba16f>(output)[pixel] = float4(radiance, 1.0);
+    if (targets.directSpecularStorage != kNoneIndex)
+    {
+        storageTex2D<float4, kImageFormatRgba16f>(output)[pixel] = float4(directDiffuse, 1.0);
+        storageTex2D<float4, kImageFormatRgba16f>(targets.directSpecularStorage)[pixel] = float4(directSpecular, 1.0);
+    }
+    else
+    {
+        storageTex2D<float4, kImageFormatRgba16f>(output)[pixel] = float4(directDiffuse + directSpecular, 1.0);
+    }
 }

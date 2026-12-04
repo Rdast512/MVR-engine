@@ -5,6 +5,7 @@
 #include "render/glass_settings.hpp"
 #include "render/pipeline_modes.hpp"
 #include "render/vk_dlss.hpp"
+#include "render/vk_nrd.hpp"
 #include "render/vk_nrc.hpp"
 #include "render/vk_rtxdi.hpp"
 #include "render/vk_sharc.hpp"
@@ -43,6 +44,7 @@ struct LabConfig
     uint32_t accumulationFrameLimit = 0;
     Dlss::Settings dlss{};
     Dlss::Guides dlssGuides{};
+    NrdDenoiser::Settings nrd{};
     NrcCache::Settings nrc{};
     SharcCache::Settings sharc{};
     bool isJitterEnabled = true;

@@ -158,6 +158,7 @@ namespace
         "Game: ReSTIR (DI + GI)",
         "Game: Clean Motion (Full)",
         "Game: Smooth Quality",
+        "Solis (Sun + NRC)",
         "NVIDIA Fast",
         "NVIDIA Medium",
         "NVIDIA Unbiased",
@@ -257,6 +258,9 @@ void SettingsWindow::drawCompareWith()
     case CompareEntry::GameSmoothQuality:
         comparison = pipelinePresetConfig(PipelinePreset::GameSmoothQuality);
         break;
+    case CompareEntry::Solis:
+        comparison = pipelinePresetConfig(PipelinePreset::Solis);
+        break;
     case CompareEntry::NvidiaFast:
         comparison = nvidiaConfig(Preset::Fast);
         break;
@@ -299,16 +303,17 @@ PipelinePreset SettingsWindow::currentPipelinePreset() const
     for (const PipelinePreset preset :
          {PipelinePreset::EngineTargetRis, PipelinePreset::RtxptAnalog, PipelinePreset::RtxdiAnalog,
           PipelinePreset::RtxgiAnalog, PipelinePreset::GameBalancedNrc, PipelinePreset::GamePureVulkanSharc,
-          PipelinePreset::GameRestir, PipelinePreset::GameCleanMotion, PipelinePreset::GameSmoothQuality}) {
+          PipelinePreset::GameRestir, PipelinePreset::GameCleanMotion, PipelinePreset::GameSmoothQuality,
+          PipelinePreset::Solis}) {
         const LabConfig target = pipelinePresetConfig(preset);
-        const bool isGamePreset = isGameModePreset(preset);
+        const bool ownsDlssGuides = isGameModePreset(preset) || preset == PipelinePreset::Solis;
         if (current.directMode == target.directMode && current.directResampling == target.directResampling &&
             current.di == target.di && current.indirectBounce == target.indirectBounce &&
             current.radianceCache == target.radianceCache && current.denoiser == target.denoiser &&
             current.dlss.quality == target.dlss.quality && current.game == target.game &&
-            (!isGamePreset || (current.dlssGuides == target.dlssGuides &&
-                               current.sharc.maxQueryBounces == target.sharc.maxQueryBounces &&
-                               current.sharc.updateLocalLightSamples == target.sharc.updateLocalLightSamples)) &&
+            (!ownsDlssGuides || (current.dlssGuides == target.dlssGuides &&
+                                 current.sharc.maxQueryBounces == target.sharc.maxQueryBounces &&
+                                 current.sharc.updateLocalLightSamples == target.sharc.updateLocalLightSamples)) &&
             (target.indirectBounce != IndirectBounceMode::RestirGi || current.gi == target.gi)) {
             return preset;
         }
@@ -335,6 +340,9 @@ void SettingsWindow::drawPipeline()
                 LabConfig config = captureLabConfig(renderer, camera);
                 applyPipelinePreset(config, preset);
                 applyLabConfig(config, renderer, camera);
+                if (preset == PipelinePreset::Solis) {
+                    renderer.getWorldLights().sun.isSoftShadowsEnabled = true;
+                }
             }
             ImGui::EndDisabled();
         }
@@ -676,6 +684,9 @@ SettingsWindow::DiPreset SettingsWindow::currentDiPreset() const
     if (!isRef && rtxdi.settings == RtxdiContext::convergedSettings()) {
         return DiPreset::Converged;
     }
+    if (!isRef && rtxdi.settings == RtxdiContext::solisSettings()) {
+        return DiPreset::Solis;
+    }
     // an untouched engine shows Medium, the shipped set
     constexpr std::array kNvidia{std::pair{DiPreset::Fast, Preset::Fast}, std::pair{DiPreset::Medium, Preset::Medium},
                                  std::pair{DiPreset::Unbiased, Preset::Unbiased},
@@ -701,6 +712,9 @@ void SettingsWindow::applyDiPreset(DiPreset preset)
         break;
     case DiPreset::Converged:
         rtxdi.settings = RtxdiContext::convergedSettings();
+        break;
+    case DiPreset::Solis:
+        rtxdi.settings = RtxdiContext::solisSettings();
         break;
     case DiPreset::Fast:
         rtxdi.settings = RtxdiContext::nvidiaPreset(Preset::Fast);
@@ -762,9 +776,15 @@ void SettingsWindow::drawScene()
             WorldLights::Sun& sun = renderer.getWorldLights().sun;
             ImGui::Checkbox("Enabled##sun", &sun.isEnabled);
             ImGui::SetItemTooltip("one directional light after the scene's own; toggling it resets lighting history");
+            ImGui::Checkbox("Soft shadows##sun", &sun.isSoftShadowsEnabled);
+            ImGui::SetItemTooltip(
+                "sample the sun across a solar disk (Solis default: 0.533 deg) instead of a delta ray");
             sliderFloat("Azimuth", sun.azimuthDegrees, -180.0f, 180.0f, "%.0f deg");
             ImGui::SetItemTooltip("from +X toward +Z; Sponza's courtyard runs along X");
             sliderFloat("Elevation", sun.elevationDegrees, 0.0f, 90.0f, "%.0f deg");
+            ImGui::BeginDisabled(!sun.isSoftShadowsEnabled);
+            sliderFloat("Angular diameter", sun.angularDiameterDegrees, 0.0f, 5.0f, "%.3f deg");
+            ImGui::EndDisabled();
             ImGui::SliderFloat("Illuminance", &sun.illuminance, 0.01f, 10000.0f, "%.3g lux",
                                ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
             ImGui::SetItemTooltip("noisyColor is RGBA16F and not pre-exposed: very high values can overflow it");
@@ -921,7 +941,7 @@ void SettingsWindow::drawDirectLighting()
     helpMarker("Sample the direct lighting using ReSTIR.\n\nEngine: ReSTIR only.");
 
     constexpr std::array<const char*, std::to_underlying(DiPreset::Count)> kPresetLabels{
-        "(Custom)", "Fast", "Medium", "Unbiased", "Ultra", "Reference", "Tuned", "Converged"};
+        "(Custom)", "Fast", "Medium", "Unbiased", "Ultra", "Reference", "Tuned", "Converged", "Solis"};
     const bool isDirectOff = rtxdi.directMode == DirectMode::Off;
     const bool isStreamingRis = rtxdi.directMode == DirectMode::StreamingRis;
     const bool isRestirDi = rtxdi.directMode == DirectMode::RestirDi;
@@ -1147,10 +1167,14 @@ void SettingsWindow::drawDirectSpatial()
     }
     RtxdiContext& rtxdi = renderer.getRtxdi();
     RtxdiContext::Settings& di = rtxdi.settings;
-    fixedText("DI Neighbor Offset Sampling", "Stratified Low Discrepancy",
-              "ReSTIR DI stratified low discrepancy sampling takes each group of four neighbors from four different "
-              "quadrants. DI spatial sample sliders use increments of two to avoid shimmering with odd counts.\n\n"
-              "Engine: fixed; it is why the spatial counts are even.");
+    beginRow({"di.spatialSampling"});
+    comboEnum("DI Neighbor Offset Sampling", di.spatialSamplingMode,
+              std::array{"Low Discrepancy", "Stratified Low Discrepancy"},
+              std::array{ReSTIRDI_SpatialSamplingMode::LowDiscrepancy,
+                         ReSTIRDI_SpatialSamplingMode::StratifiedLowDiscrepancy});
+    endRow("Low Discrepancy allows any integer spatial sample count (including Solis's 1). Stratified Low Discrepancy "
+           "walks quadrants in pairs (even counts [2, 32] or 0).");
+    const bool isStratifiedSpatial = di.spatialSamplingMode == ReSTIRDI_SpatialSamplingMode::StratifiedLowDiscrepancy;
     beginRow({"di.spatialCorrection"});
     comboEnum("Spatial Bias Correction", di.spatialBiasCorrection, std::array{"Off", "Basic", "Pairwise", "Ray Traced"},
               std::array{ReSTIRDI_SpatialBiasCorrectionMode::Off, ReSTIRDI_SpatialBiasCorrectionMode::Basic,
@@ -1159,13 +1183,21 @@ void SettingsWindow::drawDirectSpatial()
            "visible.\nPairwise = pairwise MIS improves perf and specular quality (assumes every sample is visible).\n"
            "Ray Traced = use the MIS normalization and verify visibility.");
     beginRow({"di.spatialSamples"});
-    editSpatialSampleCount("Spatial Samples", di.spatialSamples, kMaxDiSpatialSamples);
+    if (isStratifiedSpatial) {
+        editSpatialSampleCount("Spatial Samples", di.spatialSamples, kMaxDiSpatialSamples);
+    } else {
+        sliderU32("Spatial Samples", di.spatialSamples, 0, kMaxDiSpatialSamples);
+    }
     endRow(kSpatialSampleHelp);
     // NVIDIA hides it outside Temporal + Spatial; disabled keeps the closed node's count matching what opens
     ImGui::BeginDisabled(rtxdi.directMode != DirectMode::RestirDi ||
                          rtxdi.directResampling != DirectResamplingMode::TemporalAndSpatial);
     beginRow({"di.boostSamples"});
-    editSpatialSampleCount("Disocclusion Boost Samples", di.disocclusionBoostSamples, kMaxDiSpatialSamples);
+    if (isStratifiedSpatial) {
+        editSpatialSampleCount("Disocclusion Boost Samples", di.disocclusionBoostSamples, kMaxDiSpatialSamples);
+    } else {
+        sliderU32("Disocclusion Boost Samples", di.disocclusionBoostSamples, 0, kMaxDiSpatialSamples);
+    }
     endRow("The number of spatial samples to take on surfaces which don't have sufficient accumulated history length. "
            "More samples result in faster convergence in disoccluded regions but increase processing time.\n\nEngine: "
            "Temporal + Spatial only; the history length is Boost history length (Engine node).");
@@ -1735,18 +1767,17 @@ void SettingsWindow::drawIndirectEngine()
 void SettingsWindow::drawDenoising()
 {
     using namespace settingsRows;
-    if (beginNode("Denoising", kDenoising, {kDenoisingDlss}, kColorAttentionHeader)) {
-        // NVIDIA's order: Off, then DLSS-RR
-        constexpr std::array kModes{DenoiserMode::Off, DenoiserMode::DlssRr};
-        int index = renderer.denoiser == DenoiserMode::Off ? 0 : 1;
+    if (beginNode("Denoising", kDenoising, {kDenoisingDlss, kDenoisingNrd}, kColorAttentionHeader)) {
+        constexpr std::array kModes{DenoiserMode::Off, DenoiserMode::DlssRr, DenoiserMode::NrdRelax};
+        int index = renderer.denoiser == DenoiserMode::Off ? 0 : (renderer.denoiser == DenoiserMode::DlssRr ? 1 : 2);
         beginRow({"frame.denoiser"});
-        if (ImGui::Combo("Denoiser mode", &index, "Off\0DLSS-RR\0")) {
+        if (ImGui::Combo("Denoiser mode", &index, "Off\0DLSS-RR\0NRD RELAX\0")) {
             setDenoiser(kModes[static_cast<size_t>(index)]);
         }
         endRow(
-            "Engine: Off renders at the display resolution and shows the raw estimate after exposure and tonemap; "
-            "No AA leaves it unjittered, Accumulation (Post-Processing) averages still frames. A switch rebuilds the "
-            "render targets unless the DLSS-RR mode is DLAA, and resets history.");
+            "Off renders at display resolution; DLSS-RR upscales and reconstructs; NRD RELAX denoises demodulated "
+            "diffuse and specular signals at 1x native display resolution. Switching rebuilds targets when resolution "
+            "changes and resets denoiser history.");
         ImGui::Checkbox("Auto-apply denoiser compatibility preset", &isCompatPresetAutoApplied);
         helpMarker("On a denoiser switch, and after a DI preset with DLSS-RR, set the ReSTIR GI fields that depend on "
                    "the denoiser: history length, age limit, duplication history reduction, decorrelation and the "
@@ -1797,6 +1828,62 @@ void SettingsWindow::drawDenoising()
                         static_cast<float>(display.width) / static_cast<float>(std::max(render.width, 1u)),
                         camera.getJitterPhaseCount());
             if (!renderer.isDlssEvaluated()) {
+                ImGui::TextDisabled(renderer.debugView.view != DebugView::Lit ? "evaluated only in the Lit view"
+                                        : !renderer.isLitPresented()          ? "not evaluated: no lights, Lit shows "
+                                                                                "unlit albedo"
+                                                                              : "not evaluated");
+            }
+            endNode();
+        }
+        ImGui::EndDisabled();
+
+        ImGui::BeginDisabled(renderer.denoiser != DenoiserMode::NrdRelax);
+        if (beginNode("NRD RELAX", kDenoisingNrd)) {
+            NrdDenoiser::Settings& nrd = renderer.getNrd().settings;
+            beginRow({"nrd.maxFrames"});
+            sliderU32("Max accumulated frames", nrd.maxAccumulatedFrames, 1, 64);
+            endRow("diffuseMaxAccumulatedFrameNum / specularMaxAccumulatedFrameNum (Solis default: 20)");
+            beginRow({"nrd.maxFastFrames"});
+            sliderU32("Max fast frames", nrd.maxFastAccumulatedFrames, 0, 64);
+            endRow("diffuseMaxFastAccumulatedFrameNum / specularMaxFastAccumulatedFrameNum (Solis default: 4)");
+            beginRow({"nrd.diffuseBlur"});
+            sliderFloat("Diffuse prepass blur", nrd.diffusePrepassBlurRadius, 0.0f, 50.0f, "%.0f px");
+            endRow("diffusePrepassBlurRadius in pixels (0 disables prepass)");
+            beginRow({"nrd.specularBlur"});
+            sliderFloat("Specular prepass blur", nrd.specularPrepassBlurRadius, 0.0f, 50.0f, "%.0f px");
+            endRow("specularPrepassBlurRadius in pixels (0 disables prepass)");
+            beginRow({"nrd.minHitDistWeight"});
+            sliderFloat("Min hit-dist weight", nrd.minHitDistanceWeight, 0.0f, 0.2f, "%.3f");
+            endRow("RELAX minHitDistanceWeight (smaller preserves sharper contact shadows)");
+            beginRow({"nrd.diffusePhi"});
+            sliderFloat("Diffuse phi luminance", nrd.diffusePhiLuminance, 0.0f, 10.0f, "%.2f");
+            endRow("A-trous diffuse edge-stopping luminance sensitivity (Solis default: 1.0)");
+            beginRow({"nrd.specularPhi"});
+            sliderFloat("Specular phi luminance", nrd.specularPhiLuminance, 0.0f, 10.0f, "%.2f");
+            endRow("A-trous specular edge-stopping luminance sensitivity (Solis default: 1.0)");
+            beginRow({"nrd.atrousIterations"});
+            sliderU32("A-trous iterations", nrd.atrousIterations, 2, 8);
+            endRow("RELAX A-trous wavelet iterations [2, 8] (Solis default: 5)");
+            beginRow({"nrd.depthThreshold"});
+            sliderFloat("Depth threshold", nrd.depthThreshold, 0.0f, 0.1f, "%.3f");
+            endRow("RELAX A-trous relative depth threshold (Solis default: 0.003)");
+            beginRow({"nrd.lobeAngle"});
+            sliderFloat("Lobe angle fraction", nrd.lobeAngleFraction, 0.0f, 1.0f, "%.2f");
+            endRow("RELAX normal lobe angle rejection fraction (Solis default: 0.50)");
+            beginRow({"nrd.roughnessFraction"});
+            sliderFloat("Roughness fraction", nrd.roughnessFraction, 0.0f, 1.0f, "%.2f");
+            endRow("RELAX roughness edge-stopping fraction (Solis default: 0.15)");
+            beginRow({"nrd.antiFirefly"});
+            ImGui::Checkbox("Anti-firefly", &nrd.isAntiFireflyEnabled);
+            endRow("NRD RELAX spatial anti-firefly outlier suppression (Solis default: on)");
+            if (ImGui::Button("Reset defaults##nrd")) {
+                nrd = NrdDenoiser::Settings{};
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Reset history##nrd")) {
+                renderer.resetNrdHistory();
+            }
+            if (!renderer.isNrdEvaluated()) {
                 ImGui::TextDisabled(renderer.debugView.view != DebugView::Lit ? "evaluated only in the Lit view"
                                         : !renderer.isLitPresented()          ? "not evaluated: no lights, Lit shows "
                                                                                 "unlit albedo"

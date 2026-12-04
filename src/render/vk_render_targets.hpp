@@ -85,7 +85,7 @@ public:
                       bool isDiffuseHitDistanceWritten = false, bool isReflectionMotionVectorsWritten = false,
                       bool isDisocclusionMaskWritten = false, bool isDiStagnancyWritten = false,
                       bool isDlssDepthWritten = false, bool isSpecularHitDistanceScratchActive = false,
-                      bool isDiffuseHitDistanceScratchActive = false);
+                      bool isDiffuseHitDistanceScratchActive = false, bool isSplitSpecularActive = false);
 
     // depth, vis buffer, guides and every culling size: the DLSS render resolution
     [[nodiscard]] vk::Extent2D getExtent() const noexcept { return extent; }
@@ -188,6 +188,9 @@ public:
     {
         return diffuseHitDistanceScratchTarget.image != nullptr;
     }
+    void ensureSplitSpecular();
+    void releaseSplitSpecular();
+    [[nodiscard]] bool hasSplitSpecular() const noexcept { return directSpecularTarget.image != nullptr; }
     // display resolution, eGeneral: tonemapped, what Lit presents
     [[nodiscard]] ImageRef post() const { return imageRef(postTarget, kPostFormat); }
     // the slot's GpuTargets, for the frame root
@@ -296,6 +299,8 @@ private:
     Target dlssDepthTarget;
     Target specularHitDistanceScratchTarget;
     Target diffuseHitDistanceScratchTarget;
+    Target directSpecularTarget;
+    Target indirectSpecularTarget;
     bool isAccumulatedLayoutPending = false;
     bool isGiStagnancyLayoutPending = false;
     bool isGiDuplicationLayoutPending = false;
@@ -308,6 +313,7 @@ private:
     bool isDlssDepthLayoutPending = false;
     bool isSpecularHitDistanceScratchLayoutPending = false;
     bool isDiffuseHitDistanceScratchLayoutPending = false;
+    bool isSplitSpecularLayoutPending = false;
     bool isDlssInputAccumulationInitialized = false;
     bool isDlssInputAccumulationClearPending = false;
     // sampled depth for the resolve and debug views

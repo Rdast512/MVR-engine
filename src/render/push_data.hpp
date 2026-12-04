@@ -150,7 +150,7 @@ struct LightWorldPushData {
     uint32_t lightPdf;
     // texels of lightPdf's mip 0, each written every frame: a local light's power at its Z-curve texel, 0 past them
     uint32_t lightPdfTexelCount;
-    uint32_t pad0;
+    float sunTanAngularRadius;
 };
 
 static_assert(sizeof(LightWorldPushData) == 64);
@@ -216,6 +216,36 @@ struct LightPdfMipsPushData {
 
 static_assert(std::is_trivially_copyable_v<LightPdfMipsPushData>);
 static_assert(sizeof(LightPdfMipsPushData) == 28);
+
+// passes/nrd_prepare.slang; must match shaders/types.slang NrdPreparePushData
+struct NrdPreparePushData {
+    vk::DeviceAddress frameRoot;
+    uint32_t outViewZ;
+    uint32_t outNormalRoughness;
+    uint32_t outMotion;
+    uint32_t outDiffRadianceHitDist;
+    uint32_t outSpecRadianceHitDist;
+    float preExposure;
+    float defaultHitDistance;
+    uint32_t isDirectEnabled;
+    uint32_t isIndirectEnabled;
+    uint32_t pad0;
+};
+
+static_assert(std::is_trivially_copyable_v<NrdPreparePushData>);
+static_assert(sizeof(NrdPreparePushData) == 48);
+
+// passes/nrd_composite.slang; must match shaders/types.slang NrdCompositePushData
+struct NrdCompositePushData {
+    vk::DeviceAddress frameRoot;
+    uint32_t inDiffSampled;
+    uint32_t inSpecSampled;
+    float invPreExposure;
+    uint32_t pad0;
+};
+
+static_assert(std::is_trivially_copyable_v<NrdCompositePushData>);
+static_assert(sizeof(NrdCompositePushData) == 24);
 
 // passes/exposure.slang (both entries); must match shaders/types.slang ExposurePushData
 struct ExposurePushData {

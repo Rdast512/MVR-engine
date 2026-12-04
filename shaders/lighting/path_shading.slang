@@ -35,11 +35,15 @@ bool hasPathLightCandidates(GpuRtxdiConstants constants)
     return hasRisLightCandidates(constants, areInfiniteLightsExactAtPathVertices(constants));
 }
 
-RAB_LightSample exactInfiniteLightSample(GpuRtxdiConstants constants, uint index, RAB_Surface surface)
+RAB_LightSample exactInfiniteLightSample(GpuRtxdiConstants constants, uint index, RAB_Surface surface,
+                                         inout RTXDI_RandomSamplerState rng)
 {
     const RAB_LightInfo light =
         RAB_LoadLightInfo(constants.lightBuffer.infiniteLightBufferRegion.firstLightIndex + index, false);
-    return sampleDirectionalLight(light);
+    const float2 uv = light.light.tanAngularRadius > 0.0
+                          ? float2(RTXDI_GetNextRandom(rng), RTXDI_GetNextRandom(rng))
+                          : float2(0.5, 0.5);
+    return sampleDirectionalLight(light, uv);
 }
 
 // one RIS-sampled light at a lit vertex, without reuse. Light candidates alone reach every light, triangles included;
@@ -169,7 +173,7 @@ float3 directLightAt(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin,
     float3 radiance = shadeLightReservoir(root, surface, spawnOrigin, reservoir, lightSample);
     for (uint i = 0; i < exactInfiniteLightCount(constants); ++i)
     {
-        const RAB_LightSample sun = exactInfiniteLightSample(constants, i, surface);
+        const RAB_LightSample sun = exactInfiniteLightSample(constants, i, surface, rng);
         radiance += shadeVisibleLight(root, surface, spawnOrigin, sun);
     }
     return radiance;
@@ -332,7 +336,7 @@ float3 secondaryDirectLight(GpuFrameRoot root, RAB_Surface surface, float3 spawn
     }
     for (uint i = 0; i < exactInfiniteLightCount(constants); ++i)
     {
-        const RAB_LightSample sun = exactInfiniteLightSample(constants, i, surface);
+        const RAB_LightSample sun = exactInfiniteLightSample(constants, i, surface, rng);
         radiance += shadeVisibleLight(root, surface, spawnOrigin, sun);
     }
     return radiance;
@@ -373,7 +377,7 @@ float3 lambertLightAt(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin
                           : float3(0.0, 0.0, 0.0);
     for (uint i = 0; i < exactInfiniteLightCount(constants); ++i)
     {
-        radiance += lambertLight(root, surface, spawnOrigin, exactInfiniteLightSample(constants, i, surface));
+        radiance += lambertLight(root, surface, spawnOrigin, exactInfiniteLightSample(constants, i, surface, rng));
     }
     return radiance;
 }

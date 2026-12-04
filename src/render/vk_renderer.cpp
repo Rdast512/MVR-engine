@@ -50,7 +50,8 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
     rtScene(device, allocator, frameSync, scene, assets, frameData, shaderObjects),
     worldLights(device, allocator, frameSync, assets, frameData, rtScene, shaderObjects), rtxdi(device, allocator, frameSync, descriptorManager, shaderObjects, worldLights),
     nrc(device, allocator, nrcLibrary), sharc(device, allocator), dlss(device, frameSync),
-    post(device, allocator, shaderObjects), gpuTimer(device), tracyContext(tracyContext)
+    nrd(device, allocator, descriptorManager), post(device, allocator, shaderObjects), gpuTimer(device),
+    tracyContext(tracyContext)
 {
     const vk::DeviceSize maxPushData = device.capabilities.descriptorHeap.maxPushDataSize;
     if (kMaxPushDataBytes > maxPushData) {
@@ -117,13 +118,19 @@ void Renderer::rebuildSwapchainResources()
     const vk::Extent2D displayExtent = swapChain.swapChainExtent;
     const vk::Extent2D dlssRenderExtent = dlss.recreate(displayExtent);
     appliedDenoiser = denoiser;
-    const vk::Extent2D renderExtent = appliedDenoiser == DenoiserMode::Off ? displayExtent : dlssRenderExtent;
+    const vk::Extent2D renderExtent = appliedDenoiser == DenoiserMode::DlssRr ? dlssRenderExtent : displayExtent;
     targets.recreate(renderExtent, displayExtent);
     hiz.recreate(targets);
     rtxdi.recreate(renderExtent);
     nrc.recreate(renderExtent);
+    if (appliedDenoiser == DenoiserMode::NrdRelax) {
+        nrd.recreate(renderExtent);
+    } else {
+        nrd.release();
+    }
     camera.setRenderExtent(renderExtent);
     isDlssHistoryValid = false;
+    isNrdHistoryValid = false;
     // the exposure image starts at 1 again
     post.requestSnap();
 }
@@ -240,16 +247,23 @@ void Renderer::drawFrame()
         gameMode.emissiveTailMode != appliedGameMode.emissiveTailMode;
     if (isGameModeChanged) {
         isDlssHistoryValid = false;
+        isNrdHistoryValid = false;
     }
+    if (nrd.settings != appliedNrdSettings) {
+        isNrdHistoryValid = false;
+        appliedNrdSettings = nrd.settings;
+    }
+    const bool isLitNrd = isNrdEvaluated();
     const bool isCleanDlssInput = (extraFrameFlags & FrameFlag::CleanDlssInput) != 0;
     const uint32_t currentGlassFlags = glass.flags(rtScene.glassRowCount() > 0);
     const bool isIndirectActiveForDlss =
         indirectBounce != IndirectBounceMode::Off && (extraFrameFlags & FrameFlag::DlssInputDirectOnly) == 0;
     const bool isSpecularHitDistanceWritten =
-        ((isLitDlss && dlss.guides.isSpecularHitDistanceUsed) || debugView.view == DebugView::SpecularHitDistance) &&
+        ((isLitDlss && dlss.guides.isSpecularHitDistanceUsed) || isLitNrd ||
+         debugView.view == DebugView::SpecularHitDistance) &&
         indirectBounce != IndirectBounceMode::Off;
     const bool isDiffuseHitDistanceWritten =
-        isLitDlss && dlss.guides.isDiffuseHitDistanceUsed && indirectBounce != IndirectBounceMode::Off;
+        ((isLitDlss && dlss.guides.isDiffuseHitDistanceUsed) || isLitNrd) && indirectBounce != IndirectBounceMode::Off;
     const bool isReflectionMotionVectorsWritten =
         isLitDlss && dlss.guides.isReflectionMotionVectorsUsed && indirectBounce != IndirectBounceMode::Off;
     const bool isDisocclusionMaskWritten = (isLitDlss && dlss.guides.isDisocclusionMaskUsed) ||
@@ -262,6 +276,7 @@ void Renderer::drawFrame()
         isIndirectActiveForDlss && isSpecularHitDistanceWritten && !isCleanDlssInput;
     const bool isDiffuseHitDistanceScratchActive =
         isIndirectActiveForDlss && isDiffuseHitDistanceWritten && !isCleanDlssInput;
+    const bool isSplitSpecularActive = isLitNrd;
     if (isLitDlss &&
         (isSpecularHitDistanceWritten != appliedSpecularHitDistanceWritten ||
          isDiffuseHitDistanceWritten != appliedDiffuseHitDistanceWritten ||
@@ -509,11 +524,17 @@ void Renderer::drawFrame()
                frameNumber >= lastDiffuseHitDistanceScratchFrame + MAX_FRAMES_IN_FLIGHT) {
         targets.releaseDiffuseHitDistanceScratch();
     }
+    if (isSplitSpecularActive) {
+        targets.ensureSplitSpecular();
+        lastSplitSpecularFrame = frameNumber;
+    } else if (targets.hasSplitSpecular() && frameNumber >= lastSplitSpecularFrame + MAX_FRAMES_IN_FLIGHT) {
+        targets.releaseSplitSpecular();
+    }
     targets.prepareFrame(currentFrame, frameNumber, isLitPresented(), isSpecularHitDistanceWritten,
                          accumulationMode != DlssInputAccumulationMode::None, needsRawIndirectWeight,
                          blueNoise.descriptorIndex(), isDiffuseHitDistanceWritten, isReflectionMotionVectorsWritten,
                          isDisocclusionMaskWritten, needsDiStagnancy, isDlssDepthWritten,
-                         isSpecularHitDistanceScratchActive, isDiffuseHitDistanceScratchActive);
+                         isSpecularHitDistanceScratchActive, isDiffuseHitDistanceScratchActive, isSplitSpecularActive);
     const bool isGlassChanged = glass != appliedGlass && rtScene.glassRowCount() > 0;
     const bool isNrcChanged = isNrcOutputChanged(nrc.settings, appliedNrcSettings);
     prepareAccumulation(isDiModeChanged || isDiSettingsChanged || isJitterChanged || isGlassChanged || isNrcChanged ||
@@ -926,6 +947,7 @@ void Renderer::recordFrameCommands(vk::raii::CommandBuffer& cmd)
                               vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::AccessFlagBits2::eNone,
                               vk::AccessFlagBits2::eColorAttachmentWrite);
         targets.recordPendingInit(cmd);
+        nrd.recordPendingInit(cmd);
     }
 
     // also sizes the DGC buffers for this slot
@@ -1691,6 +1713,158 @@ const vk::raii::CommandBuffer& Renderer::recordReconstruction(const vk::raii::Co
         rtxdi.giReferenceBounces > 0 || isCacheView || rtxdi.isSecondaryResamplingEffective();
     const bool isCheckerboardIndirect = isIndirectEnabled && indirectBounce == IndirectBounceMode::RawPt &&
         !isGeneralIndirect && appliedGameMode.indirectResolution == GameIndirectResolution::Checkerboard;
+    const auto runGuideFinalize = [&](const vk::raii::CommandBuffer& targetCmd) {
+        if (isIndirectEnabled && (appliedSpecularHitDistanceScratchActive || appliedDiffuseHitDistanceScratchActive)) {
+            ZoneScopedN("GuideFinalize");
+            const vk::MemoryBarrier2 copySrcBarrier{
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite,
+            };
+            targetCmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &copySrcBarrier});
+            const vk::Extent2D extent = targets.getExtent();
+            const vk::ImageCopy copyRegion{
+                .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                .srcOffset = {0, 0, 0},
+                .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                .dstOffset = {0, 0, 0},
+                .extent = {extent.width, extent.height, 1},
+            };
+            if (appliedSpecularHitDistanceScratchActive) {
+                targetCmd.copyImage(targets.getSpecularHitDistanceImage(), vk::ImageLayout::eGeneral,
+                                    targets.getSpecularHitDistanceScratchImage(), vk::ImageLayout::eGeneral, copyRegion);
+            }
+            if (appliedDiffuseHitDistanceScratchActive) {
+                targetCmd.copyImage(targets.getDiffuseHitDistanceImage(), vk::ImageLayout::eGeneral,
+                                    targets.getDiffuseHitDistanceScratchImage(), vk::ImageLayout::eGeneral, copyRegion);
+            }
+            const vk::MemoryBarrier2 finalizeBarrier{
+                .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead |
+                    vk::AccessFlagBits2::eShaderStorageWrite,
+            };
+            targetCmd.pipelineBarrier2(
+                vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &finalizeBarrier});
+            dispatchFullscreen(targetCmd, shaderObjects.frameShaders.guideFinalize);
+        }
+    };
+
+    if (isNrdEvaluated() && nrd.isReady()) {
+        const auto now = std::chrono::steady_clock::now();
+        const float wallDeltaMs = lastFrameTime == std::chrono::steady_clock::time_point{}
+            ? 0.0f
+            : std::chrono::duration<float, std::milli>(now - lastFrameTime).count();
+        const float frameDeltaMs = fixedFrameDeltaMs.value_or(wallDeltaMs);
+        lastFrameTime = now;
+        isDlssHistoryValid = false;
+
+        runGuideFinalize(cmd);
+        const vk::MemoryBarrier2 prepareBarrier{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead |
+                vk::AccessFlagBits2::eShaderStorageWrite,
+        };
+        cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &prepareBarrier});
+        const float rawLastExp = post.getLastExposure().exposure;
+        const float nrdPreExposure =
+            (gameMode.isPreExposureEnabled && std::isfinite(rawLastExp) && rawLastExp > 1e-5f)
+            ? std::clamp(rawLastExp, 1e-4f, 1e4f)
+            : 1.0f;
+        const NrdPreparePushData prepPush{
+            .frameRoot = frameData.frameRootAddress(currentFrame),
+            .outViewZ = nrd.viewZStorageIndex(),
+            .outNormalRoughness = nrd.normalRoughnessStorageIndex(),
+            .outMotion = nrd.motionStorageIndex(),
+            .outDiffRadianceHitDist = nrd.diffInputStorageIndex(),
+            .outSpecRadianceHitDist = nrd.specInputStorageIndex(),
+            .preExposure = nrdPreExposure,
+            .defaultHitDistance = 0.1f,
+            .isDirectEnabled = isDirectEnabled ? 1u : 0u,
+            .isIndirectEnabled = isIndirectEnabled ? 1u : 0u,
+            .pad0 = 0u,
+        };
+        ShaderObjects::bindComputeShader(cmd, shaderObjects.frameShaders.nrdPrepare);
+        cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &prepPush, .size = sizeof(prepPush)}});
+        const vk::Extent2D renderExtent = targets.getExtent();
+        cmd.dispatch((renderExtent.width + kFullscreenTile - 1) / kFullscreenTile,
+                     (renderExtent.height + kFullscreenTile - 1) / kFullscreenTile, 1);
+
+        gpuTimer.end(cmd, GpuTimerScope::Combine);
+        gpuTimer.end(cmd, GpuTimerScope::Psr);
+        gpuTimer.end(cmd, GpuTimerScope::Glass);
+
+        const vk::MemoryBarrier2 nrdInputBarrier{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead |
+                vk::AccessFlagBits2::eShaderStorageWrite,
+        };
+        cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &nrdInputBarrier});
+
+        const GpuCameraData& cameraData = camera.cameraData;
+        const bool isReset = !isNrdHistoryValid || camera.isCut() || culling.isSceneLayoutChanged() ||
+            isLightSetChanged || isDiHistoryReset || isIndirectHistoryReset;
+        const NrdDenoiser::Frame nrdFrame{
+            .view = cameraData.view,
+            .proj = cameraData.proj,
+            .jitterPixels = cameraData.jitterOffset * 0.5f * glm::vec2(renderExtent.width, renderExtent.height),
+            .farZ = camera.getFarPlane(),
+            .frameDeltaMs = frameDeltaMs,
+            .frameNumber = frameNumber,
+            .frameSlot = currentFrame,
+            .isReset = isReset,
+        };
+        const vk::raii::CommandBuffer& postCmd =
+            recordIsolated(cmd, GpuTimerScope::Dlss, [&](const vk::raii::CommandBuffer& sdkCmd) {
+                nrd.evaluate(sdkCmd, nrdFrame);
+            });
+        isNrdHistoryValid = true;
+
+        const vk::MemoryBarrier2 compositeBarrier{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageWrite,
+        };
+        postCmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &compositeBarrier});
+        const NrdCompositePushData compPush{
+            .frameRoot = frameData.frameRootAddress(currentFrame),
+            .inDiffSampled = nrd.diffOutputSampledIndex(),
+            .inSpecSampled = nrd.specOutputSampledIndex(),
+            .invPreExposure = 1.0f / nrdPreExposure,
+            .pad0 = 0u,
+        };
+        ShaderObjects::bindComputeShader(postCmd, shaderObjects.frameShaders.nrdComposite);
+        postCmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &compPush, .size = sizeof(compPush)}});
+        postCmd.dispatch((renderExtent.width + kFullscreenTile - 1) / kFullscreenTile,
+                         (renderExtent.height + kFullscreenTile - 1) / kFullscreenTile, 1);
+
+        if ((frameGlassFlags & GlassFlag::Pass) != 0) {
+            const vk::MemoryBarrier2 glassBarrier{
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead |
+                    vk::AccessFlagBits2::eShaderStorageWrite,
+            };
+            postCmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &glassBarrier});
+            recordGlass(postCmd);
+        }
+        gpuTimer.end(postCmd, GpuTimerScope::Dlss);
+        gpuTimer.end(postCmd, GpuTimerScope::Accumulation);
+        post.record(postCmd, currentFrame, frameData.frameRootAddress(currentFrame), targets.noisyColorSampledIndex(),
+                    targets.getDisplayExtent(), frameDeltaMs * 1e-3f);
+        gpuTimer.end(postCmd, GpuTimerScope::Post);
+        return postCmd;
+    }
+    isNrdHistoryValid = false;
+
     const bool hasCheckerboardGuideFill = isCheckerboardIndirect &&
         (appliedSpecularHitDistanceWritten || appliedDiffuseHitDistanceWritten ||
          appliedReflectionMotionVectorsWritten);
@@ -1712,41 +1886,7 @@ const vk::raii::CommandBuffer& Renderer::recordReconstruction(const vk::raii::Co
     dispatchFullscreen(cmd, shaderObjects.getCombineShader(isDirectEnabled, isIndirectEnabled, hasSoftClamp,
                                                            isCheckerboardIndirect, hasAccumulation));
     gpuTimer.end(cmd, GpuTimerScope::Combine);
-    if (isIndirectEnabled && (appliedSpecularHitDistanceScratchActive || appliedDiffuseHitDistanceScratchActive)) {
-        ZoneScopedN("GuideFinalize");
-        const vk::MemoryBarrier2 copySrcBarrier{
-            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
-            .dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite,
-        };
-        cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &copySrcBarrier});
-        const vk::Extent2D extent = targets.getExtent();
-        const vk::ImageCopy copyRegion{
-            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-            .srcOffset = {0, 0, 0},
-            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-            .dstOffset = {0, 0, 0},
-            .extent = {extent.width, extent.height, 1},
-        };
-        if (appliedSpecularHitDistanceScratchActive) {
-            cmd.copyImage(targets.getSpecularHitDistanceImage(), vk::ImageLayout::eGeneral,
-                          targets.getSpecularHitDistanceScratchImage(), vk::ImageLayout::eGeneral, copyRegion);
-        }
-        if (appliedDiffuseHitDistanceScratchActive) {
-            cmd.copyImage(targets.getDiffuseHitDistanceImage(), vk::ImageLayout::eGeneral,
-                          targets.getDiffuseHitDistanceScratchImage(), vk::ImageLayout::eGeneral, copyRegion);
-        }
-        const vk::MemoryBarrier2 finalizeBarrier{
-            .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
-            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead |
-                vk::AccessFlagBits2::eShaderStorageWrite,
-        };
-        cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &finalizeBarrier});
-        dispatchFullscreen(cmd, shaderObjects.frameShaders.guideFinalize);
-    }
+    runGuideFinalize(cmd);
     // M9.2 / M9F SO-3: tile-indirect mirror Primary Surface Replacement runs before glass so glass-refined specular
     // hit distances are preserved (A12); dispatches 0 groups on mirror-free scenes
     if (isDlssEvaluated() && appliedGameMode.isPsrEnabled && isIndirectEnabled) {

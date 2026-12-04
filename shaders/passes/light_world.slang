@@ -208,6 +208,7 @@ GpuLight worldLight(GpuFrameRoot root, uint index)
     sun.intensity = push.sunIlluminance;
     sun.color = push.sunColor;
     sun.type = LightType.Directional;
+    sun.tanAngularRadius = push.sunTanAngularRadius;
     return sun;
 }
 

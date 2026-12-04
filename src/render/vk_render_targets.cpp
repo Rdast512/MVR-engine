@@ -104,6 +104,8 @@ RenderTargets::~RenderTargets()
     destroy(dlssDepthTarget);
     destroy(specularHitDistanceScratchTarget);
     destroy(diffuseHitDistanceScratchTarget);
+    destroy(directSpecularTarget);
+    destroy(indirectSpecularTarget);
     destroyVmaBuffer(vma, materialBins, materialBinsMemory);
     for (HostBuffer& buffer : frameTargets) {
         destroyHostBuffer(vma, buffer, nullptr);
@@ -262,6 +264,8 @@ void RenderTargets::destroyTargets()
     destroyTarget(dlssDepthTarget);
     destroyTarget(specularHitDistanceScratchTarget);
     destroyTarget(diffuseHitDistanceScratchTarget);
+    destroyTarget(directSpecularTarget);
+    destroyTarget(indirectSpecularTarget);
     isDlssInputAccumulationInitialized = false;
     isDlssInputAccumulationClearPending = false;
     isAccumulatedLayoutPending = false;
@@ -276,6 +280,7 @@ void RenderTargets::destroyTargets()
     isDlssDepthLayoutPending = false;
     isSpecularHitDistanceScratchLayoutPending = false;
     isDiffuseHitDistanceScratchLayoutPending = false;
+    isSplitSpecularLayoutPending = false;
     destroyVmaBuffer(vma, materialBins, materialBinsMemory);
     materialBinsDeviceAddress = 0;
     if (depthIndex != kNoneIndex) {
@@ -621,6 +626,28 @@ void RenderTargets::releaseDiffuseHitDistanceScratch()
     isDiffuseHitDistanceScratchLayoutPending = false;
 }
 
+void RenderTargets::ensureSplitSpecular()
+{
+    if (hasSplitSpecular()) {
+        return;
+    }
+    createTarget(directSpecularTarget, kDirectRadianceFormat, kStorageUsage, vk::ImageLayout::eGeneral,
+                 "DirectSpecular", extent);
+    createTarget(indirectSpecularTarget, kIndirectRadianceFormat, kStorageUsage | vk::ImageUsageFlagBits::eTransferDst,
+                 vk::ImageLayout::eGeneral, "IndirectSpecular", extent);
+    isSplitSpecularLayoutPending = true;
+}
+
+void RenderTargets::releaseSplitSpecular()
+{
+    if (!hasSplitSpecular()) {
+        return;
+    }
+    destroyTarget(directSpecularTarget);
+    destroyTarget(indirectSpecularTarget);
+    isSplitSpecularLayoutPending = false;
+}
+
 void RenderTargets::recordPendingInit(vk::raii::CommandBuffer& cmd)
 {
     static constexpr vk::ImageSubresourceRange kColorRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
@@ -676,6 +703,11 @@ void RenderTargets::recordPendingInit(vk::raii::CommandBuffer& cmd)
     if (isDiffuseHitDistanceScratchLayoutPending && hasDiffuseHitDistanceScratch()) {
         transitionLazy(*diffuseHitDistanceScratchTarget.image);
         isDiffuseHitDistanceScratchLayoutPending = false;
+    }
+    if (isSplitSpecularLayoutPending && hasSplitSpecular()) {
+        transitionLazy(*directSpecularTarget.image);
+        transitionLazy(*indirectSpecularTarget.image);
+        isSplitSpecularLayoutPending = false;
     }
     if (!isDlssInputAccumulationClearPending || dlssInputAccumulation.image == nullptr) {
         return;
@@ -759,7 +791,8 @@ void RenderTargets::prepareFrame(uint32_t frameSlot, uint32_t frameNumber, bool 
                                  bool isRawIndirectWeightWritten, uint32_t stbnTextureIndex,
                                  bool isDiffuseHitDistanceWritten, bool isReflectionMotionVectorsWritten,
                                  bool isDisocclusionMaskWritten, bool isDiStagnancyWritten, bool isDlssDepthWritten,
-                                 bool isSpecularHitDistanceScratchActive, bool isDiffuseHitDistanceScratchActive)
+                                 bool isSpecularHitDistanceScratchActive, bool isDiffuseHitDistanceScratchActive,
+                                 bool isSplitSpecularActive)
 {
     const auto guideSet = [this](uint32_t set)
     {
@@ -819,6 +852,10 @@ void RenderTargets::prepareFrame(uint32_t frameSlot, uint32_t frameNumber, bool 
             isSpecularHitDistanceScratchActive ? specularHitDistanceScratchTarget.sampledIndex : kNoneIndex,
         .diffuseHitDistanceScratch =
             isDiffuseHitDistanceScratchActive ? diffuseHitDistanceScratchTarget.sampledIndex : kNoneIndex,
+        .directSpecularStorage = isSplitSpecularActive ? directSpecularTarget.storageIndex : kNoneIndex,
+        .directSpecularSampled = isSplitSpecularActive ? directSpecularTarget.sampledIndex : kNoneIndex,
+        .indirectSpecularStorage = isSplitSpecularActive ? indirectSpecularTarget.storageIndex : kNoneIndex,
+        .indirectSpecularSampled = isSplitSpecularActive ? indirectSpecularTarget.sampledIndex : kNoneIndex,
     };
     isDiStagnancyHistoryValid = isDiStagnancyWritten;
 }

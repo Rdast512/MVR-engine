@@ -413,7 +413,7 @@ public struct GpuLight
     public float innerCone;
     public float outerCone;
     public uint instanceIndex;
-    public float pad0;
+    public float tanAngularRadius;
 };
 
 // a world row of type Triangle, the GpuLight row reinterpreted; matches src/core/types.hpp
@@ -638,7 +638,7 @@ public struct LightWorldPushData
     public uint triangleLightRefCount;
     public uint lightPdf;           // resource heap: storage view of the local light PDF's mip 0
     public uint lightPdfTexelCount; // mip 0 texels; every one is written each frame
-    public uint pad0;
+    public float sunTanAngularRadius;
 };
 
 public struct DominantLightsPushData
@@ -707,6 +707,32 @@ public struct LightPdfMipsPushData
     public uint dstImages[4]; // resource heap: storage views of the written mips, first levelCount valid
     public uint levelCount;
     public uint dstSide;      // side length of dstImages[0]
+};
+
+// 48 B, matches src/render/push_data.hpp: passes/nrd_prepare.slang
+public struct NrdPreparePushData
+{
+    public uint64_t frameRoot;
+    public uint outViewZ;
+    public uint outNormalRoughness;
+    public uint outMotion;
+    public uint outDiffRadianceHitDist;
+    public uint outSpecRadianceHitDist;
+    public float preExposure;
+    public float defaultHitDistance;
+    public uint isDirectEnabled;
+    public uint isIndirectEnabled;
+    public uint pad0;
+};
+
+// 24 B, matches src/render/push_data.hpp: passes/nrd_composite.slang
+public struct NrdCompositePushData
+{
+    public uint64_t frameRoot;
+    public uint inDiffSampled;
+    public uint inSpecSampled;
+    public float invPreExposure;
+    public uint pad0;
 };
 
 // matches src/core/types.hpp: what the trace helpers report under kDebugRays (raytracing/trace.slang)
@@ -856,6 +882,10 @@ public struct GpuTargets
     public uint dlssDepthStorage;             // R32F virtual HW depth for DLSS-RR (kNoneIndex when unused)
     public uint specularHitDistanceScratch;   // R16F sampled raw spec hit dist for guide_finalize
     public uint diffuseHitDistanceScratch;    // R16F sampled raw diff hit dist for guide_finalize
+    public uint directSpecularStorage;        // RGBA16F direct specular split for NRD RELAX (kNoneIndex unused)
+    public uint directSpecularSampled;
+    public uint indirectSpecularStorage;      // RGBA16F indirect specular split for NRD RELAX (kNoneIndex unused)
+    public uint indirectSpecularSampled;
 };
 
 // exposure histogram: bin 0 includes black, bin 255 is the ceiling

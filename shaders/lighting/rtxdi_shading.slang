@@ -52,47 +52,69 @@ bool isLocalLightBehindSurface(GpuLight light, float3 surfacePos, float3 geoNorm
     return dot(light.position - surfacePos, geoNormal) <= 0.0;
 }
 
-// directional lights are deltas: one shadow ray each shades them exactly, without RIS noise
-float3 shadeInfiniteLightsExactly(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin,
-                                  RTXDI_LightBufferRegion region)
+// directional lights with tanAngularRadius == 0 are deltas (1 exact shadow ray); > 0 jitter on the solar disk
+void shadeInfiniteLightsExactlySplit(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin,
+                                     RTXDI_LightBufferRegion region, uint2 pixel, uint frameIndex,
+                                     out float3 outDiffuse, out float3 outSpecular)
 {
+    outDiffuse = float3(0.0, 0.0, 0.0);
+    outSpecular = float3(0.0, 0.0, 0.0);
     if (region.numLights == 0u)
     {
-        return float3(0.0, 0.0, 0.0);
+        return;
     }
     const BrdfView brdfView =
         ENGINE_HOIST_RIS_BRDF ? gRtxdiBridge.risBrdf
                               : prepareBrdfView(surface.normal, surface.diffuseAlbedo, surface.specularF0,
                                                 surface.roughness, surface.viewDir);
-    float3 radiance = float3(0.0, 0.0, 0.0);
+    RTXDI_RandomSamplerState sunRng = RTXDI_InitRandomSampler(pixel, frameIndex, 59u);
     for (uint i = 0; i < region.numLights; ++i)
     {
         const RAB_LightInfo light = RAB_LoadLightInfo(region.firstLightIndex + i, false);
-        const RAB_LightSample sample = sampleDirectionalLight(light);
-        const float3 shade = shadeLightSamplePrepared(surface, brdfView, sample);
-        if (any(shade > 0.0))
+        const float2 uv = light.light.tanAngularRadius > 0.0
+                              ? ((kGameStbnSpec && gRtxdiBridge.stbnTexture != kNoneIndex)
+                                     ? sampleStbn2(gRtxdiBridge.stbnTexture, pixel, frameIndex, 10u + i)
+                                     : float2(RTXDI_GetNextRandom(sunRng), RTXDI_GetNextRandom(sunRng)))
+                              : float2(0.5, 0.5);
+        const RAB_LightSample sample = sampleDirectionalLight(light, uv);
+        float3 diffShade;
+        float3 specShade;
+        shadeLightSamplePreparedSplit(surface, brdfView, sample, diffShade, specShade);
+        if (any((diffShade + specShade) > 0.0))
         {
             float3 transmittance;
             if (traceDirectLightVisibility(root, spawnOrigin, sample, transmittance))
             {
-                radiance += shade * transmittance;
+                outDiffuse += diffShade * transmittance;
+                outSpecular += specShade * transmittance;
             }
         }
     }
-    return radiance;
+}
+
+float3 shadeInfiniteLightsExactly(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin,
+                                  RTXDI_LightBufferRegion region, uint2 pixel = uint2(0, 0), uint frameIndex = 0u)
+{
+    float3 diffuse;
+    float3 specular;
+    shadeInfiniteLightsExactlySplit(root, surface, spawnOrigin, region, pixel, frameIndex, diffuse, specular);
+    return diffuse + specular;
 }
 
 // M9F.1 evaluates the world-space cascade cell's deterministic top-K physical light fixtures (1 shadow ray each,
 // 3D STBN draw for fixture-CDF triangle selection + area UV when enabled).
 // Unbiased: RAB_GetLightSampleTargetPdfForSurface excludes these same fixture IDs from RIS / ReSTIR DI / BRDF MIS,
 // and each drawn triangle inside a multi-triangle fixture is scaled by fixture.totalFlux / triFlux.
-float3 shadeDominantLightsDeterministically(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin, uint2 pixel,
-                                            uint frameIndex)
+void shadeDominantLightsDeterministicallySplit(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin,
+                                                uint2 pixel, uint frameIndex, out float3 outDiffuse,
+                                                out float3 outSpecular)
 {
+    outDiffuse = float3(0.0, 0.0, 0.0);
+    outSpecular = float3(0.0, 0.0, 0.0);
     const uint domCount = min(gameDominantLightCount(root), 4u);
     if (domCount == 0u || root.dominantLightGrid == 0 || root.lightFixtures == 0)
     {
-        return float3(0.0, 0.0, 0.0);
+        return;
     }
     // M9F SO-4 / SO-10: reuse per-surface dominant cache and hoisted BrdfView
     const uint4 domFixtures = getDominantLightsForSurface(surface.position);
@@ -102,7 +124,6 @@ float3 shadeDominantLightsDeterministically(GpuFrameRoot root, RAB_Surface surfa
                                                 surface.roughness, surface.viewDir);
     GpuLightFixture* fixtures = bdaPtr<GpuLightFixture>(root.lightFixtures);
     RTXDI_RandomSamplerState domRng = RTXDI_InitRandomSampler(pixel, frameIndex, 53u);
-    float3 radiance = float3(0.0, 0.0, 0.0);
     for (uint slot = 0u; slot < domCount; ++slot)
     {
         const uint fixtureId =
@@ -133,13 +154,16 @@ float3 shadeDominantLightsDeterministically(GpuFrameRoot root, RAB_Surface surfa
                                   ? sampleStbn2(gRtxdiBridge.stbnTexture, pixel, frameIndex, 4u + slot)
                                   : float2(RTXDI_GetNextRandom(domRng), RTXDI_GetNextRandom(domRng));
             const RAB_LightSample sample = RAB_SamplePolymorphicLight(light, surface, uv);
-            const float3 shade = shadeLightSamplePrepared(surface, brdfView, sample);
-            if (any(shade > 0.0))
+            float3 diffShade;
+            float3 specShade;
+            shadeLightSamplePreparedSplit(surface, brdfView, sample, diffShade, specShade);
+            if (any((diffShade + specShade) > 0.0))
             {
                 float3 transmittance;
                 if (traceDirectLightVisibility(root, spawnOrigin, sample, transmittance))
                 {
-                    radiance += shade * transmittance;
+                    outDiffuse += diffShade * transmittance;
+                    outSpecular += specShade * transmittance;
                 }
             }
             continue;
@@ -153,7 +177,8 @@ float3 shadeDominantLightsDeterministically(GpuFrameRoot root, RAB_Surface surfa
                                              RTXDI_GetNextRandom(domRng), RTXDI_GetNextRandom(domRng));
         float weightSum = 0.0;
         float winTargetPdf = 0.0;
-        float3 winShade = float3(0.0, 0.0, 0.0);
+        float3 winDiff = float3(0.0, 0.0, 0.0);
+        float3 winSpec = float3(0.0, 0.0, 0.0);
         RAB_LightSample winSample = RAB_EmptyLightSample();
         [unroll]
         for (uint c = 0u; c < kFixtureRisCandidates; ++c)
@@ -173,8 +198,10 @@ float3 shadeDominantLightsDeterministically(GpuFrameRoot root, RAB_Surface surfa
             const float2 uv = c == 0u ? stbnBase.yz
                                       : float2(RTXDI_GetNextRandom(domRng), RTXDI_GetNextRandom(domRng));
             const RAB_LightSample candSample = RAB_SamplePolymorphicLight(light, surface, uv);
-            const float3 candShade = shadeLightSamplePrepared(surface, brdfView, candSample);
-            const float targetPdf = luminance(candShade);
+            float3 candDiff;
+            float3 candSpec;
+            shadeLightSamplePreparedSplit(surface, brdfView, candSample, candDiff, candSpec);
+            const float targetPdf = luminance(candDiff + candSpec);
             if (!(targetPdf > 0.0))
             {
                 continue;
@@ -185,7 +212,8 @@ float3 shadeDominantLightsDeterministically(GpuFrameRoot root, RAB_Surface surfa
             if (uSel * weightSum < risWeight)
             {
                 winTargetPdf = targetPdf;
-                winShade = candShade;
+                winDiff = candDiff;
+                winSpec = candSpec;
                 winSample = candSample;
             }
         }
@@ -195,9 +223,18 @@ float3 shadeDominantLightsDeterministically(GpuFrameRoot root, RAB_Surface surfa
             if (traceDirectLightVisibility(root, spawnOrigin, winSample, transmittance))
             {
                 const float invPdf = (weightSum * (1.0 / float(kFixtureRisCandidates))) / winTargetPdf;
-                radiance += winShade * (invPdf * transmittance);
+                outDiffuse += winDiff * (invPdf * transmittance);
+                outSpecular += winSpec * (invPdf * transmittance);
             }
         }
     }
-    return radiance;
+}
+
+float3 shadeDominantLightsDeterministically(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin, uint2 pixel,
+                                            uint frameIndex)
+{
+    float3 diffuse;
+    float3 specular;
+    shadeDominantLightsDeterministicallySplit(root, surface, spawnOrigin, pixel, frameIndex, diffuse, specular);
+    return diffuse + specular;
 }

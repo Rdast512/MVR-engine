@@ -10,6 +10,7 @@
 #include "scene/vk_scene.hpp"
 #include "vk_dgc.hpp"
 #include "vk_dlss.hpp"
+#include "vk_nrd.hpp"
 #include "vk_post.hpp"
 #include "vk_gpu_timer.hpp"
 #include "vk_hiz.hpp"
@@ -114,9 +115,11 @@ public:
     [[nodiscard]] WorldLights& getWorldLights() noexcept { return worldLights; }
     [[nodiscard]] RayTracingScene& getRayTracingScene() noexcept { return rtScene; }
     [[nodiscard]] Dlss& getDlss() noexcept { return dlss; }
+    [[nodiscard]] NrdDenoiser& getNrd() noexcept { return nrd; }
     [[nodiscard]] PostProcess& getPost() noexcept { return post; }
-    // the next Lit frame starts DLSS-RR without history
+    // the next Lit frame starts DLSS-RR / NRD without history
     void resetDlssHistory() noexcept { isDlssHistoryValid = false; }
+    void resetNrdHistory() noexcept { isNrdHistoryValid = false; }
     // lab/check isolation: next active NRC frame recreates a fresh network so weights never bleed across runs
     void requestNrcNetworkReset() noexcept { isNrcResetRequested = true; }
     // extra GpuFrameRoot::frameFlags bits for self-test runners (ENGINE_DLSS_CHECK, m8 I14 F25)
@@ -134,6 +137,11 @@ public:
     [[nodiscard]] bool isDlssEvaluated() const
     {
         return isLitPresented() && appliedDenoiser == DenoiserMode::DlssRr;
+    }
+    // NRD RELAX denoises demodulated diffuse+specular noisy inputs into noisyColor (1x native renderExtent == displayExtent)
+    [[nodiscard]] bool isNrdEvaluated() const
+    {
+        return isLitPresented() && appliedDenoiser == DenoiserMode::NrdRelax;
     }
     // the Accumulation AA mode runs: post reads the running mean of noisyColor
     [[nodiscard]] bool isAccumulationActive() const
@@ -292,6 +300,7 @@ private:
     uint32_t lastDlssDepthFrame = 0;
     uint32_t lastSpecularHitDistanceScratchFrame = 0;
     uint32_t lastDiffuseHitDistanceScratchFrame = 0;
+    uint32_t lastSplitSpecularFrame = 0;
     bool appliedSpecularHitDistanceWritten = false;
     bool appliedDiffuseHitDistanceWritten = false;
     bool appliedReflectionMotionVectorsWritten = false;
@@ -331,8 +340,10 @@ private:
     };
     std::optional<PendingPresent> pendingPresent;
     Dlss dlss;
+    NrdDenoiser nrd;
     // the denoiser the targets were built for; see denoiser
     DenoiserMode appliedDenoiser = DenoiserMode::DlssRr;
+    NrdDenoiser::Settings appliedNrdSettings{};
     // frames in the running mean, 0 while the Accumulation mode is not active
     uint32_t accumulatedFrames = 0;
     uint32_t lastAccumulationFrameLimit = 0;
@@ -345,6 +356,7 @@ private:
     PostProcess post;
     // false after a resize or a frame without the Lit view: the next evaluation resets DLSS history
     bool isDlssHistoryValid = false;
+    bool isNrdHistoryValid = false;
     Dlss::Guides appliedDlssGuides{};
     NrcCache::Settings appliedNrcSettings{};
     bool appliedJitterEnabled = true;

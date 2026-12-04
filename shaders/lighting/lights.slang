@@ -119,3 +119,44 @@ public float punctualLightWeightForVolume(GpuLight light, float3 center, float r
     const float meanDistance = averageDistanceToVolume(distance, radius);
     return luminance(light.color * light.intensity) / (meanDistance * meanDistance);
 }
+
+// Shirley-Chiu concentric square-to-disk mapping on [-1, 1]^2
+public float2 sampleConcentricDisk(float2 u)
+{
+    const float2 uOffset = 2.0 * u - 1.0;
+    if (uOffset.x == 0.0 && uOffset.y == 0.0)
+    {
+        return float2(0.0, 0.0);
+    }
+    float theta;
+    float r;
+    if (abs(uOffset.x) > abs(uOffset.y))
+    {
+        r = uOffset.x;
+        theta = (kPi * 0.25) * (uOffset.y / uOffset.x);
+    }
+    else
+    {
+        r = uOffset.y;
+        theta = (kPi * 0.5) - (kPi * 0.25) * (uOffset.x / uOffset.y);
+    }
+    float sinTheta;
+    float cosTheta;
+    sincos(theta, sinTheta, cosTheta);
+    return r * float2(cosTheta, sinTheta);
+}
+
+// uniform tangent-disk perturbation around towardLight (matching Solis's sampleSunDirection)
+public float3 sampleSunDirection(float3 towardLight, float tanAngularRadius, float2 u)
+{
+    const float3 dir = normalize(towardLight);
+    if (!(tanAngularRadius > 0.0))
+    {
+        return dir;
+    }
+    float3 tangent;
+    float3 bitangent;
+    buildOrthonormalBasis(dir, tangent, bitangent);
+    const float2 disk = sampleConcentricDisk(u) * tanAngularRadius;
+    return normalize(dir + tangent * disk.x + bitangent * disk.y);
+}

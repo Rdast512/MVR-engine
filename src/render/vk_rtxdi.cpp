@@ -643,6 +643,41 @@ RtxdiContext::Settings RtxdiContext::analogUniformRisSettings()
     return s;
 }
 
+RtxdiContext::Settings RtxdiContext::solisSettings()
+{
+    // Based on D:\Solis (Variables.h:205-219, RTXDIRenderer.cpp:61-124): Uniform 8+1+0 candidates,
+    // initial visibility, Basic temporal M=20 (fallback + visibility shortcut + boiling filter enabled for emissive
+    // triangles), Pairwise spatial with 1 LowDiscrepancy sample (radius 32 px, boost 8, discount naive samples),
+    // fresh final visibility
+    Settings s = nvidiaSettings();
+    s.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode::Uniform;
+    s.localLightSamples.fill(8);
+    s.infiniteLightSamples = 1;
+    s.brdfSamples = 0;
+    s.isInitialVisibilityEnabled = true;
+    s.areInfiniteLightsShadedExactly = false;
+    s.areLightTilesPerPixel = false;
+    s.maxHistoryLength = 20;
+    s.temporalBiasCorrection = ReSTIRDI_TemporalBiasCorrectionMode::Basic;
+    s.isVisibilityShortcutEnabled = true;
+    s.isFallbackSamplingEnabled = true;
+    s.isPermutationSamplingEnabled = false;
+    s.spatialSamples = 1;
+    s.disocclusionBoostSamples = 8;
+    s.disocclusionHistoryLength = 0;
+    s.samplingRadius = 32.0f;
+    s.spatialBiasCorrection = ReSTIRDI_SpatialBiasCorrectionMode::Pairwise;
+    s.spatialSamplingMode = ReSTIRDI_SpatialSamplingMode::LowDiscrepancy;
+    s.isMaterialSimilarityTestEnabled = false;
+    s.isNaiveSamplesDiscounted = true;
+    s.depthThreshold = 0.1f;
+    s.normalThreshold = 0.5f;
+    s.isBoilingFilterEnabled = true;
+    s.boilingFilterStrength = 0.2f;
+    s.isFinalVisibilityReused = false;
+    return s;
+}
+
 RtxdiContext::GiSettings RtxdiContext::nvidiaGiSettings()
 {
     const RTXDI_GITemporalResamplingParameters temporal = rtxdi::GetDefaultReSTIRGITemporalResamplingParams();
@@ -708,6 +743,17 @@ RtxdiContext::GiSettings RtxdiContext::tunedGiSettings()
     settings.isFullTileBoilingFilterEnabled = true;
     // m8 I16 phase 2c: the sun outside X2's RIS takes the courtyard's dim tiles from -7.0% to -0.7% against eight
     // bounces at no measured cost; noise unchanged
+    settings.areInfiniteLightsShadedExactly = true;
+    return settings;
+}
+
+RtxdiContext::GiSettings RtxdiContext::solisGiSettings()
+{
+    // Solis uses deterministic all-light evaluation in DDGI; mirror deterministic infinite sun + firefly clamping for
+    // NRC path vertices
+    GiSettings settings = defaultGiSettings();
+    settings.isFireflyClampEnabled = true;
+    settings.isSecondaryRoughnessFloorEnabled = true;
     settings.areInfiniteLightsShadedExactly = true;
     return settings;
 }
@@ -815,10 +861,16 @@ void RtxdiContext::configure()
     temporal.enablePermutationSampling = settings.isPermutationSamplingEnabled ? 1u : 0u;
     context.SetTemporalResamplingParameters(temporal);
 
-    // M8.1 BUG-C2: StratifiedLowDiscrepancy walks pairs of quadrants; normalize non-zero counts to even [2, 32]
-    constexpr auto normalizeSpatialCount = [](uint32_t count) -> uint32_t {
+    // StratifiedLowDiscrepancy walks pairs of quadrants (even [2, 32]); LowDiscrepancy allows 1+ single-neighbor walk
+    const auto normalizeSpatialCount = [&](uint32_t count) -> uint32_t {
         constexpr uint32_t kMaxSpatialSamples = 32;
-        return count == 0u ? 0u : (std::clamp(count, 2u, kMaxSpatialSamples) + 1u) & ~1u;
+        if (count == 0u) {
+            return 0u;
+        }
+        if (settings.spatialSamplingMode == ReSTIRDI_SpatialSamplingMode::LowDiscrepancy) {
+            return std::min(count, kMaxSpatialSamples);
+        }
+        return (std::clamp(count, 2u, kMaxSpatialSamples) + 1u) & ~1u;
     };
     RTXDI_DISpatialResamplingParameters spatial = context.GetSpatialResamplingParameters();
     spatial.numSamples = normalizeSpatialCount(settings.spatialSamples);
@@ -828,9 +880,10 @@ void RtxdiContext::configure()
     spatial.depthThreshold = settings.depthThreshold;
     spatial.normalThreshold = settings.normalThreshold;
     spatial.enableMaterialSimilarityTest = settings.isMaterialSimilarityTestEnabled ? 1u : 0u;
+    spatial.discountNaiveSamples = settings.isNaiveSamplesDiscounted ? 1u : 0u;
     // without temporal reuse every reservoir has M == 1, which would trigger the disocclusion boost on every pixel
     spatial.targetHistoryLength = isSpatialOnly ? 0u : settings.disocclusionHistoryLength;
-    spatial.neighborOffsetSamplingMode = kNeighborSamplingMode;
+    spatial.neighborOffsetSamplingMode = settings.spatialSamplingMode;
     context.SetSpatialResamplingParameters(spatial);
 
     context.SetBoilingFilterParameters(RTXDI_BoilingFilterParameters{
@@ -1031,7 +1084,9 @@ void RtxdiContext::prepareFrame(uint32_t frameSlot, uint32_t frameIndex, bool is
         .giHistoryReductionStrength = giSettings.historyReductionStrength,
         .diFlags = (areDiInfiniteLightsExact() ? DiFlag::ExactInfiniteLights : 0u) |
             (settings.areLightTilesPerPixel ? DiFlag::PerPixelLightTiles : 0u),
-        .diNeighborOffsets = diNeighborOffsets.address,
+        .diNeighborOffsets = appliedSettings.spatialSamplingMode == ReSTIRDI_SpatialSamplingMode::LowDiscrepancy
+                                 ? neighborOffsets.address
+                                 : diNeighborOffsets.address,
         .pathLocalLightSamples = pathLocalLightSamples(),
         .regirCellCount = regirCellCount,
         // M9F N2 / SO-12: only populate when RegirBiasFix is active (0.00 ms on 1.0 ReGIR)

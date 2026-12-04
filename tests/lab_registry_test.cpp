@@ -80,7 +80,8 @@ int main()
           "frame.denoiser=off frame.aa=accumulation frame.accumulationFrames=64", "di.temporalOnly=1", "di=tuned gi=tuned",
           "pipeline=targetRis", "pipeline=rtxpt", "pipeline=rtxdi",
           "pipeline=rtxgi", "pipeline=gameBalanced", "pipeline=game", "pipeline=gameSharc", "pipeline=gameRestir",
-          "pipeline=gameClean", "pipeline=gameSmooth",
+          "pipeline=gameClean", "pipeline=gameSmooth", "pipeline=solis", "di=solis gi=solis",
+          "frame.denoiser=nrdRelax nrd.maxFrames=16 nrd.atrousIterations=4 nrd.antiFirefly=0",
           "frame.directMode=off frame.indirectBounce=off frame.radianceCache=off",
           "frame.radianceCache=sharc", "frame.radianceCache=sharc sharc.capacityShift=20 sharc.debugMode=occupancy"}) {
         const LabConfigParse parse = parseLabConfig(text);
@@ -117,6 +118,7 @@ int main()
             std::pair{"gameRestir", PipelinePreset::GameRestir},
             std::pair{"gameClean", PipelinePreset::GameCleanMotion},
             std::pair{"gameSmooth", PipelinePreset::GameSmoothQuality},
+            std::pair{"solis", PipelinePreset::Solis},
         };
         for (size_t i = 0; i < kPresets.size(); ++i) {
             const auto& [name, preset] = kPresets[i];
@@ -238,7 +240,8 @@ int main()
     for (const PipelinePreset preset :
          {PipelinePreset::EngineTargetRis, PipelinePreset::RtxptAnalog, PipelinePreset::RtxdiAnalog,
           PipelinePreset::RtxgiAnalog, PipelinePreset::GameBalancedNrc, PipelinePreset::GamePureVulkanSharc,
-          PipelinePreset::GameRestir, PipelinePreset::GameCleanMotion, PipelinePreset::GameSmoothQuality}) {
+          PipelinePreset::GameRestir, PipelinePreset::GameCleanMotion, PipelinePreset::GameSmoothQuality,
+          PipelinePreset::Solis}) {
         comparisons.push_back(pipelinePresetConfig(preset));
     }
     comparisons.emplace_back();

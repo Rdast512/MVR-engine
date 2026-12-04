@@ -116,6 +116,8 @@ void WorldLights::recordUpdate(const vk::raii::CommandBuffer& cmd, uint32_t fram
     const float elevation = glm::radians(sun.elevationDegrees);
     const glm::vec3 towardSun{std::cos(elevation) * std::cos(azimuth), std::sin(elevation),
                               std::cos(elevation) * std::sin(azimuth)};
+    const float sunHalfAngleRadians = glm::radians(std::max(sun.angularDiameterDegrees, 0.0f) * 0.5f);
+    const float sunTanAngularRadius = sun.isSoftShadowsEnabled ? std::tan(sunHalfAngleRadians) : 0.0f;
     // readers wait for the compute timeline, which covers these writes. The slot's earlier readers are done: its own
     // frame by the slot fence, the next frame (previous-frame rows) by this submit's ray timeline wait
     const LightWorldPushData push{
@@ -128,7 +130,7 @@ void WorldLights::recordUpdate(const vk::raii::CommandBuffer& cmd, uint32_t fram
         .triangleLightRefCount = rtScene.triangleLightCount(),
         .lightPdf = lightPdf.mip0,
         .lightPdfTexelCount = lightPdf.texelCount,
-        .pad0 = 0,
+        .sunTanAngularRadius = sunTanAngularRadius,
     };
     ShaderObjects::bindComputeShader(cmd, shaderObjects.frameShaders.lightWorld);
     cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &push, .size = sizeof(push)}});

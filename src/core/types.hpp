@@ -761,7 +761,8 @@ struct alignas(16) GpuLight
     float outerCone = 0.785398163f;
     // owning entity, absolute: shifts down on unload like every entity id
     uint32_t instanceIndex = 0;
-    float pad0 = 0.0f;
+    // tan(half_angle) for Directional sun soft-shadow disk sampling; 0 = exact delta
+    float tanAngularRadius = 0.0f;
 };
 static_assert(sizeof(GpuLight) == 64, "GpuLight must stay 64 B");
 static_assert(offsetof(GpuLight, position) == 0);
@@ -773,7 +774,7 @@ static_assert(offsetof(GpuLight, type) == 44);
 static_assert(offsetof(GpuLight, innerCone) == 48);
 static_assert(offsetof(GpuLight, outerCone) == 52);
 static_assert(offsetof(GpuLight, instanceIndex) == 56);
-static_assert(offsetof(GpuLight, pad0) == 60);
+static_assert(offsetof(GpuLight, tanAngularRadius) == 60);
 
 // a world light row of type Triangle (spec/m7/e2_emissive_triangles.md), the GpuLight row reinterpreted: type at the
 // same offset. One emitting triangle, radiance constant over it
@@ -1133,8 +1134,13 @@ struct GpuTargets
     // R16F sampled raw hit distances copied before guide_finalize repairs SingleLobe / ReSTIR GI holes
     uint32_t specularHitDistanceScratch = kNoneIndex;
     uint32_t diffuseHitDistanceScratch = kNoneIndex;
+    // RGBA16F split specular radiance for NRD RELAX denoising (lazy; kNoneIndex outside NRD RELAX)
+    uint32_t directSpecularStorage = kNoneIndex;
+    uint32_t directSpecularSampled = kNoneIndex;
+    uint32_t indirectSpecularStorage = kNoneIndex;
+    uint32_t indirectSpecularSampled = kNoneIndex;
 };
-static_assert(sizeof(GpuTargets) == 256);
+static_assert(sizeof(GpuTargets) == 272);
 static_assert(offsetof(GpuTargets, stbnTexture) == 220);
 static_assert(offsetof(GpuTargets, diffuseHitDistanceStorage) == 224);
 static_assert(offsetof(GpuTargets, reflectionMotionVectorsStorage) == 228);

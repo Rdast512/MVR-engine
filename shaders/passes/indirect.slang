@@ -589,6 +589,11 @@ void indirectMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
     {
         storageTex2D<float4, kImageFormatRgba16f>(targets.indirectRadianceStorage)[pixel] =
             float4(0.0, 0.0, 0.0, 0.0);
+        if (targets.indirectSpecularStorage != kNoneIndex)
+        {
+            storageTex2D<float4, kImageFormatRgba16f>(targets.indirectSpecularStorage)[pixel] =
+                float4(0.0, 0.0, 0.0, 0.0);
+        }
         if (isNrcPathCompiled)
         {
             if (targets.rawIndirectWeightStorage != kNoneIndex)
@@ -639,6 +644,11 @@ void indirectMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
         {
             storageTex2D<float4, kImageFormatRgba16f>(targets.indirectRadianceStorage)[pixel] =
                 float4(0.0, 0.0, 0.0, 1.0);
+            if (targets.indirectSpecularStorage != kNoneIndex)
+            {
+                storageTex2D<float4, kImageFormatRgba16f>(targets.indirectSpecularStorage)[pixel] =
+                    float4(0.0, 0.0, 0.0, 1.0);
+            }
             if (targets.rawIndirectWeightStorage != kNoneIndex)
             {
                 storageTex2D<float4, kImageFormatRgba16f>(targets.rawIndirectWeightStorage)[pixel] =
@@ -674,12 +684,14 @@ void indirectMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
         isNrcPathCompiled && root.cacheConstants != 0 && bdaPtr<GpuNrcConstants>(root.cacheConstants)->counters != 0;
 
     RTXDI_GIReservoir reservoir = RTXDI_EmptyGIReservoir();
-    float3 rawRadiance = float3(0.0, 0.0, 0.0);
+    float3 rawDiffuseRadiance = float3(0.0, 0.0, 0.0);
+    float3 rawSpecularRadiance = float3(0.0, 0.0, 0.0);
     float4 rawWeightAndLum = float4(0.0, 0.0, 0.0, 0.0);
     float nrcWeightSum = 0.0;
     float selectedNrcProb = 0.0;
     float3 selectedNrcW = float3(0.0, 0.0, 0.0);
     float selectedNrcLum = 0.0;
+    bool selectedNrcIsSpecular = false;
     RAB_Surface nrcSurface = {};
     float nrcHitDistance = 0.0;
     bool hasNrcHit = false;
@@ -748,7 +760,15 @@ void indirectMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
                 {
                     primaryWeight *= rawReconnectionTransmittance(root, bounce.ray.Origin, res.x2Position);
                 }
-                rawRadiance += (res.radiance * primaryWeight) * sppScale;
+                const float3 weightedBounce = (res.radiance * primaryWeight) * sppScale;
+                if (bounce.isSpecularLobe)
+                {
+                    rawSpecularRadiance += weightedBounce;
+                }
+                else
+                {
+                    rawDiffuseRadiance += weightedBounce;
+                }
                 if (hasNrcQuery)
                 {
                     // Unbiased weighted reservoir sampling for the single per-pixel NRC query across 1..4 passes:
@@ -777,6 +797,7 @@ void indirectMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
                         selectedNrcW = candW;
                         selectedNrcProb = candProb;
                         selectedNrcLum = min(luminance(res.radiance), 65504.0);
+                        selectedNrcIsSpecular = bounce.isSpecularLobe;
                         nrcSurface = res.terminalSurface;
                         nrcHitDistance = res.terminalHitDist;
                         hasNrcHit = true;
@@ -858,15 +879,28 @@ void indirectMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
 
     const float specularHitDistance = specHitCount > 0.0 ? (specHitDistSum / specHitCount) : 0.0;
     const float diffuseHitDistance = diffHitCount > 0.0 ? (diffHitDistSum / diffHitCount) : 0.0;
+    const bool splitIndirect = targets.indirectSpecularStorage != kNoneIndex;
     if (hasNrcHit && isRawIndirect)
     {
         const float3 finalNrcW = selectedNrcW * (nrcWeightSum / selectedNrcProb);
-        rawWeightAndLum = float4(min(finalNrcW, float3(65504.0, 65504.0, 65504.0)), selectedNrcLum);
+        const float encodedLum = selectedNrcIsSpecular ? -max(selectedNrcLum, 1.0e-4) : selectedNrcLum;
+        rawWeightAndLum = float4(min(finalNrcW, float3(65504.0, 65504.0, 65504.0)), encodedLum);
     }
 
     if (isRawIndirect)
     {
-        storageTex2D<float4, kImageFormatRgba16f>(targets.indirectRadianceStorage)[pixel] = float4(rawRadiance, 1.0);
+        if (splitIndirect)
+        {
+            storageTex2D<float4, kImageFormatRgba16f>(targets.indirectRadianceStorage)[pixel] =
+                float4(rawDiffuseRadiance, 1.0);
+            storageTex2D<float4, kImageFormatRgba16f>(targets.indirectSpecularStorage)[pixel] =
+                float4(rawSpecularRadiance, 1.0);
+        }
+        else
+        {
+            storageTex2D<float4, kImageFormatRgba16f>(targets.indirectRadianceStorage)[pixel] =
+                float4(rawDiffuseRadiance + rawSpecularRadiance, 1.0);
+        }
         if (isNrcPathCompiled && targets.rawIndirectWeightStorage != kNoneIndex)
         {
             storageTex2D<float4, kImageFormatRgba16f>(targets.rawIndirectWeightStorage)[pixel] = rawWeightAndLum;

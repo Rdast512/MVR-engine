@@ -37,10 +37,13 @@ public:
     struct Sun
     {
         bool isEnabled = true;
+        bool isSoftShadowsEnabled = false;
         // degrees from +X toward +Z, around +Y (up)
         float azimuthDegrees = 0.0f;
         // degrees above the horizon
         float elevationDegrees = 0.0f;
+        // apparent angular diameter in degrees (Solis default: 0.533 deg solar disk)
+        float angularDiameterDegrees = 0.533f;
         // lux, as glTF directional intensity
         float illuminance = 0.0f;
         glm::vec3 color{1.0f};

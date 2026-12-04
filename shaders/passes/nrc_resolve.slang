@@ -84,14 +84,19 @@ void nrcResolveMain(uint3 id : SV_DispatchThreadID)
             ? storageTex2D<float4, kImageFormatRgba16f>(targets.rawIndirectWeightStorage)[id.xy]
             : float4(0.0, 0.0, 0.0, 0.0);
         const bool isValid = isInBounds && any(weightAndLum.rgb > 0.0);
+        const bool isSpecularSelected = weightAndLum.a < 0.0;
+        const bool isSpecularBranch = targets.indirectSpecularStorage != kNoneIndex && isSpecularSelected;
+        const float rawLum = abs(weightAndLum.a);
         // before any early return: wave ops require uniform control flow across the tile
-        countNrcHealth(nrcConstants, isQueried, isAnswerFinite, luminance(cached), isQueried ? weightAndLum.a : 0.0);
+        countNrcHealth(nrcConstants, isQueried, isAnswerFinite, luminance(cached), isQueried ? rawLum : 0.0);
         if (!isValid || !any(cached > 0.0))
         {
             return;
         }
-        // Material AO applies to the NRC cache term only (engine spec §11.6, M8.1 BUG-E2)
-        const float ao = tex2D(gRtxdiBridge.current.sampled[kGuideDiffuseAlbedo]).Load(int3(int2(id.xy), 0)).a;
+        // Material AO applies to diffuse NRC tails only (not specular reflection tails)
+        const float ao = isSpecularSelected
+            ? 1.0
+            : tex2D(gRtxdiBridge.current.sampled[kGuideDiffuseAlbedo]).Load(int3(int2(id.xy), 0)).a;
         float3 added = cached * ao;
         if (any(added > 0.0) && isFiniteFloat3(added))
         {
@@ -100,22 +105,24 @@ void nrcResolveMain(uint3 id : SV_DispatchThreadID)
             if ((constants.giFlags & kGiFlagFireflyClamp) != 0)
             {
                 const float addedLum = luminance(added);
-                const float totalLum = weightAndLum.a + addedLum;
+                const float totalLum = rawLum + addedLum;
                 if (totalLum > maxIndirectRadiance)
                 {
                     const float allowedAdded =
-                        max(softKneeLuminance(totalLum, maxIndirectRadiance) - weightAndLum.a, 0.0);
+                        max(softKneeLuminance(totalLum, maxIndirectRadiance) - rawLum, 0.0);
                     if (addedLum > allowedAdded)
                     {
                         added *= allowedAdded / max(addedLum, 1.0e-6);
                     }
                 }
             }
-            const float3 tracedOut = storageTex2D<float4, kImageFormatRgba16f>(targets.indirectRadianceStorage)[id.xy].rgb;
+            const uint dstStorage =
+                isSpecularBranch ? targets.indirectSpecularStorage : targets.indirectRadianceStorage;
+            const float3 tracedOut = storageTex2D<float4, kImageFormatRgba16f>(dstStorage)[id.xy].rgb;
             const float3 total = tracedOut + added * weightAndLum.rgb;
             if (isFiniteFloat3(total))
             {
-                storageTex2D<float4, kImageFormatRgba16f>(targets.indirectRadianceStorage)[id.xy] = float4(total, 1.0);
+                storageTex2D<float4, kImageFormatRgba16f>(dstStorage)[id.xy] = float4(total, 1.0);
             }
         }
         return;

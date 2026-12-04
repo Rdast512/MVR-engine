@@ -9,6 +9,7 @@ set(RENDER_SOURCES
     vk_hiz.cpp
     vk_indirect.cpp
     vk_meshlet_culling.cpp
+    vk_nrd.cpp
     vk_nrc.cpp
     vk_render_targets.cpp
     vk_renderer.cpp
@@ -23,6 +24,7 @@ set(RENDER_SOURCES
 add_library(engine_render SHARED ${RENDER_SOURCES})
 target_compile_definitions(engine_render PRIVATE ENGINE_LOG_DLL=\"render\")
 target_link_libraries(engine_render PUBLIC engine_build_config engine_core engine_util engine_scene ThirdParty::all)
+target_link_libraries(engine_render PRIVATE ThirdParty::nrd)
 target_precompile_headers(engine_render PRIVATE ${PCH_HEADER})
 
 if (WIN32)

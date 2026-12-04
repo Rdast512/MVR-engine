@@ -44,11 +44,15 @@ float3 fillCheckerboardIndirect(GpuTargets targets, int2 pixel)
     float3 sum = float3(0.0, 0.0, 0.0);
     float wSum = 0.0;
     float specDistSum = 0.0;
+    float specDistWSum = 0.0;
     float diffDistSum = 0.0;
+    float diffDistWSum = 0.0;
     float2 reflMvSum = float2(0.0, 0.0);
     float3 fallbackSum = float3(0.0, 0.0, 0.0);
     float fallbackSpecDistSum = 0.0;
+    float fallbackSpecDistCount = 0.0;
     float fallbackDiffDistSum = 0.0;
+    float fallbackDiffDistCount = 0.0;
     float2 fallbackReflMvSum = float2(0.0, 0.0);
     float fallbackCount = 0.0;
     [unroll]
@@ -64,12 +68,22 @@ float3 fillCheckerboardIndirect(GpuTargets targets, int2 pixel)
             fillSpecDist ? storageTex2D<float, kImageFormatR16f>(targets.specularHitDistanceStorage)[nb] : 0.0;
         const float nbDiffDist =
             fillDiffDist ? storageTex2D<float, kImageFormatR16f>(targets.diffuseHitDistanceStorage)[nb] : 0.0;
+        const bool validSpecDist = fillSpecDist && nbSpecDist > 0.0 && isfinite(nbSpecDist);
+        const bool validDiffDist = fillDiffDist && nbDiffDist > 0.0 && isfinite(nbDiffDist);
         const float2 nbReflMv =
             fillReflMv ? storageTex2D<float2, kImageFormatRg16f>(targets.reflectionMotionVectorsStorage)[nb]
                        : float2(0.0, 0.0);
         fallbackSum += nbInd.rgb;
-        fallbackSpecDistSum += nbSpecDist;
-        fallbackDiffDistSum += nbDiffDist;
+        if (validSpecDist)
+        {
+            fallbackSpecDistSum += nbSpecDist;
+            fallbackSpecDistCount += 1.0;
+        }
+        if (validDiffDist)
+        {
+            fallbackDiffDistSum += nbDiffDist;
+            fallbackDiffDistCount += 1.0;
+        }
         fallbackReflMvSum += nbReflMv;
         fallbackCount += 1.0;
         const uint4 nbSurf = uint4Tex2D(targets.current.sampled[kGuideSurface]).Load(int3(nb, 0));
@@ -83,8 +97,16 @@ float3 fillCheckerboardIndirect(GpuTargets targets, int2 pixel)
         const float wN = (nDot * nDot) * (nDot * nDot);
         const float w = wD * wN;
         sum += nbInd.rgb * w;
-        specDistSum += nbSpecDist * w;
-        diffDistSum += nbDiffDist * w;
+        if (validSpecDist)
+        {
+            specDistSum += nbSpecDist * w;
+            specDistWSum += w;
+        }
+        if (validDiffDist)
+        {
+            diffDistSum += nbDiffDist * w;
+            diffDistWSum += w;
+        }
         reflMvSum += nbReflMv * w;
         wSum += w;
     }
@@ -92,15 +114,19 @@ float3 fillCheckerboardIndirect(GpuTargets targets, int2 pixel)
     if (useWeighted || fallbackCount > 0.0)
     {
         const float invNorm = useWeighted ? (1.0 / wSum) : (1.0 / fallbackCount);
-        if (fillSpecDist)
+        if (fillSpecDist && (specDistWSum > 1.0e-5 || fallbackSpecDistCount > 0.0))
         {
-            const float d = (useWeighted ? specDistSum : fallbackSpecDistSum) * invNorm;
+            const float d = specDistWSum > 1.0e-5
+                ? (specDistSum / specDistWSum)
+                : (fallbackSpecDistSum / fallbackSpecDistCount);
             storageTex2D<float, kImageFormatR16f>(targets.specularHitDistanceStorage)[pixel] =
                 isfinite(d) ? clamp(d, 0.0, kMaxSpecularHitDistance) : 0.0;
         }
-        if (fillDiffDist)
+        if (fillDiffDist && (diffDistWSum > 1.0e-5 || fallbackDiffDistCount > 0.0))
         {
-            const float d = (useWeighted ? diffDistSum : fallbackDiffDistSum) * invNorm;
+            const float d = diffDistWSum > 1.0e-5
+                ? (diffDistSum / diffDistWSum)
+                : (fallbackDiffDistSum / fallbackDiffDistCount);
             storageTex2D<float, kImageFormatR16f>(targets.diffuseHitDistanceStorage)[pixel] =
                 isfinite(d) ? clamp(d, 0.0, kMaxSpecularHitDistance) : 0.0;
         }
@@ -157,17 +183,21 @@ void secondMax3x3Luminances(GpuTargets targets, int2 pixel, bool isDirectEnabled
             }
             if (isIndirectEnabled)
             {
-                const float il = lum(tex2D(targets.indirectRadianceSampled).Load(int3(nb, 0)).rgb);
-                if (isfinite(il))
+                const float4 nbInd = tex2D(targets.indirectRadianceSampled).Load(int3(nb, 0));
+                if (!kGameIndirectCheckerboardSpec || nbInd.a >= 0.5)
                 {
-                    if (il > iTop1)
+                    const float il = lum(nbInd.rgb);
+                    if (isfinite(il))
                     {
-                        iTop2 = iTop1;
-                        iTop1 = il;
-                    }
-                    else if (il > iTop2)
-                    {
-                        iTop2 = il;
+                        if (il > iTop1)
+                        {
+                            iTop2 = iTop1;
+                            iTop1 = il;
+                        }
+                        else if (il > iTop2)
+                        {
+                            iTop2 = il;
+                        }
                     }
                 }
             }
@@ -190,8 +220,10 @@ float3 softClampByNeighbor(float3 radiance, float top2Lum, float mult, float min
 // the 3x3 neighbors' mean luminance of this frame's noisy input, the center excluded
 float neighborLuminance(GpuTargets targets, int2 pixel, bool isDirectEnabled, bool isIndirectEnabled)
 {
-    float total = 0.0;
-    float count = 0.0;
+    float directTotal = 0.0;
+    float directCount = 0.0;
+    float indirectTotal = 0.0;
+    float indirectCount = 0.0;
     for (int y = -1; y <= 1; ++y)
     {
         for (int x = -1; x <= 1; ++x)
@@ -201,21 +233,29 @@ float neighborLuminance(GpuTargets targets, int2 pixel, bool isDirectEnabled, bo
             {
                 continue;
             }
-            const float3 direct = isDirectEnabled
-                ? tex2D(targets.directRadianceSampled).Load(int3(neighbor, 0)).rgb
-                : float3(0.0, 0.0, 0.0);
-            const float3 indirect = isIndirectEnabled
-                ? tex2D(targets.indirectRadianceSampled).Load(int3(neighbor, 0)).rgb
-                : float3(0.0, 0.0, 0.0);
-            const float3 neighborLighting = direct + indirect;
-            if (all(isfinite(neighborLighting)))
+            if (isDirectEnabled)
             {
-                total += lum(neighborLighting);
-                count += 1.0;
+                const float3 direct = tex2D(targets.directRadianceSampled).Load(int3(neighbor, 0)).rgb;
+                if (all(isfinite(direct)))
+                {
+                    directTotal += lum(direct);
+                    directCount += 1.0;
+                }
+            }
+            if (isIndirectEnabled)
+            {
+                const float4 nbInd = tex2D(targets.indirectRadianceSampled).Load(int3(neighbor, 0));
+                if ((!kGameIndirectCheckerboardSpec || nbInd.a >= 0.5) && all(isfinite(nbInd.rgb)))
+                {
+                    indirectTotal += lum(nbInd.rgb);
+                    indirectCount += 1.0;
+                }
             }
         }
     }
-    return count > 0.0 ? total / count : 0.0;
+    const float directMean = directCount > 0.0 ? (directTotal / directCount) : 0.0;
+    const float indirectMean = indirectCount > 0.0 ? (indirectTotal / indirectCount) : 0.0;
+    return directMean + indirectMean;
 }
 
 // the largest luminance of DLSS-RR's last output around where this pixel was last frame; < 0 without one

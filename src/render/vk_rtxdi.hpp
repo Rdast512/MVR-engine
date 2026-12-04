@@ -198,7 +198,9 @@ public:
         uint32_t disocclusionHistoryLength = 0;
         float samplingRadius = 0.0f;
         ReSTIRDI_SpatialBiasCorrectionMode spatialBiasCorrection = ReSTIRDI_SpatialBiasCorrectionMode::Basic;
+        ReSTIRDI_SpatialSamplingMode spatialSamplingMode = ReSTIRDI_SpatialSamplingMode::StratifiedLowDiscrepancy;
         bool isMaterialSimilarityTestEnabled = false;
+        bool isNaiveSamplesDiscounted = false;
 
         // shared by the temporal and spatial surface tests
         float depthThreshold = 0.0f;
@@ -325,6 +327,9 @@ public:
     // M8.3 demo-analog & Engine Target DI settings presets (spec/m8/m8_3_pipeline_toggles.md §6.1)
     [[nodiscard]] static Settings targetRisSettings();
     [[nodiscard]] static Settings analogUniformRisSettings();
+    // D:\Solis low-noise ReSTIR DI & deterministic-sun GI profile
+    [[nodiscard]] static Settings solisSettings();
+    [[nodiscard]] static GiSettings solisGiSettings();
     // UIData::ApplyDenoiserCompatDefaults: the GI fields that depend on the denoiser. Off takes ReSTIR PT's non-DLSS-RR
     // profile, DLSS-RR the shipped values, which are the engine's DLSS-RR profile (I5, I15)
     static void applyDenoiserCompatDefaults(GiSettings& settings, bool isDlssRr);

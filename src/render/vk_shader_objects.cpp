@@ -186,6 +186,8 @@ void ShaderObjects::createFrameShaders()
                             .entry = "combineMain",
                             .debugName = "Combine",
                             .variants = {}};
+    frameShaders.nrdPrepare = createComputeShader("nrd_prepare.spv", "nrdPrepareMain", "NrdPrepare");
+    frameShaders.nrdComposite = createComputeShader("nrd_composite.spv", "nrdCompositeMain", "NrdComposite");
     frameShaders.glass = {.spirv = readPassSpirv("glass.spv"),
                           .entry = "glassMain",
                           .debugName = "Glass",

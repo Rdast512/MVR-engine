@@ -81,6 +81,7 @@ enum class PipelinePreset : uint8_t
     // M9F Phase D curated presets (spec/m9/m9_followup.md §4): Target 1 (Clean Motion) + Target 2 compromise tiers
     GameCleanMotion,
     GameSmoothQuality,
+    Solis,
     Count,
 };
 inline constexpr size_t kPipelinePresetCount = std::to_underlying(PipelinePreset::Count);
@@ -188,6 +189,8 @@ inline constexpr RadianceCacheMode kDefaultRadianceCacheMode = RadianceCacheMode
         return "Game: Clean Motion (Full)";
     case PipelinePreset::GameSmoothQuality:
         return "Game: Smooth Quality";
+    case PipelinePreset::Solis:
+        return "Solis (Sun + NRC)";
     case PipelinePreset::Count:
         return "";
     }

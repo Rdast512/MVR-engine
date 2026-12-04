@@ -71,7 +71,8 @@ namespace settingsRows
                                                                  {"di.history"},
                                                                  {"di.boilingFilter"},
                                                                  {"di.boilingStrength"}}};
-    inline constexpr std::array<SettingsRow, 6> kDirectSpatial{{{"di.spatialCorrection"},
+    inline constexpr std::array<SettingsRow, 7> kDirectSpatial{{{"di.spatialSampling"},
+                                                                {"di.spatialCorrection"},
                                                                 {"di.spatialSamples"},
                                                                 {"di.boostSamples"},
                                                                 {"di.radius"},
@@ -140,15 +141,27 @@ namespace settingsRows
                                                                 {"frame.dlssDiffuseHitDistance"},
                                                                 {"frame.dlssReflectionMVs"},
                                                                 {"frame.dlssDisocclusionMask"}}};
+    inline constexpr std::array<SettingsRow, 12> kDenoisingNrd{{{"nrd.maxFrames"},
+                                                                {"nrd.maxFastFrames"},
+                                                                {"nrd.diffuseBlur"},
+                                                                {"nrd.specularBlur"},
+                                                                {"nrd.minHitDistWeight"},
+                                                                {"nrd.diffusePhi"},
+                                                                {"nrd.specularPhi"},
+                                                                {"nrd.atrousIterations"},
+                                                                {"nrd.depthThreshold"},
+                                                                {"nrd.lobeAngle"},
+                                                                {"nrd.roughnessFraction"},
+                                                                {"nrd.antiFirefly"}}};
     // Post-Processing
     inline constexpr std::array<SettingsRow, 2> kPost{{{"frame.aa"}, {"frame.accumulationFrames"}}};
 
-    inline constexpr std::array<SettingsRows, 24> kAll{
+    inline constexpr std::array<SettingsRows, 25> kAll{
         kPipeline,       kGameMode,          kScene,         kSceneEngine,      kGeneral,       kGeneralEngine,
         kDirect,
         kDirectLocalLights, kDirectInitial,  kDirectTemporal, kDirectSpatial,   kDirectFinal,   kDirectEngine,
         kIndirect,       kIndirectReuse,     kIndirectNrc,   kIndirectSharc,    kIndirectTemporal, kIndirectSpatial,
-        kIndirectEngine, kIndirectPtProfile, kDenoising,     kDenoisingDlss,    kPost};
+        kIndirectEngine, kIndirectPtProfile, kDenoising,     kDenoisingDlss,    kDenoisingNrd,  kPost};
 
     // the switch has a row in the window
     [[nodiscard]] inline bool hasRow(std::string_view switchName)

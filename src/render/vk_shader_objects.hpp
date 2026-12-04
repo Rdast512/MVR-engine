@@ -166,6 +166,9 @@ public:
         vk::raii::ShaderEXT giDuplication = nullptr;
         // passes/combine.slang: noisyColor, the DLSS-RR color input (M9F SO-6/C8/C9 specialized)
         SpecializedCache combine;
+        // passes/nrd_prepare.slang & passes/nrd_composite.slang: NRD RELAX front-end pack + back-end re-modulation
+        vk::raii::ShaderEXT nrdPrepare = nullptr;
+        vk::raii::ShaderEXT nrdComposite = nullptr;
         // passes/glass.slang: thin-walled glass layers over noisyColor (m8 I13), specialized on active mode
         SpecializedCache glass;
         // passes/accumulate.slang: running mean of noisyColor while the denoiser is off (Accumulation AA)

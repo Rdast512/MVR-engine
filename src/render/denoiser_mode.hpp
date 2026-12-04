@@ -9,6 +9,7 @@
 enum class DenoiserMode : uint8_t
 {
     DlssRr,
+    NrdRelax,
     Off,
     Count,
 };
@@ -24,5 +25,6 @@ enum class AaMode : uint8_t
 };
 
 // UI labels, NVIDIA's
-inline constexpr std::array<const char*, std::to_underlying(DenoiserMode::Count)> kDenoiserModeLabels{"DLSS-RR", "Off"};
+inline constexpr std::array<const char*, std::to_underlying(DenoiserMode::Count)> kDenoiserModeLabels{
+    "DLSS-RR", "NRD RELAX", "Off"};
 inline constexpr std::array<const char*, std::to_underlying(AaMode::Count)> kAaModeLabels{"No AA", "Accumulation"};

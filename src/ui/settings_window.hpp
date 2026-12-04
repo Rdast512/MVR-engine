@@ -41,6 +41,7 @@ private:
         GameRestir,
         GameCleanMotion,
         GameSmoothQuality,
+        Solis,
         NvidiaFast,
         NvidiaMedium,
         NvidiaUnbiased,
@@ -61,6 +62,7 @@ private:
         Reference,
         Tuned,
         Converged,
+        Solis,
         Count,
     };
 

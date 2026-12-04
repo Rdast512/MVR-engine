@@ -625,11 +625,14 @@ RAB_LightSample RAB_EmptyLightSample()
     return sample;
 }
 
-// direct evaluation for infiniteLightBufferRegion entries (strictly LightType.Directional); avoids polymorphic dispatch
-RAB_LightSample sampleDirectionalLight(RAB_LightInfo info)
+// directional evaluation (strictly LightType.Directional); jittered over solar cone when tanAngularRadius > 0
+RAB_LightSample sampleDirectionalLight(RAB_LightInfo info, float2 uv = float2(0.5, 0.5))
 {
     RAB_LightSample sample = RAB_EmptyLightSample();
-    sample.l = -info.light.direction;
+    const float3 towardSun = -info.light.direction;
+    sample.l = info.light.tanAngularRadius > 0.0
+                   ? sampleSunDirection(towardSun, info.light.tanAngularRadius, uv)
+                   : towardSun;
     sample.distance = kInfiniteDistance;
     sample.radiance = info.light.color * info.light.intensity;
     return sample;
@@ -710,7 +713,7 @@ RAB_LightSample RAB_SamplePolymorphicLight(RAB_LightInfo info, RAB_Surface surfa
     }
     if (info.light.type == LightType.Directional)
     {
-        sample = sampleDirectionalLight(info);
+        sample = sampleDirectionalLight(info, uv);
         sample.lightIndex = kNoneIndex;
         return sample;
     }
@@ -854,36 +857,66 @@ float RAB_EvaluateEnvironmentMapSamplingPdf(float3 direction)
 }
 
 // evalBrdf · L_i · NdotL: the target function's color, and the shading of a resampled sample
-float3 shadeLightSample(RAB_Surface surface, RAB_LightSample sample)
+void shadeLightSampleSplit(RAB_Surface surface, RAB_LightSample sample, out float3 diffuse, out float3 specular)
 {
+    diffuse = float3(0.0, 0.0, 0.0);
+    specular = float3(0.0, 0.0, 0.0);
     if (!RAB_IsSurfaceValid(surface) || !surface.isLit)
     {
-        return float3(0.0, 0.0, 0.0);
+        return;
     }
     const float nDotL = dot(surface.normal, sample.l);
     // normal maps can tilt n past the triangle plane; reject lights behind geoNormal (m8 I14 F24, RAB_Surface.hlsli)
     if (nDotL <= 0.0 || dot(surface.geoNormal, sample.l) <= 0.0)
     {
-        return float3(0.0, 0.0, 0.0);
+        return;
     }
-    return evalBrdf(surface.normal, surface.diffuseAlbedo, surface.specularF0, surface.roughness, surface.viewDir,
-                    sample.l) *
-           sample.radiance * nDotL;
+    float3 diffuseTerm;
+    float3 specularTerm;
+    evalBrdfSplit(surface.normal, surface.diffuseAlbedo, surface.specularF0, surface.roughness, surface.viewDir,
+                  sample.l, diffuseTerm, specularTerm);
+    const float3 factor = sample.radiance * nDotL;
+    diffuse = diffuseTerm * factor;
+    specular = specularTerm * factor;
+}
+
+float3 shadeLightSample(RAB_Surface surface, RAB_LightSample sample)
+{
+    float3 diffuse;
+    float3 specular;
+    shadeLightSampleSplit(surface, sample, diffuse, specular);
+    return diffuse + specular;
 }
 
 // Reuses a precomputed per-surface BrdfView across dominant / infinite / winning-RIS shading (M9F SO-4)
-float3 shadeLightSamplePrepared(RAB_Surface surface, BrdfView brdfView, RAB_LightSample sample)
+void shadeLightSamplePreparedSplit(RAB_Surface surface, BrdfView brdfView, RAB_LightSample sample, out float3 diffuse,
+                                   out float3 specular)
 {
+    diffuse = float3(0.0, 0.0, 0.0);
+    specular = float3(0.0, 0.0, 0.0);
     if (!RAB_IsSurfaceValid(surface) || !surface.isLit)
     {
-        return float3(0.0, 0.0, 0.0);
+        return;
     }
     const float nDotL = dot(surface.normal, sample.l);
     if (nDotL <= 0.0 || dot(surface.geoNormal, sample.l) <= 0.0)
     {
-        return float3(0.0, 0.0, 0.0);
+        return;
     }
-    return evalBrdfPrepared(surface.normal, surface.specularF0, brdfView, sample.l, nDotL) * sample.radiance * nDotL;
+    float3 diffuseTerm;
+    float3 specularTerm;
+    evalBrdfPreparedSplit(surface.normal, surface.specularF0, brdfView, sample.l, nDotL, diffuseTerm, specularTerm);
+    const float3 factor = sample.radiance * nDotL;
+    diffuse = diffuseTerm * factor;
+    specular = specularTerm * factor;
+}
+
+float3 shadeLightSamplePrepared(RAB_Surface surface, BrdfView brdfView, RAB_LightSample sample)
+{
+    float3 diffuse;
+    float3 specular;
+    shadeLightSamplePreparedSplit(surface, brdfView, sample, diffuse, specular);
+    return diffuse + specular;
 }
 
 float RAB_GetLightSampleTargetPdfForSurface(RAB_LightSample sample, RAB_Surface surface)
