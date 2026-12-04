@@ -46,6 +46,7 @@ struct LabConfig
     NrcCache::Settings nrc{};
     SharcCache::Settings sharc{};
     bool isJitterEnabled = true;
+    bool isPrevTlasEnabled = false;
     GlassSettings glass{};
     GameModeSettings game{};
     // attribution only (m8 I16): the DLSS-RR color input's scale and lighting terms

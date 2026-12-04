@@ -119,6 +119,9 @@ RayTracingScene::RayTracingScene(const Device& device, const VkAllocator& alloca
     if (const char* triEnv = std::getenv("ENGINE_STATIC_TRIANGLE_BLAS"); triEnv != nullptr) {
         settings.isStaticTriangleBlasEnabled = std::string_view(triEnv) == "1";
     }
+    if (const char* prevEnv = std::getenv("ENGINE_PREV_TLAS"); prevEnv != nullptr) {
+        settings.isPrevTlasEnabled = std::string_view(prevEnv) == "1";
+    }
     const vk::PhysicalDeviceLimits& limits = device.capabilities.properties2.properties.limits;
     const auto queueFamilies = device.physicalDevice.getQueueFamilyProperties2();
     if (limits.timestampPeriod > 0.0f && queueFamilies[device.computeIndex].queueFamilyProperties.timestampValidBits != 0) {
@@ -135,13 +138,36 @@ RayTracingScene::~RayTracingScene()
     for (FrameBuffers& buffers : frames) {
         destroyFrameBuffers(buffers);
     }
-    destroyPtlas();
+    for (Ptlas& target : ptlases) {
+        destroyPtlas(target);
+    }
+    destroyHostBuffer(allocator.allocator, triToMeshlet.staging, "GPU/TriToMeshletStaging");
+    destroyAlignedBuffer(triToMeshlet.storage);
+}
+
+vk::DeviceAddress RayTracingScene::prevTlasAddress(uint32_t frameSlot) const noexcept
+{
+    if (!settings.isPrevTlasEnabled || currentFrameNumber <= 1) {
+        return 0;
+    }
+    const uint32_t activeSlot = activeBuildSlot(frameSlot);
+    const uint32_t prevSlot = (frameSlot + MAX_FRAMES_IN_FLIGHT - 1) % MAX_FRAMES_IN_FLIGHT;
+    if (prevSlot == activeSlot) {
+        return 0;
+    }
+    const Ptlas& prev = ptlases[prevSlot];
+    if (prev.storage.address == 0 || prev.builtFrameNumber + 1 != currentFrameNumber ||
+        prev.version != templates.version) {
+        return 0;
+    }
+    return prev.storage.address;
 }
 
 void RayTracingScene::prepareFrame(uint32_t frameSlot, uint64_t lastSubmittedFrame)
 {
     ZoneScopedN("RayTracingScene::prepareFrame");
     collectResults(frameSlot);
+    currentFrameNumber = lastSubmittedFrame + 1;
     isSceneChangedThisFrame = false;
     if (templates.layoutGeneration != frameData.layoutGeneration() ||
         templates.instancesPerPartition != settings.instancesPerPartition ||
@@ -166,13 +192,26 @@ void RayTracingScene::prepareFrame(uint32_t frameSlot, uint64_t lastSubmittedFra
     } else {
         updateDynamicEntities();
     }
-    const PtlasShape& shape = templates.shape;
-    const PtlasShape& sized = ptlas.sizedFor;
-    if (ptlas.storage.memory == nullptr || shape.instances > sized.instances || shape.partitions > sized.partitions ||
-        shape.maxPerPartition > sized.maxPerPartition) {
-        createPtlas(lastSubmittedFrame);
+    // Release the secondary PTLAS once no in-flight frame can read it as prevTlas
+    if (!settings.isPrevTlasEnabled && ptlases[1].storage.memory != nullptr &&
+        currentFrameNumber >= ptlases[1].lastUsedFrame + MAX_FRAMES_IN_FLIGHT) {
+        destroyPtlas(ptlases[1]);
     }
-    if (ptlas.triToMeshletVersion != templates.version) {
+    const uint32_t buildSlot = activeBuildSlot(frameSlot);
+    lastBuildSlot = buildSlot;
+    Ptlas& target = ptlases[buildSlot];
+    const PtlasShape& shape = templates.shape;
+    const PtlasShape& sized = target.sizedFor;
+    if (target.storage.memory == nullptr || shape.instances > sized.instances || shape.partitions > sized.partitions ||
+        shape.maxPerPartition > sized.maxPerPartition) {
+        createPtlas(buildSlot, lastSubmittedFrame);
+    }
+    target.lastUsedFrame = currentFrameNumber;
+    if (prevTlasAddress(frameSlot) != 0) {
+        const uint32_t prevSlot = (frameSlot + MAX_FRAMES_IN_FLIGHT - 1) % MAX_FRAMES_IN_FLIGHT;
+        ptlases[prevSlot].lastUsedFrame = currentFrameNumber;
+    }
+    if (triToMeshlet.version != templates.version) {
         syncTriToMeshlet(lastSubmittedFrame);
     }
     if (frames[frameSlot].version != templates.version) {
@@ -655,7 +694,7 @@ vk::PartitionedAccelerationStructureInstancesInputNV RayTracingScene::buildInput
     };
 }
 
-void RayTracingScene::createPtlas(uint64_t lastSubmittedFrame)
+void RayTracingScene::createPtlas(uint32_t targetSlot, uint64_t lastSubmittedFrame)
 {
     ZoneScopedN("RayTracingScene::createPtlas");
     // frames in flight trace the PTLAS and update it in place: let the last submitted ones finish
@@ -668,8 +707,9 @@ void RayTracingScene::createPtlas(uint64_t lastSubmittedFrame)
         while (vk::Result::eTimeout == device.vkdevice.waitSemaphores(waitInfo, UINT64_MAX))
             ;
     }
-    const PtlasShape previous = ptlas.sizedFor;
-    destroyPtlas();
+    Ptlas& target = ptlases[targetSlot];
+    const PtlasShape previous = target.sizedFor;
+    destroyPtlas(target);
 
     // MG-B3: monotonic with headroom, clamped to maxInstanceCount so growth never exceeds the device limit; only
     // double instances when the instance count itself grew (not when maxPerPartition alone grew)
@@ -692,17 +732,20 @@ void RayTracingScene::createPtlas(uint64_t lastSubmittedFrame)
         device.vkdevice.getPartitionedAccelerationStructuresBuildSizesNV(buildInput(sized));
     // M8.1 BUG-B6: scratch serves both full builds and in-place updates
     const vk::DeviceSize scratchBytes = std::max(sizes.buildScratchSize, sizes.updateScratchSize);
-    ptlas.storage = createAlignedBuffer(sizes.accelerationStructureSize, kPtlasAlignment,
-                                        vk::BufferUsageFlagBits2::eAccelerationStructureStorageKHR, "PtlasStorage");
-    ptlas.scratch =
-        createAlignedBuffer(scratchBytes, kPtlasAlignment, vk::BufferUsageFlagBits2::eStorageBuffer, "PtlasScratch");
-    ptlas.state = createAlignedBuffer(kPtlasStateRowBytes * sized.instances, alignof(glm::vec4),
-                                      vk::BufferUsageFlagBits2::eStorageBuffer, "PtlasState");
-    ptlas.sizedFor = sized;
+    target.storage = createAlignedBuffer(sizes.accelerationStructureSize, kPtlasAlignment,
+                                         vk::BufferUsageFlagBits2::eAccelerationStructureStorageKHR,
+                                         std::format("PtlasStorage_{}", targetSlot));
+    target.scratch = createAlignedBuffer(scratchBytes, kPtlasAlignment, vk::BufferUsageFlagBits2::eStorageBuffer,
+                                         std::format("PtlasScratch_{}", targetSlot));
+    target.state = createAlignedBuffer(kPtlasStateRowBytes * sized.instances, alignof(glm::vec4),
+                                       vk::BufferUsageFlagBits2::eStorageBuffer,
+                                       std::format("PtlasState_{}", targetSlot));
+    target.sizedFor = sized;
     // the first build starts from nothing
-    ptlas.version = ~0u;
-    logInfo(std::format("PTLAS for {} instances, {} partitions, {} per partition: {} KiB, scratch {} KiB",
-                        sized.instances, sized.partitions, sized.maxPerPartition,
+    target.version = ~0u;
+    target.builtFrameNumber = 0;
+    logInfo(std::format("PTLAS slot {} for {} instances, {} partitions, {} per partition: {} KiB, scratch {} KiB",
+                        targetSlot, sized.instances, sized.partitions, sized.maxPerPartition,
                         divideRoundUp(sizes.accelerationStructureSize, vk::DeviceSize{1024}),
                         divideRoundUp(scratchBytes, vk::DeviceSize{1024})),
             "RayTracingScene");
@@ -720,43 +763,39 @@ void RayTracingScene::syncTriToMeshlet(uint64_t lastSubmittedFrame)
         while (vk::Result::eTimeout == device.vkdevice.waitSemaphores(waitInfo, UINT64_MAX))
             ;
     }
-    destroyHostBuffer(allocator.allocator, ptlas.triToMeshletStaging, "GPU/TriToMeshletStaging");
-    ptlas.triToMeshletCopyBytes = 0;
-    ptlas.triToMeshletCopyFrame = 0;
-    ptlas.isTriToMeshletCopyPending = false;
-    destroyAlignedBuffer(ptlas.triToMeshlet);
-    ptlas.triToMeshletVersion = templates.version;
+    destroyHostBuffer(allocator.allocator, triToMeshlet.staging, "GPU/TriToMeshletStaging");
+    triToMeshlet.copyBytes = 0;
+    triToMeshlet.copyFrame = 0;
+    triToMeshlet.isCopyPending = false;
+    destroyAlignedBuffer(triToMeshlet.storage);
+    triToMeshlet.version = templates.version;
     if (!templates.isStaticTriangleBlasEnabled || templates.triToMeshlet.empty()) {
         return;
     }
     const vk::DeviceSize bytes = std::span(templates.triToMeshlet).size_bytes();
-    ptlas.triToMeshlet = createAlignedBuffer(
+    triToMeshlet.storage = createAlignedBuffer(
         bytes, 16,
         vk::BufferUsageFlagBits2::eStorageBuffer | vk::BufferUsageFlagBits2::eTransferDst |
             vk::BufferUsageFlagBits2::eShaderDeviceAddress,
         "PtlasTriToMeshlet");
-    ptlas.triToMeshletStaging = createHostBuffer(bytes, allocator.allocator, device.vkdevice, device.queueFamilyIndices,
-                                                 "PtlasTriToMeshletStaging", "GPU/TriToMeshletStaging",
-                                                 vk::BufferUsageFlagBits2::eTransferSrc);
-    std::memcpy(ptlas.triToMeshletStaging.mapped, templates.triToMeshlet.data(), bytes);
-    ptlas.triToMeshletCopyBytes = bytes;
-    ptlas.triToMeshletCopyFrame = lastSubmittedFrame + 1;
-    ptlas.isTriToMeshletCopyPending = true;
+    triToMeshlet.staging = createHostBuffer(bytes, allocator.allocator, device.vkdevice, device.queueFamilyIndices,
+                                            "PtlasTriToMeshletStaging", "GPU/TriToMeshletStaging",
+                                            vk::BufferUsageFlagBits2::eTransferSrc);
+    std::memcpy(triToMeshlet.staging.mapped, templates.triToMeshlet.data(), bytes);
+    triToMeshlet.copyBytes = bytes;
+    triToMeshlet.copyFrame = lastSubmittedFrame + 1;
+    triToMeshlet.isCopyPending = true;
 }
 
-void RayTracingScene::destroyPtlas()
+void RayTracingScene::destroyPtlas(Ptlas& target)
 {
-    destroyAlignedBuffer(ptlas.storage);
-    destroyAlignedBuffer(ptlas.scratch);
-    destroyAlignedBuffer(ptlas.state);
-    destroyHostBuffer(allocator.allocator, ptlas.triToMeshletStaging, "GPU/TriToMeshletStaging");
-    ptlas.triToMeshletCopyBytes = 0;
-    ptlas.triToMeshletCopyFrame = 0;
-    ptlas.isTriToMeshletCopyPending = false;
-    destroyAlignedBuffer(ptlas.triToMeshlet);
-    ptlas.triToMeshletVersion = ~0u;
-    ptlas.sizedFor = {};
-    ptlas.version = ~0u;
+    destroyAlignedBuffer(target.storage);
+    destroyAlignedBuffer(target.scratch);
+    destroyAlignedBuffer(target.state);
+    target.sizedFor = {};
+    target.version = ~0u;
+    target.builtFrameNumber = 0;
+    target.lastUsedFrame = 0;
 }
 
 void RayTracingScene::createFrameBuffers(uint32_t frameSlot, uint32_t capacity)
@@ -860,10 +899,10 @@ void RayTracingScene::recordBuild(const vk::raii::CommandBuffer& cmd, uint32_t f
         cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eTopOfPipe, *timestamps, firstQuery);
     }
 
-    if (ptlas.isTriToMeshletCopyPending) {
-        const vk::BufferCopy2 copy{.srcOffset = 0, .dstOffset = 0, .size = ptlas.triToMeshletCopyBytes};
-        cmd.copyBuffer2(vk::CopyBufferInfo2{.srcBuffer = *ptlas.triToMeshletStaging.buffer,
-                                            .dstBuffer = *ptlas.triToMeshlet.buffer,
+    if (triToMeshlet.isCopyPending) {
+        const vk::BufferCopy2 copy{.srcOffset = 0, .dstOffset = 0, .size = triToMeshlet.copyBytes};
+        cmd.copyBuffer2(vk::CopyBufferInfo2{.srcBuffer = *triToMeshlet.staging.buffer,
+                                            .dstBuffer = *triToMeshlet.storage.buffer,
                                             .regionCount = 1,
                                             .pRegions = &copy});
         const vk::BufferMemoryBarrier2 triToMeshletBarrier{
@@ -873,16 +912,16 @@ void RayTracingScene::recordBuild(const vk::raii::CommandBuffer& cmd, uint32_t f
             .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .buffer = *ptlas.triToMeshlet.buffer,
+            .buffer = *triToMeshlet.storage.buffer,
             .offset = 0,
             .size = vk::WholeSize,
         };
         cmd.pipelineBarrier2(
             vk::DependencyInfo{.bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &triToMeshletBarrier});
-        ptlas.isTriToMeshletCopyPending = false;
+        triToMeshlet.isCopyPending = false;
     }
 
-    // last frame's build on this queue wrote the PTLAS and read the write infos; last frame's instance pass wrote the
+    // last frame's build on this queue wrote the PTLAS and read the write infos; last build's instance pass wrote the
     // state rows this pass reads and rewrites
     const vk::MemoryBarrier2 reuseBarrier{
         .srcStageMask =
@@ -896,15 +935,16 @@ void RayTracingScene::recordBuild(const vk::raii::CommandBuffer& cmd, uint32_t f
     };
     cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &reuseBarrier});
 
+    Ptlas& target = ptlases[activeBuildSlot(frameSlot)];
     // a new layout or a new PTLAS: every row writes its instance into an empty PTLAS
-    const bool isFullBuild = settings.isFullBuildForced || ptlas.version != templates.version;
+    const bool isFullBuild = settings.isFullBuildForced || target.version != templates.version;
     if (buffers.count > 0) {
         const RtInstancesPushData push{
             .frameRoot = frameData.frameRootAddress(frameSlot),
             .buildRows = buffers.builds.address,
             .writeInfos = buffers.writeInfos.address,
             .operation = buffers.operation.address,
-            .ptlasState = ptlas.state.address,
+            .ptlasState = target.state.address,
             .count = buffers.count,
             .flags = isFullBuild ? RtInstancesFlag::FullBuild : 0u,
         };
@@ -931,14 +971,15 @@ void RayTracingScene::recordBuild(const vk::raii::CommandBuffer& cmd, uint32_t f
     // (VUID-...-pBuildInfo-10549 forbids overlap only between distinct source and destination); every build of one
     // PTLAS uses the input it was sized for
     cmd.buildPartitionedAccelerationStructuresNV(vk::BuildPartitionedAccelerationStructureInfoNV{
-        .input = buildInput(ptlas.sizedFor),
-        .srcAccelerationStructureData = isFullBuild ? 0 : ptlas.storage.address,
-        .dstAccelerationStructureData = ptlas.storage.address,
-        .scratchData = ptlas.scratch.address,
+        .input = buildInput(target.sizedFor),
+        .srcAccelerationStructureData = isFullBuild ? 0 : target.storage.address,
+        .dstAccelerationStructureData = target.storage.address,
+        .scratchData = target.scratch.address,
         .srcInfos = buffers.operation.address,
         .srcInfosCount = buffers.operation.address + kOpCountOffset,
     });
-    ptlas.version = templates.version;
+    target.version = templates.version;
+    target.builtFrameNumber = currentFrameNumber;
     if (buffers.isTimed) {
         cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR, *timestamps, firstQuery + 2);
     }
@@ -963,11 +1004,11 @@ void RayTracingScene::recordBuild(const vk::raii::CommandBuffer& cmd, uint32_t f
 
 void RayTracingScene::collectResults(uint32_t frameSlot)
 {
-    if (!ptlas.isTriToMeshletCopyPending && ptlas.triToMeshletStaging.memory != nullptr &&
-        frameSync.computeTimeline.getCounterValue() >= ptlas.triToMeshletCopyFrame) {
-        destroyHostBuffer(allocator.allocator, ptlas.triToMeshletStaging, "GPU/TriToMeshletStaging");
-        ptlas.triToMeshletCopyBytes = 0;
-        ptlas.triToMeshletCopyFrame = 0;
+    if (!triToMeshlet.isCopyPending && triToMeshlet.staging.memory != nullptr &&
+        frameSync.computeTimeline.getCounterValue() >= triToMeshlet.copyFrame) {
+        destroyHostBuffer(allocator.allocator, triToMeshlet.staging, "GPU/TriToMeshletStaging");
+        triToMeshlet.copyBytes = 0;
+        triToMeshlet.copyFrame = 0;
     }
     FrameBuffers& buffers = frames[frameSlot];
     if (buffers.isSubmitted) {
@@ -1013,7 +1054,7 @@ RayTracingScene::Stats RayTracingScene::getStats() const noexcept
     };
     return Stats{
         .instances = static_cast<uint32_t>(templates.rows.size()),
-        .capacity = ptlas.sizedFor.instances,
+        .capacity = ptlases[lastBuildSlot].sizedFor.instances,
         .writtenInstances = lastWrittenInstances,
         .partitions = templates.shape.partitions,
         .instanceWriteMs = average(histories[0]),

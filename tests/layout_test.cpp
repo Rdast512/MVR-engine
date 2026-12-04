@@ -702,6 +702,7 @@ namespace
             LAYOUT_FIELD(GpuFrameRoot, lightFixtureCount),
             LAYOUT_FIELD(GpuFrameRoot, gameParams2),
             LAYOUT_FIELD(GpuFrameRoot, triToMeshlet),
+            LAYOUT_FIELD(GpuFrameRoot, prevTlas),
         }},
     };
 

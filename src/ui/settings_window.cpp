@@ -814,7 +814,7 @@ void SettingsWindow::drawScene()
 void SettingsWindow::drawGeneralRendering()
 {
     using namespace settingsRows;
-    if (beginNode("General Rendering", kGeneral, {}, kColorRegularHeader)) {
+    if (beginNode("General Rendering", kGeneral, {kGeneralEngine}, kColorRegularHeader)) {
         const Dlss& dlss = renderer.getDlss();
         const bool isDenoiserOff = renderer.denoiser == DenoiserMode::Off;
         const int scale = isDenoiserOff ? 100
@@ -846,7 +846,7 @@ void SettingsWindow::drawGeneralRendering()
                                camera.getJitterPhaseCount())
                        .c_str());
 
-        if (beginNode("Engine", {})) {
+        if (beginNode("Engine", kGeneralEngine)) {
             ImGui::SeparatorText("RTX Mega Geometry");
             RayTracingScene::Settings& ptlas = renderer.getRayTracingScene().settings;
             const RayTracingScene::Stats rt = renderer.getRayTracingStats();
@@ -860,6 +860,11 @@ void SettingsWindow::drawGeneralRendering()
             ImGui::Checkbox("Force full PTLAS build", &ptlas.isFullBuildForced);
             ImGui::SetItemTooltip("rewrite every instance into an empty PTLAS each frame, to compare against the "
                                   "changed-only update");
+            beginRow({"rt.prevTlas"});
+            ImGui::Checkbox("Previous-frame PTLAS (prevTlas)", &ptlas.isPrevTlasEnabled);
+            endRow();
+            ImGui::SetItemTooltip("Double-buffer the PTLAS and trace ReSTIR DI/GI temporal visibility against last "
+                                  "frame's BVH (0 extra VRAM when off)");
             endNode();
         }
         endNode();

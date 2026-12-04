@@ -980,6 +980,7 @@ public struct GpuFrameRoot
     public uint lightFixtureCount;
     public uint gameParams2;           // M9F Phase D packed scalar params (maxSpecRough | preDenoiserSoftClamp)
     public uint64_t triToMeshlet;      // M9F SO-8 (V2): uint[] (meshletRow << 8 | localTri) when Triangle BLAS active
+    public uint64_t prevTlas;          // Toggleable previous-frame PTLAS (rt.prevTlas); 0 when off/reset
 };
 
 // GpuFrameRoot.glassFlags, matches GlassFlag in src/core/types.hpp

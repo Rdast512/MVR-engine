@@ -1,5 +1,6 @@
 #include "vk_renderer.hpp"
 #include "../Constants.h"
+#include "../core/vk_aftermath.hpp"
 #include "../util/vk_tracy.hpp"
 #include "../util/vk_utils.hpp"
 #include "push_data.hpp"
@@ -202,6 +203,16 @@ void Renderer::drawFrame()
         return std::string_view(env) == "1";
     }();
     rtScene.settings.isStaticTriangleBlasEnabled = kStaticTriangleBlasEnv.value_or(gameMode.isStaticTriangleBlasEnabled);
+    static const std::optional<bool> kPrevTlasEnv = []() -> std::optional<bool> {
+        const char* env = std::getenv("ENGINE_PREV_TLAS");
+        if (env == nullptr || *env == '\0') {
+            return std::nullopt;
+        }
+        return std::string_view(env) == "1";
+    }();
+    if (kPrevTlasEnv) {
+        rtScene.settings.isPrevTlasEnabled = *kPrevTlasEnv;
+    }
     // after the fence: prepare RT scene before reading isDlssEvaluated() so frame 0 of emissive-only scenes sees its
     // triangle lights and aligns camera jitter with DLSS-RR (m8 I14 F25)
     rtScene.prepareFrame(currentFrame, frameNumber - 1);
@@ -619,7 +630,8 @@ void Renderer::drawFrame()
                             .drawRecords = culling.drawRecordsAddress(currentFrame),
                             .visibleMeshlets = culling.visibleMeshletsAddress(currentFrame),
                             .cullCounters = culling.countersAddress(currentFrame),
-                            .tlas = rtScene.tlasAddress(),
+                            .tlas = rtScene.tlasAddress(currentFrame),
+                            .prevTlas = isHistoryReset ? 0 : rtScene.prevTlasAddress(currentFrame),
                             .rayInstances = rtScene.rayInstancesAddress(currentFrame),
                             .worldLights = worldLights.address(currentFrame),
                             // a light set change resets history, so both frames share their rows
@@ -1116,6 +1128,7 @@ void Renderer::submitComputeCommands()
     // and light preparation's compute dispatches can overlap buildPartitionedAccelerationStructuresNV. Defensive heap
     // rebind: whether the PTLAS build keeps the heap bindings is not verified
     rtScene.recordBuild(cmd, currentFrame);
+    aftermath::recordCheckpoint(cmd, "ComputePtlasBuild");
     if (isLightPreparationNeeded()) {
         bindHeaps(cmd);
         rtxdi.recordLightPreparation(cmd, currentFrame, frameData.frameRootAddress(currentFrame));
@@ -1437,7 +1450,7 @@ void Renderer::recordDirectLight(const vk::raii::CommandBuffer& cmd)
         worldLights.localLightCount() > 0 || (worldLights.hasLights() && !isInfiniteExact);
     if (hasRisCandidates) {
         dispatchFullscreen(cmd, shaderObjects.getRtxdiInitialShader(samplingMode, hasBrdfSamples, isInfiniteExact,
-                                                                    hasSpotLights, appliedDiStagnancyActive,
+                                                                    hasSpotLights, useStbn, appliedDiStagnancyActive,
                                                                     hasDominantLights, hasNeeAt, emissiveTailMode));
         // initial reservoirs -> the temporal pass's loads and in-place stores
         cmd.pipelineBarrier2(dependency);

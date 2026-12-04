@@ -12,6 +12,7 @@
  *   - Queue family resolution with fallback strategies for transfer and compute
  */
 #include "vk_device.hpp"
+#include "vk_aftermath.hpp"
 #include <array>
 #include <cstddef>
 #include <format>
@@ -382,8 +383,20 @@ Device::Device(SDL_Window* window, bool enableValidationLayers, SdkExtensions sd
 {
 }
 
+Device::~Device()
+{
+    aftermath::waitForCrashDump();
+    graphicsQueue = nullptr;
+    presentQueue = nullptr;
+    transferQueue = nullptr;
+    computeQueue = nullptr;
+    vkdevice = nullptr;
+    aftermath::shutdown();
+}
+
 void Device::init()
 {
+    (void)aftermath::initialize();
     createInstance();
     setupDebugMessenger();
     createSurface();
@@ -835,7 +848,43 @@ void Device::createLogicalDevice()
             {.queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &queuePriorities.back()});
     }
 
-    vk::DeviceCreateInfo deviceCreateInfo{.pNext = &featureChain.get<vk::PhysicalDeviceFeatures2>(),
+#if ENGINE_ENABLE_AFTERMATH
+    vk::PhysicalDeviceDiagnosticsConfigFeaturesNV diagnosticsFeatures{};
+    vk::DeviceDiagnosticsConfigCreateInfoNV diagnosticsConfig{};
+    const void* deviceNext = &featureChain.get<vk::PhysicalDeviceFeatures2>();
+    const bool enableAftermathConfig =
+        aftermath::isEnabled() && isExtensionSupported(availableExtensions, vk::NVDeviceDiagnosticsConfigExtensionName);
+    const bool enableAftermathCheckpoints = aftermath::isEnabled() &&
+        isExtensionSupported(availableExtensions, vk::NVDeviceDiagnosticCheckpointsExtensionName);
+    if (enableAftermathCheckpoints) {
+        enabledExtensions.push_back(vk::NVDeviceDiagnosticCheckpointsExtensionName);
+    }
+    if (enableAftermathConfig) {
+        enabledExtensions.push_back(vk::NVDeviceDiagnosticsConfigExtensionName);
+        diagnosticsFeatures.diagnosticsConfig = vk::True;
+        diagnosticsFeatures.pNext = const_cast<void*>(deviceNext);
+        vk::DeviceDiagnosticsConfigFlagsNV flags =
+            vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableResourceTracking |
+            vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableShaderDebugInfo |
+            vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableShaderErrorReporting;
+        if (enableAftermathCheckpoints && aftermath::areAutomaticCheckpointsRequested()) {
+            flags |= vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableAutomaticCheckpoints;
+        }
+        diagnosticsConfig.flags = flags;
+        diagnosticsConfig.pNext = &diagnosticsFeatures;
+        deviceNext = &diagnosticsConfig;
+        logInfo(std::format("Aftermath device diagnostics enabled (checkpoints={}, automaticCallstacks={})",
+                            enableAftermathCheckpoints,
+                            enableAftermathCheckpoints && aftermath::areAutomaticCheckpointsRequested()),
+                "Device");
+    }
+    aftermath::setCheckpointsEnabled(enableAftermathCheckpoints);
+    capabilities.hasDeviceDiagnosticCheckpoints = enableAftermathCheckpoints;
+#else
+    const void* deviceNext = &featureChain.get<vk::PhysicalDeviceFeatures2>();
+#endif
+
+    vk::DeviceCreateInfo deviceCreateInfo{.pNext = deviceNext,
                                           .queueCreateInfoCount = static_cast<uint32_t>(queueCreateInfos.size()),
                                           .pQueueCreateInfos = queueCreateInfos.data(),
                                           .enabledExtensionCount = static_cast<uint32_t>(enabledExtensions.size()),

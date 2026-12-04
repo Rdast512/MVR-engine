@@ -51,6 +51,7 @@ public:
      * @param enableValidationLayers Enable Khronos validation layers and debug messenger output.
      */
     Device(SDL_Window* window, bool enableValidationLayers = false, SdkExtensions sdkExtensions = {});
+    ~Device();
 
     /**
      * @brief Runs the full Vulkan device initialisation sequence.

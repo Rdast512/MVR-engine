@@ -214,6 +214,7 @@ public:
                                                                         uint32_t emissiveTailMode = 0u) const;
     [[nodiscard]] const vk::raii::ShaderEXT& getRtxdiInitialShader(uint32_t samplingMode, bool hasBrdfSamples,
                                                                    bool isInfiniteExact, bool hasSpotLights,
+                                                                   bool useStbn = false,
                                                                    bool hasDiDecorrelation = false,
                                                                    bool hasDominantLights = false,
                                                                    bool hasNeeAt = false,

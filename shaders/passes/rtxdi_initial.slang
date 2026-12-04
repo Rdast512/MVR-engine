@@ -1,9 +1,9 @@
 import types;
 import core.binding;
+import core.blue_noise;
 import core.frame;
 
 #define ENGINE_HOIST_RIS_BRDF true
-#define ENGINE_CAPTURE_REGIR_CELL 1
 #include "lighting/rtxdi_bridge.slang"
 #include "Rtxdi/DI/InitialSampling.hlsli"
 #include "lighting/nee_at_sampling.slang"
@@ -21,6 +21,7 @@ static const uint kRtxdiTile = 8; // matches src/render/vk_renderer.cpp
 [vk::constant_id(8)] const uint kDiSamplingModeSpec = 3u;   // 0 = Uniform, 1 = PowerRis, 2 = RegirRis, 3 = Dynamic
 [vk::constant_id(9)] const bool kDiBrdfSamplesSpec = true;
 [vk::constant_id(10)] const uint kDiInfiniteExactSpec = 2u; // 0 = false, 1 = true, 2 = Dynamic
+[vk::constant_id(22)] const bool kGameStbnSpec = false;
 [vk::constant_id(23)] const bool kGameDiDecorrelationSpec = false;
 
 // 4th DI reservoir slot (after rtxdi::c_NumReSTIRDIReservoirBuffers == 3) preserving fresh initial samples
@@ -81,11 +82,18 @@ void rtxdiInitialMain(uint3 id : SV_DispatchThreadID)
         }
         RAB_LightSample lightSample;
         beginRisBrdf(surface);
+        // Capture exact jittered ReGIR cell before RTXDI_SampleLightsForSurface advances coherentRng
+        captureRegirActiveCell(constants, coherentRng, surface, sampling.localLightSamplingMode,
+                               sampling.numLocalLightSamples);
+        const float4 stbnShift = (kGameStbnSpec && gRtxdiBridge.stbnTexture != kNoneIndex)
+            ? sampleStbn4(gRtxdiBridge.stbnTexture, pixel, frameIndex, 7u)
+            : float4(-1.0, 0.0, 0.0, 0.0);
         // RTXDI_SampleLightsForSurface already traces initial visibility when enableInitialVisibility is set
         reservoir =
             (kGameNeeAtSpec && root.neeAtCells != 0 && constants.lightBuffer.localLightBufferRegion.numLights > 0u)
                 ? sampleLightsWithNeeAt(rng, coherentRng, surface, sampling, constants.lightBuffer,
-                                        constants.localLightRisBuffer, constants.environmentLightRisBuffer, lightSample)
+                                        constants.localLightRisBuffer, constants.environmentLightRisBuffer,
+                                        lightSample, stbnShift)
                 : RTXDI_SampleLightsForSurface(rng, coherentRng, surface, sampling, constants.lightBuffer,
                                                constants.localLightRisBuffer, constants.environmentLightRisBuffer,
                                                regirParameters(), lightSample);

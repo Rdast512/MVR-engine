@@ -126,6 +126,7 @@ void FrameData::writeFrameRoot(uint32_t frameSlot, const FrameRootInputs& inputs
         .lightFixtureCount = inputs.lightFixtureCount,
         .gameParams2 = inputs.gameParams2,
         .triToMeshlet = inputs.triToMeshlet,
+        .prevTlas = inputs.prevTlas,
     };
 }
 

@@ -105,6 +105,8 @@ struct RegirParametersView
 [vk::constant_id(24)] const bool kGameDominantLightsSpec = false;
 // M9F.2 specialized false when game.lightSampling != NeeAt (0 overhead on 1.0 presets and ReGIR/Power_RIS)
 [vk::constant_id(29)] const bool kGameNeeAtSpec = false;
+// M9F Phase D C3: 0 = Full, 1 = FixtureProxy (skip per-triangle CDF search on distant fixtures > 8m), 2 = CullFaint
+[vk::constant_id(32)] const uint kGameEmissiveTailModeSpec = 0u;
 
 // uniform per dispatch; filled by rtxdiBridgeInit
 struct RtxdiBridgeState
@@ -121,6 +123,7 @@ struct RtxdiBridgeState
     float3 prevRayDx;
     float3 prevRayDy;
     RayScene rays;
+    uint64_t prevTlas;
     uint64_t worldLights;
     uint64_t prevWorldLights;
     uint lightCount;
@@ -153,7 +156,7 @@ struct RtxdiBridgeState
     float3 cachedDomPos;
     uint4 cachedDomLights;
     bool hasCachedDomLights;
-    // M9.3 ReGIR cell-aware BRDF MIS state (C-F1-4): -1 = unset, -2 = Power_RIS fallback, >= 0 = exact ReGIR cell
+    // M9.3 ReGIR cell-aware BRDF MIS state (C-F1-4): -1 = unset, -2 = Power_RIS fallback, -3 = Uniform fallback, >= 0 = exact ReGIR cell
     uint gameFlags;
     int activeRegirCell;
     float3 brdfSurfacePos;
@@ -191,6 +194,7 @@ void rtxdiBridgeInit(GpuFrameRoot root)
     gRtxdiBridge.prevRayDx = camera[0].prevRayDx;
     gRtxdiBridge.prevRayDy = camera[0].prevRayDy;
     gRtxdiBridge.rays = loadRayScene(root);
+    gRtxdiBridge.prevTlas = root.prevTlas;
     gRtxdiBridge.worldLights = root.worldLights;
     gRtxdiBridge.prevWorldLights = root.prevWorldLights;
     gRtxdiBridge.lightCount = root.lightCount;
@@ -256,6 +260,27 @@ uint4 getDominantLightsForSurface(float3 worldPos)
         gRtxdiBridge.hasCachedDomLights = true;
     }
     return gRtxdiBridge.cachedDomLights;
+}
+
+// M9F Phase D C3: distant multi-triangle fixtures (> 8m) skip per-triangle CDF binary search
+bool isNeeAtProxyFixture(GpuLightFixture fix, float3 surfacePos)
+{
+    const float3 toFix = fix.boundingSphere.xyz - surfacePos;
+    return kGameEmissiveTailModeSpec != 0u && fix.lightCount > 4u && dot(toFix, toFix) > 64.0;
+}
+
+// Shared NEE-AT guided fixture PDF helper used by sampleLocalLightsNeeAt (Guided & Explore) and RAB_EvaluateLocalLightSourcePdf
+float evalNeeAtGuidedFixturePdf(GpuLightFixture fix, float3 surfacePos, float slotProb, float triPower)
+{
+    if (!(slotProb > 0.0))
+    {
+        return 0.0;
+    }
+    if (isNeeAtProxyFixture(fix, surfacePos))
+    {
+        return fix.lightCount > 0u ? (slotProb / float(fix.lightCount)) : 0.0;
+    }
+    return fix.totalFlux > 0.0 ? (slotProb * (triPower / fix.totalFlux)) : 0.0;
 }
 
 // M9F.2 atomic visibility feedback for winning tail samples (1/16 subsampled so uint16 counters never overflow)
@@ -344,6 +369,7 @@ struct RAB_Surface
 void beginRisBrdf(RAB_Surface surface)
 {
     gRtxdiBridge.activeRegirCell = -1;
+    gRtxdiBridge.brdfSurfacePos = surface.position;
     if (ENGINE_HOIST_RIS_BRDF)
     {
         gRtxdiBridge.risBrdf = prepareBrdfView(surface.normal, surface.diffuseAlbedo, surface.specularF0,
@@ -352,6 +378,50 @@ void beginRisBrdf(RAB_Surface surface)
     if (kGameDominantLightsSpec && gRtxdiBridge.activeDominantCount > 0u)
     {
         getDominantLightsForSurface(surface.position);
+    }
+}
+
+// Mirror RTXDI_CalculateReGIRCellIndex jitter draws on a local copy of coherentRng so Spot-only cells,
+// numLocalLightSamples == 0, and out-of-bounds fallbacks are captured accurately before RTXDI_SampleLightsForSurface.
+void captureRegirActiveCell(GpuRtxdiConstants constants, RTXDI_RandomSamplerState coherentRng, RAB_Surface surface,
+                            uint localLightSamplingMode, uint numLocalLightSamples)
+{
+    gRtxdiBridge.activeRegirCell = -1;
+    if ((gRtxdiBridge.gameFlags & kGameFlagRegirBiasFix) == 0 ||
+        localLightSamplingMode != ReSTIRDI_LocalLightSamplingMode_REGIR_RIS ||
+        constants.lightBuffer.localLightBufferRegion.numLights == 0u)
+    {
+        return;
+    }
+    int cellIndex = -1;
+    if (numLocalLightSamples == 0u)
+    {
+        cellIndex = RTXDI_ReGIR_WorldPosToCellIndex(regirParameters(), RAB_GetSurfaceWorldPos(surface));
+    }
+    else
+    {
+        RTXDI_RandomSamplerState cellRng = coherentRng;
+        float3 cellJitter = float3(
+            RTXDI_GetNextRandom(cellRng),
+            RTXDI_GetNextRandom(cellRng),
+            RTXDI_GetNextRandom(cellRng));
+        cellJitter -= 0.5;
+        float3 samplingPos = RAB_GetSurfaceWorldPos(surface);
+        samplingPos += cellJitter * RTXDI_ReGIR_GetJitterScale(regirParameters(), samplingPos);
+        cellIndex = RTXDI_ReGIR_WorldPosToCellIndex(regirParameters(), samplingPos);
+    }
+    if (cellIndex >= 0)
+    {
+        gRtxdiBridge.activeRegirCell = cellIndex;
+    }
+    else if (constants.regir.commonParams.localLightSamplingFallbackMode ==
+             ReSTIRDI_LocalLightSamplingMode_POWER_RIS)
+    {
+        gRtxdiBridge.activeRegirCell = -2;
+    }
+    else
+    {
+        gRtxdiBridge.activeRegirCell = -3;
     }
 }
 
@@ -588,24 +658,6 @@ RAB_LightInfo RAB_LoadCompactLightInfo(uint linearIndex)
     RAB_LightInfo info;
     info.light = unpackCompactLight(row.first, row.second);
     info.lightIndex = kGameDominantLightsSpec ? (gRtxdiBridge.risBuffer[linearIndex].x & 0x7fffffffu) : kNoneIndex;
-#ifdef ENGINE_CAPTURE_REGIR_CELL
-    // M9.3 C-F1-4 / M9F SO-14: capture the exact jittered ReGIR cell only in primary DI passes that trace BRDF rays
-    if ((gRtxdiBridge.gameFlags & kGameFlagRegirBiasFix) != 0 &&
-        gRtxdiBridge.localLightSamplingMode == ReSTIRDI_LocalLightSamplingMode_REGIR_RIS &&
-        gRtxdiBridge.activeRegirCell == -1)
-    {
-        const ReGIR_CommonParameters regirCommon =
-            bdaPtr<GpuRtxdiConstants>(gRtxdiBridge.rtxdiConstants)->regir.commonParams;
-        if (linearIndex >= regirCommon.risBufferOffset && regirCommon.lightsPerCell > 0u)
-        {
-            gRtxdiBridge.activeRegirCell = int((linearIndex - regirCommon.risBufferOffset) / regirCommon.lightsPerCell);
-        }
-        else
-        {
-            gRtxdiBridge.activeRegirCell = -2;
-        }
-    }
-#endif
     return info;
 }
 
@@ -712,6 +764,12 @@ float RAB_EvaluateLocalLightSourcePdf(uint lightIndex)
         if (cellIndex == -1)
         {
             cellIndex = RTXDI_ReGIR_WorldPosToCellIndex(regirParameters(), gRtxdiBridge.brdfSurfacePos);
+            if (cellIndex < 0 &&
+                constants->regir.commonParams.localLightSamplingFallbackMode ==
+                    ReSTIRDI_LocalLightSamplingMode_POWER_RIS)
+            {
+                cellIndex = -2;
+            }
         }
         if (cellIndex >= 0 && uint(cellIndex) < constants->regirCellCount && constants->regirCellWeightSums != 0)
         {
@@ -766,16 +824,14 @@ float RAB_EvaluateLocalLightSourcePdf(uint lightIndex)
                 const uint fixId = loadLightFixtureId(root, lightIndex);
                 if (fixId < root.lightFixtureCount)
                 {
+                    const GpuLightFixture fix = bdaPtr<GpuLightFixture>(root.lightFixtures)[fixId];
                     for (uint s = 0u; s < kNeeAtSlotsPerCell; ++s)
                     {
                         if (cell.fixtureIds[s] == fixId)
                         {
                             const float slotW = cell.cdf[s] - (s > 0u ? cell.cdf[s - 1u] : 0.0);
-                            const float fixFlux = bdaPtr<GpuLightFixture>(root.lightFixtures)[fixId].totalFlux;
-                            if (slotW > 0.0 && fixFlux > 0.0)
-                            {
-                                pGuided = (slotW / totalCellWeight) * (power / fixFlux);
-                            }
+                            pGuided = evalNeeAtGuidedFixturePdf(fix, gRtxdiBridge.brdfSurfacePos,
+                                                                slotW / totalCellWeight, power);
                             break;
                         }
                     }
@@ -891,7 +947,16 @@ bool visibilitySegment(float3 origin, float3 target, bool isAreaTarget, out floa
     return true;
 }
 
-bool traceSegmentVisibility(float3 origin, float3 target, bool isAreaTarget)
+RayScene prevRayScene()
+{
+    RayScene prevRays = gRtxdiBridge.rays;
+    prevRays.tlas = gRtxdiBridge.prevTlas;
+    prevRays.rayInstances = 0;
+    prevRays.triToMeshlet = 0;
+    return prevRays;
+}
+
+bool traceSegmentVisibilityOn(RayScene rays, float3 origin, float3 target, bool isAreaTarget)
 {
     float3 direction;
     float tMax;
@@ -899,7 +964,12 @@ bool traceSegmentVisibility(float3 origin, float3 target, bool isAreaTarget)
     {
         return true;
     }
-    return traceVisibility(gRtxdiBridge.rays, origin, direction, 0.0, tMax);
+    return traceVisibility(rays, origin, direction, 0.0, tMax);
+}
+
+bool traceSegmentVisibility(float3 origin, float3 target, bool isAreaTarget)
+{
+    return traceSegmentVisibilityOn(gRtxdiBridge.rays, origin, target, isAreaTarget);
 }
 
 bool lightVisibilitySegment(float3 origin, RAB_LightSample sample, out float3 direction, out float tMax)
@@ -913,7 +983,7 @@ bool lightVisibilitySegment(float3 origin, RAB_LightSample sample, out float3 di
     return visibilitySegment(origin, sample.position, sample.invSolidAnglePdf > 0.0, direction, tMax);
 }
 
-bool traceLightVisibility(float3 origin, RAB_LightSample sample)
+bool traceLightVisibilityOn(RayScene rays, float3 origin, RAB_LightSample sample)
 {
     float3 direction;
     float tMax;
@@ -921,7 +991,12 @@ bool traceLightVisibility(float3 origin, RAB_LightSample sample)
     {
         return true;
     }
-    return traceVisibility(gRtxdiBridge.rays, origin, direction, 0.0, tMax);
+    return traceVisibility(rays, origin, direction, 0.0, tMax);
+}
+
+bool traceLightVisibility(float3 origin, RAB_LightSample sample)
+{
+    return traceLightVisibilityOn(gRtxdiBridge.rays, origin, sample);
 }
 
 bool RAB_GetConservativeVisibility(RAB_Surface surface, RAB_LightSample sample)
@@ -930,11 +1005,11 @@ bool RAB_GetConservativeVisibility(RAB_Surface surface, RAB_LightSample sample)
     {
         return false;
     }
-    return traceLightVisibility(rasterRayOrigin(surface), sample);
+    return traceLightVisibilityOn(gRtxdiBridge.rays, rasterRayOrigin(surface), sample);
 }
 
-// no previous TLAS: trace from previousSurface through this frame's TLAS. Under permutation sampling the temporal
-// surface is another pixel, and a ray from currentSurface tests the wrong domain (m8 O2, §2.7)
+// Trace from previousSurface against prevTlas when rt.prevTlas is enabled and valid; otherwise fall back to current
+// TLAS while still tracing from previousSurface so permutation sampling tests the matching surface domain (m8 O2, §2.7)
 bool RAB_GetTemporalConservativeVisibility(RAB_Surface currentSurface, RAB_Surface previousSurface,
                                            RAB_LightSample sample)
 {
@@ -942,7 +1017,8 @@ bool RAB_GetTemporalConservativeVisibility(RAB_Surface currentSurface, RAB_Surfa
     {
         return false;
     }
-    return traceLightVisibility(rasterRayOrigin(previousSurface), sample);
+    const RayScene rays = gRtxdiBridge.prevTlas != 0 ? prevRayScene() : gRtxdiBridge.rays;
+    return traceLightVisibilityOn(rays, rasterRayOrigin(previousSurface), sample);
 }
 
 // BRDF rays (BrdfRayTracing in the RTXDI sample): the closest hit names its triangle light, and randXY replays the hit
@@ -1035,7 +1111,7 @@ bool RAB_ValidateGISampleWithJacobian(inout float jacobian)
 }
 
 // from a guide surface to a sample point (m8 I14 F24: offset-origin segment with bounded endpoint margin)
-bool isReconnectionVisible(RAB_Surface surface, float3 samplePosition)
+bool isReconnectionVisibleOn(RayScene rays, RAB_Surface surface, float3 samplePosition)
 {
     if (!RAB_IsSurfaceValid(surface))
     {
@@ -1046,19 +1122,29 @@ bool isReconnectionVisible(RAB_Surface surface, float3 samplePosition)
     {
         return false;
     }
-    return traceSegmentVisibility(rasterRayOrigin(surface), samplePosition, true);
+    return traceSegmentVisibilityOn(rays, rasterRayOrigin(surface), samplePosition, true);
+}
+
+bool isReconnectionVisible(RAB_Surface surface, float3 samplePosition)
+{
+    return isReconnectionVisibleOn(gRtxdiBridge.rays, surface, samplePosition);
 }
 
 bool RAB_GetConservativeVisibility(RAB_Surface surface, float3 samplePosition)
 {
-    return isReconnectionVisible(surface, samplePosition);
+    return isReconnectionVisibleOn(gRtxdiBridge.rays, surface, samplePosition);
 }
 
-// no previous TLAS: the current surface through this frame's TLAS, as the RTXDI sample without enablePrevTLAS
+// Test previousSurface -> samplePosition against prevTlas when rt.prevTlas is enabled and valid; otherwise match the
+// single-TLAS fallback of testing currentSurface against current TLAS
 bool RAB_GetTemporalConservativeVisibility(RAB_Surface currentSurface, RAB_Surface previousSurface,
                                            float3 samplePosition)
 {
-    return isReconnectionVisible(currentSurface, samplePosition);
+    if (gRtxdiBridge.prevTlas != 0)
+    {
+        return isReconnectionVisibleOn(prevRayScene(), previousSurface, samplePosition);
+    }
+    return isReconnectionVisibleOn(gRtxdiBridge.rays, currentSurface, samplePosition);
 }
 
 #endif

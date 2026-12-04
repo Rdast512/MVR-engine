@@ -1,5 +1,6 @@
 #include "vk_shader_objects.hpp"
 #include "../util/debug.hpp"
+#include "core/vk_aftermath.hpp"
 #include "static_headers/logger.hpp"
 
 #include <array>
@@ -29,6 +30,7 @@ std::vector<char> readShaderSpirv(const std::filesystem::path& relativePath)
     std::vector<char> buffer(stream.tellg());
     stream.seekg(0, std::ios::beg);
     stream.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    aftermath::registerSpirvShader(buffer);
     return buffer;
 }
 
@@ -684,7 +686,7 @@ const vk::raii::ShaderEXT& ShaderObjects::getRtxdiStreamingRisShader(uint32_t sa
 }
 
 const vk::raii::ShaderEXT& ShaderObjects::getRtxdiInitialShader(uint32_t samplingMode, bool hasBrdfSamples,
-                                                                bool isInfiniteExact, bool hasSpotLights,
+                                                                bool isInfiniteExact, bool hasSpotLights, bool useStbn,
                                                                 bool hasDiDecorrelation, bool hasDominantLights,
                                                                 bool hasNeeAt, uint32_t emissiveTailMode) const
 {
@@ -695,17 +697,19 @@ const vk::raii::ShaderEXT& ShaderObjects::getRtxdiInitialShader(uint32_t samplin
         vk::Bool32 brdfSamples = vk::True;
         uint32_t infiniteExact = 2u;
         vk::Bool32 hasSpotLights = vk::True;
+        vk::Bool32 gameStbn = vk::False;
         vk::Bool32 gameDiDecorr = vk::False;
         vk::Bool32 gameDominantLights = vk::False;
         vk::Bool32 gameNeeAt = vk::False;
         uint32_t gameEmissiveTailMode = 0u;
     };
-    constexpr std::array<vk::SpecializationMapEntry, 9> kEntries = {{
+    constexpr std::array<vk::SpecializationMapEntry, 10> kEntries = {{
         {.constantID = 1, .offset = offsetof(InitialSpecData, debugRays), .size = sizeof(vk::Bool32)},
         {.constantID = 8, .offset = offsetof(InitialSpecData, samplingMode), .size = sizeof(uint32_t)},
         {.constantID = 9, .offset = offsetof(InitialSpecData, brdfSamples), .size = sizeof(vk::Bool32)},
         {.constantID = 10, .offset = offsetof(InitialSpecData, infiniteExact), .size = sizeof(uint32_t)},
         {.constantID = 21, .offset = offsetof(InitialSpecData, hasSpotLights), .size = sizeof(vk::Bool32)},
+        {.constantID = 22, .offset = offsetof(InitialSpecData, gameStbn), .size = sizeof(vk::Bool32)},
         {.constantID = 23, .offset = offsetof(InitialSpecData, gameDiDecorr), .size = sizeof(vk::Bool32)},
         {.constantID = 24, .offset = offsetof(InitialSpecData, gameDominantLights), .size = sizeof(vk::Bool32)},
         {.constantID = 29, .offset = offsetof(InitialSpecData, gameNeeAt), .size = sizeof(vk::Bool32)},
@@ -717,6 +721,7 @@ const vk::raii::ShaderEXT& ShaderObjects::getRtxdiInitialShader(uint32_t samplin
         .brdfSamples = hasBrdfSamples ? vk::True : vk::False,
         .infiniteExact = isInfiniteExact ? 1u : 0u,
         .hasSpotLights = hasSpotLights ? vk::True : vk::False,
+        .gameStbn = useStbn ? vk::True : vk::False,
         .gameDiDecorr = hasDiDecorrelation ? vk::True : vk::False,
         .gameDominantLights = hasDominantLights ? vk::True : vk::False,
         .gameNeeAt = hasNeeAt ? vk::True : vk::False,
@@ -724,13 +729,14 @@ const vk::raii::ShaderEXT& ShaderObjects::getRtxdiInitialShader(uint32_t samplin
     };
     const uint64_t key = (static_cast<uint64_t>(samplingMode) & 0x3u) | (hasBrdfSamples ? 1ull << 2 : 0ull) |
         (isInfiniteExact ? 1ull << 3 : 0ull) | (hasSpotLights ? 1ull << 4 : 0ull) |
-        (hasDiDecorrelation ? 1ull << 5 : 0ull) | (hasDominantLights ? 1ull << 6 : 0ull) |
-        (hasNeeAt ? 1ull << 7 : 0ull) | ((static_cast<uint64_t>(emissiveTailMode) & 0x3ull) << 8);
+        (useStbn ? 1ull << 5 : 0ull) | (hasDiDecorrelation ? 1ull << 6 : 0ull) |
+        (hasDominantLights ? 1ull << 7 : 0ull) | (hasNeeAt ? 1ull << 8 : 0ull) |
+        ((static_cast<uint64_t>(emissiveTailMode) & 0x3ull) << 9);
     return getOrCreateSpecialized(device, frameShaders.rtxdiInitial, key,
-                                  std::format("M{}_B{}_I{}_Sp{}_Dc{}_Dm{}_Na{}_Et{}", samplingMode,
+                                  std::format("M{}_B{}_I{}_Sp{}_St{}_Dc{}_Dm{}_Na{}_Et{}", samplingMode,
                                               hasBrdfSamples ? 1 : 0, isInfiniteExact ? 1 : 0, hasSpotLights ? 1 : 0,
-                                              hasDiDecorrelation ? 1 : 0, hasDominantLights ? 1 : 0, hasNeeAt ? 1 : 0,
-                                              emissiveTailMode),
+                                              useStbn ? 1 : 0, hasDiDecorrelation ? 1 : 0, hasDominantLights ? 1 : 0,
+                                              hasNeeAt ? 1 : 0, emissiveTailMode),
                                   kEntries, &data, sizeof(data));
 }
 

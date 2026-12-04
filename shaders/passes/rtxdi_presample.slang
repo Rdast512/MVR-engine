@@ -33,8 +33,9 @@ void rtxdiPresampleMain(uint3 id : SV_DispatchThreadID)
                                id.y, id.x, constants[0].lightBuffer.localLightBufferRegion, tiles);
 }
 
-// M9F N1 / SO-12: deterministic workgroup reduction into per-(cell, workgroup) partial sums (zero atomics, zero fillBuffer)
-groupshared float sRegirWaveSums[16];
+// M9F N1 / SO-12: deterministic workgroup reduction into per-(cell, workgroup) partial sums (zero atomics, zero fillBuffer).
+// Size 32 accommodates subgroup sizes as narrow as 8 lanes across 256 threads (kRegirBuildGroupSize / 8).
+groupshared float sRegirWaveSums[32];
 
 // one thread per light slot of every cell
 [shader("compute")]

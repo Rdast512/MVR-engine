@@ -22,6 +22,7 @@ struct FrameRootInputs {
     vk::DeviceAddress cullCounters;
     // RayTracingScene of this slot, built on the async compute queue
     vk::DeviceAddress tlas;
+    vk::DeviceAddress prevTlas = 0;
     vk::DeviceAddress rayInstances;
     // WorldLights of this slot, written on the async compute queue
     vk::DeviceAddress worldLights;

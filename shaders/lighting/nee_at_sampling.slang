@@ -7,8 +7,6 @@
 
 static const float kNeeAtGuidedMix = 0.80;
 static const float kNeeAtExploreMix = 0.20;
-// M9F Phase D C3: 0 = Full, 1 = FixtureProxy (skip per-triangle CDF search on distant fixtures > 8m), 2 = CullFaint
-[vk::constant_id(32)] const uint kGameEmissiveTailModeSpec = 0u;
 
 RTXDI_DIReservoir sampleLocalLightsNeeAt(inout RTXDI_RandomSamplerState rng, inout RTXDI_RandomSamplerState coherentRng,
                                          RAB_Surface surface, RTXDI_DIInitialSamplingParameters sampleParams,
@@ -57,6 +55,7 @@ RTXDI_DIReservoir sampleLocalLightsNeeAt(inout RTXDI_RandomSamplerState rng, ino
     const float invNumSamples = 1.0 / float(numSamples);
 
     const bool hasStbn = stbnShift.x >= 0.0;
+    uint streamedLocalSamples = 0u;
     for (uint i = 0u; i < numSamples; ++i)
     {
         const float u0 = hasStbn ? frac(stbnShift.z + float(i) * 0.6180339887) : RTXDI_GetNextRandom(rng);
@@ -91,16 +90,14 @@ RTXDI_DIReservoir sampleLocalLightsNeeAt(inout RTXDI_RandomSamplerState rng, ino
             {
                 const GpuLightFixture fix = fixtures[fixId];
                 float triFlux = 0.0;
-                const float3 toFix = fix.boundingSphere.xyz - surface.position;
-                // M9F Phase D C3: distant multi-triangle fixtures (> 8m) skip per-triangle CDF binary search
-                const bool useProxyPick =
-                    kGameEmissiveTailModeSpec != 0u && fix.lightCount > 4u && dot(toFix, toFix) > 64.0;
+                const bool useProxyPick = isNeeAtProxyFixture(fix, surface.position);
                 bool picked = false;
                 if (useProxyPick)
                 {
                     const uint pick = min(uint(RTXDI_GetNextRandom(rng) * float(fix.lightCount)), fix.lightCount - 1u);
                     lightIndex = fix.firstLightIndex + pick;
-                    triFlux = fix.totalFlux / float(fix.lightCount);
+                    // Proxy skips per-triangle CDF search, so pPower must read exact mip-0 triangle power for unbiased MIS
+                    triFlux = lightPdfTexture().Load(int3(RTXDI_LinearIndexToZCurve(lightIndex), 0)).r;
                     picked = true;
                 }
                 else
@@ -109,7 +106,8 @@ RTXDI_DIReservoir sampleLocalLightsNeeAt(inout RTXDI_RandomSamplerState rng, ino
                 }
                 if (picked)
                 {
-                    const float pGuided = (slotWeight * invTotalCellWeight) * (triFlux / fix.totalFlux);
+                    const float pGuided =
+                        evalNeeAtGuidedFixturePdf(fix, surface.position, slotWeight * invTotalCellWeight, triFlux);
                     const float pPower = triFlux * invTotalPower;
                     const float mixPdf = kNeeAtGuidedMix * pGuided + kNeeAtExploreMix * pPower;
                     if (mixPdf > 0.0)
@@ -132,17 +130,15 @@ RTXDI_DIReservoir sampleLocalLightsNeeAt(inout RTXDI_RandomSamplerState rng, ino
                 const uint fixId = loadLightFixtureId(root, lightIndex);
                 if (fixId < root.lightFixtureCount)
                 {
+                    const GpuLightFixture fix = fixtures[fixId];
+                    const float triFlux = gRtxdiBridge.totalLocalPower * pPower;
                     for (uint s = 0u; s < kNeeAtSlotsPerCell; ++s)
                     {
                         if (cell.fixtureIds[s] == fixId)
                         {
                             const float slotW = cell.cdf[s] - (s > 0u ? cell.cdf[s - 1u] : 0.0);
-                            const float fixFlux = fixtures[fixId].totalFlux;
-                            if (slotW > 0.0 && fixFlux > 0.0)
-                            {
-                                const float triFlux = gRtxdiBridge.totalLocalPower * pPower;
-                                pGuided = (slotW * invTotalCellWeight) * (triFlux / fixFlux);
-                            }
+                            pGuided = evalNeeAtGuidedFixturePdf(fix, surface.position,
+                                                                slotW * invTotalCellWeight, triFlux);
                             break;
                         }
                     }
@@ -158,15 +154,17 @@ RTXDI_DIReservoir sampleLocalLightsNeeAt(inout RTXDI_RandomSamplerState rng, ino
         const float2 uv = hasStbn
             ? frac(stbnShift.xy + float(i) * float2(0.754877666, 0.569840291))
             : RTXDI_RandomlySelectLocalLightUV(rng);
-        if (invSourcePdf > 0.0)
-        {
+        if (invSourcePdf > 0.0 &&
             RTXDI_StreamLocalLightAtUVIntoReservoir(rng, misData, surface, sampleParams.brdfCutoff,
                                                     misData.localLightMisWeight, lightIndex, uv, invSourcePdf,
-                                                    lightInfo, state, o_selectedSample);
+                                                    lightInfo, state, o_selectedSample))
+        {
+            ++streamedLocalSamples;
         }
     }
 
-    RTXDI_FinalizeResampling(state, 1.0, misData.numMisSamples);
+    const uint normSamples = streamedLocalSamples + sampleParams.numEnvironmentSamples + sampleParams.numBrdfSamples;
+    RTXDI_FinalizeResampling(state, 1.0, max(normSamples, 1u));
     state.M = 1;
     return state;
 }

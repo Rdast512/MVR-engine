@@ -1366,8 +1366,12 @@ struct GpuFrameRoot
     uint32_t gameParams2 = 0;
     // M9F SO-8 (V2): uint32_t[] per-triangle (meshletRow << 8 | localTri) when static Triangle BLAS is active; 0 when CLAS
     vk::DeviceAddress triToMeshlet = 0;
+    // Toggleable previous-frame PTLAS (rt.prevTlas); 0 when disabled, on history reset, or before frame 1 builds
+    vk::DeviceAddress prevTlas = 0;
 };
-static_assert(sizeof(GpuFrameRoot) == 336);
+static_assert(sizeof(GpuFrameRoot) == 344);
+static_assert(offsetof(GpuFrameRoot, triToMeshlet) == 328);
+static_assert(offsetof(GpuFrameRoot, prevTlas) == 336);
 static_assert(offsetof(GpuFrameRoot, gameFlags) == 256);
 static_assert(offsetof(GpuFrameRoot, gameParams) == 260);
 static_assert(offsetof(GpuFrameRoot, dominantLightGrid) == 264);
@@ -1463,4 +1467,6 @@ struct HardwareCapabilities
 
     // ReorderThread regroups threads; eNone devices (expected: RTX 20/30) run it as a no-op
     bool isSerReordering = false;
+    // VK_NV_device_diagnostic_checkpoints (Debug Nsight Aftermath builds only)
+    bool hasDeviceDiagnosticCheckpoints = false;
 };

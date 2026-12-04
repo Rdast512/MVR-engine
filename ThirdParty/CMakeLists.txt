@@ -496,6 +496,16 @@ if (WIN32)
         set(ENGINE_DLSS_RUNTIME_DLLS ${_dlssRuntimeDlls} PARENT_SCOPE)
 endif ()
 
+# --- Nsight Aftermath SDK (Debug-only GPU crash dumps & diagnostics) ---
+if (WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Aftermath-sdk/include/GFSDK_Aftermath.h")
+        set(_aftermathDir "${CMAKE_CURRENT_SOURCE_DIR}/Aftermath-sdk")
+        add_library(aftermath INTERFACE)
+        target_include_directories(aftermath SYSTEM INTERFACE "${_aftermathDir}/include")
+        target_link_libraries(aftermath INTERFACE "$<$<CONFIG:Debug>:${_aftermathDir}/lib/x64/GFSDK_Aftermath_Lib.x64.lib>")
+        add_library(ThirdParty::aftermath ALIAS aftermath)
+        set(ENGINE_AFTERMATH_RUNTIME_DLL "${_aftermathDir}/lib/x64/GFSDK_Aftermath_Lib.x64.dll" PARENT_SCOPE)
+endif ()
+
 # --- Shader-side headers (HLSL, slangc only) ---
 set(_slangIncludeDirs "${rtxdi_SOURCE_DIR}/Include" "${sharc_SOURCE_DIR}/include")
 if (WIN32)

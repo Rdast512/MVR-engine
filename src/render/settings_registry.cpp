@@ -493,6 +493,12 @@ namespace
              [](const LabConfig& config) { return toDouble(config.isJitterEnabled); },
              [](LabConfig& config, double value) { config.isJitterEnabled = value != 0.0; },
              "DLSS-RR requires it"},
+            {"rt.prevTlas",
+             LabSwitchType::Bool,
+             {},
+             [](const LabConfig& config) { return toDouble(config.isPrevTlasEnabled); },
+             [](LabConfig& config, double value) { config.isPrevTlasEnabled = value != 0.0; },
+             "NVIDIA RTXDI enablePrevTLAS (prevTlas for temporal DI/GI visibility)"},
             {"frame.dlssQuality", LabSwitchType::Enum, kDlssQualityNames,
              [](const LabConfig& config) { return toDouble(config.dlss.quality); }, [](LabConfig& config, double value)
              { config.dlss.quality = fromDouble<Dlss::Quality>(value); }, "DLSS-RR integration guide"},
@@ -1510,6 +1516,7 @@ void applyLabConfig(const LabConfig& config, Renderer& renderer, Camera& camera)
     renderer.getNrc().settings = config.nrc;
     renderer.getSharc().settings = config.sharc;
     camera.isJitterEnabled = config.isJitterEnabled;
+    renderer.getRayTracingScene().settings.isPrevTlasEnabled = config.isPrevTlasEnabled;
     renderer.glass = config.glass;
     renderer.gameMode = config.game;
     renderer.dlssInputScale = config.dlssInputScale;
@@ -1539,6 +1546,7 @@ LabConfig captureLabConfig(Renderer& renderer, const Camera& camera)
     config.nrc = renderer.getNrc().settings;
     config.sharc = renderer.getSharc().settings;
     config.isJitterEnabled = camera.isJitterEnabled;
+    config.isPrevTlasEnabled = renderer.getRayTracingScene().settings.isPrevTlasEnabled;
     config.glass = renderer.glass;
     config.game = renderer.gameMode;
     config.dlssInputScale = renderer.dlssInputScale;

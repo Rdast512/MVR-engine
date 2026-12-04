@@ -1,5 +1,6 @@
 #include "vk_gpu_timer.hpp"
 
+#include "core/vk_aftermath.hpp"
 #include "util/vk_tracy.hpp"
 
 #include <numeric>
@@ -60,6 +61,7 @@ void GpuTimer::collect(uint32_t frameSlot)
 
 void GpuTimer::begin(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot)
 {
+    aftermath::recordCheckpoint(cmd, "FrameBegin");
     if (!isSupported()) {
         return;
     }
@@ -73,6 +75,7 @@ void GpuTimer::begin(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot)
 
 void GpuTimer::end(const vk::raii::CommandBuffer& cmd, GpuTimerScope scope) const
 {
+    aftermath::recordCheckpoint(cmd, gpuTimerScopeName(scope));
     if (!isSupported()) {
         return;
     }

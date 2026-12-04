@@ -327,8 +327,10 @@ void RtxdiContext::createRisBuffers()
     regirCellCount = regir.GetReGIROnionCalculatedParameters().regirOnionCells;
     regirCellWeightSumsAddress = 0;
     if (regirCellCount > 0) {
-        // M9F N1: per-(cell, workgroup) deterministic partial sums (zero atomics, zero fillBuffer)
-        const uint32_t partialsPerCell = std::max(regir.GetReGIRStaticParameters().lightsPerCell / kRegirBuildGroupSize, 1u);
+        // M9F N1: per-(cell, workgroup) deterministic partial sums (zero atomics, zero fillBuffer); requires whole workgroups per cell
+        const uint32_t lightsPerCell = regir.GetReGIRStaticParameters().lightsPerCell;
+        assert(lightsPerCell >= kRegirBuildGroupSize && (lightsPerCell % kRegirBuildGroupSize) == 0);
+        const uint32_t partialsPerCell = std::max(lightsPerCell / kRegirBuildGroupSize, 1u);
         const vk::DeviceSize cellSumBytes =
             static_cast<vk::DeviceSize>(regirCellCount) * partialsPerCell * sizeof(float);
         createBuffer(cellSumBytes, kUsage, vk::MemoryPropertyFlagBits::eDeviceLocal, regirCellWeightSums,

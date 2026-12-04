@@ -57,6 +57,7 @@ namespace settingsRows
                                                               {"glass.blendGuides"}}};
     // General Rendering
     inline constexpr std::array<SettingsRow, 1> kGeneral{{{"frame.jitter"}}};
+    inline constexpr std::array<SettingsRow, 1> kGeneralEngine{{{"rt.prevTlas"}}};
     // Direct Lighting: Resampling Mode edits frame.directResampling
     inline constexpr std::array<SettingsRow, 1> kDirect{{{"frame.directResampling"}}};
     inline constexpr std::array<SettingsRow, 2> kDirectLocalLights{{{"di.sampling"}, {"di.localSamples"}}};
@@ -142,8 +143,9 @@ namespace settingsRows
     // Post-Processing
     inline constexpr std::array<SettingsRow, 2> kPost{{{"frame.aa"}, {"frame.accumulationFrames"}}};
 
-    inline constexpr std::array<SettingsRows, 23> kAll{
-        kPipeline,       kGameMode,          kScene,         kSceneEngine,      kGeneral,       kDirect,
+    inline constexpr std::array<SettingsRows, 24> kAll{
+        kPipeline,       kGameMode,          kScene,         kSceneEngine,      kGeneral,       kGeneralEngine,
+        kDirect,
         kDirectLocalLights, kDirectInitial,  kDirectTemporal, kDirectSpatial,   kDirectFinal,   kDirectEngine,
         kIndirect,       kIndirectReuse,     kIndirectNrc,   kIndirectSharc,    kIndirectTemporal, kIndirectSpatial,
         kIndirectEngine, kIndirectPtProfile, kDenoising,     kDenoisingDlss,    kPost};

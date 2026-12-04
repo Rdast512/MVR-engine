@@ -7,7 +7,6 @@ import lighting.glass;
 static const uint kRtxdiTile = 8; // matches src/render/vk_renderer.cpp
 
 #define ENGINE_HOIST_RIS_BRDF true
-#define ENGINE_CAPTURE_REGIR_CELL 1
 #include "lighting/rtxdi_bridge.slang"
 #include "lighting/rtxdi_shading.slang"
 #include "Rtxdi/DI/InitialSampling.hlsli"
@@ -95,20 +94,40 @@ void rtxdiStreamingRisMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_Group
             {
                 sampling.numInfiniteLightSamples = 0;
             }
+            const bool localOnly = sampling.numBrdfSamples == 0u && sampling.numInfiniteLightSamples == 0u &&
+                                   sampling.numEnvironmentSamples == 0u;
+            const bool mixedEven = ((sampling.numLocalLightSamples | sampling.numBrdfSamples |
+                                     sampling.numInfiniteLightSamples | sampling.numEnvironmentSamples) &
+                                    1u) == 0u;
             const bool useTwoStrata = kGameStbnSpec && gRtxdiBridge.stbnTexture != kNoneIndex &&
                 constants.lightBuffer.localLightBufferRegion.numLights > 0u && sampling.numLocalLightSamples >= 2u &&
-                (sampling.numBrdfSamples == 0u || sampling.numBrdfSamples >= 2u) &&
-                (sampling.numInfiniteLightSamples == 0u || sampling.numInfiniteLightSamples >= 2u);
+                (localOnly || (mixedEven && (sampling.numBrdfSamples == 0u || sampling.numBrdfSamples >= 2u) &&
+                               (sampling.numInfiniteLightSamples == 0u || sampling.numInfiniteLightSamples >= 2u)));
             const uint strataCount = useTwoStrata ? 2u : 1u;
-            if (useTwoStrata)
-            {
-                sampling.numLocalLightSamples /= 2u;
-                sampling.numBrdfSamples /= 2u;
-                sampling.numInfiniteLightSamples /= 2u;
-            }
-            const float strataScale = 1.0 / float(strataCount);
+            const RTXDI_DIInitialSamplingParameters baseSampling = sampling;
             for (uint stratum = 0u; stratum < strataCount; ++stratum)
             {
+                RTXDI_DIInitialSamplingParameters stratumSampling = baseSampling;
+                float strataScale = 1.0;
+                if (useTwoStrata)
+                {
+                    if (localOnly)
+                    {
+                        stratumSampling.numLocalLightSamples = (stratum == 0u)
+                            ? ((baseSampling.numLocalLightSamples + 1u) / 2u)
+                            : (baseSampling.numLocalLightSamples / 2u);
+                        strataScale = float(stratumSampling.numLocalLightSamples) /
+                                      float(baseSampling.numLocalLightSamples);
+                    }
+                    else
+                    {
+                        stratumSampling.numLocalLightSamples /= 2u;
+                        stratumSampling.numBrdfSamples /= 2u;
+                        stratumSampling.numInfiniteLightSamples /= 2u;
+                        stratumSampling.numEnvironmentSamples /= 2u;
+                        strataScale = 0.5;
+                    }
+                }
                 RTXDI_RandomSamplerState stratumRng = stratum == 0u
                     ? rng
                     : RTXDI_InitRandomSampler(pixel, frameIndex, RTXDI_DI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED + 17u);
@@ -119,13 +138,16 @@ void rtxdiStreamingRisMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_Group
                 const float4 stbnShift = (kGameStbnSpec && gRtxdiBridge.stbnTexture != kNoneIndex)
                     ? sampleStbn4(gRtxdiBridge.stbnTexture, pixel, frameIndex, 7u + stratum)
                     : float4(-1.0, 0.0, 0.0, 0.0);
+                // Reset and capture exact jittered ReGIR cell per stratum before RTXDI advances stratumCoherentRng
+                captureRegirActiveCell(constants, stratumCoherentRng, surface, stratumSampling.localLightSamplingMode,
+                                       stratumSampling.numLocalLightSamples);
                 RAB_LightSample lightSample = RAB_EmptyLightSample();
                 const RTXDI_DIReservoir reservoir =
                     (kGameNeeAtSpec && root.neeAtCells != 0 && constants.lightBuffer.localLightBufferRegion.numLights > 0u)
-                        ? sampleLightsWithNeeAt(stratumRng, stratumCoherentRng, surface, sampling, constants.lightBuffer,
-                                                constants.localLightRisBuffer, constants.environmentLightRisBuffer,
-                                                lightSample, stbnShift)
-                        : RTXDI_SampleLightsForSurface(stratumRng, stratumCoherentRng, surface, sampling,
+                        ? sampleLightsWithNeeAt(stratumRng, stratumCoherentRng, surface, stratumSampling,
+                                                constants.lightBuffer, constants.localLightRisBuffer,
+                                                constants.environmentLightRisBuffer, lightSample, stbnShift)
+                        : RTXDI_SampleLightsForSurface(stratumRng, stratumCoherentRng, surface, stratumSampling,
                                                        constants.lightBuffer, constants.localLightRisBuffer,
                                                        constants.environmentLightRisBuffer, regirParameters(),
                                                        lightSample);

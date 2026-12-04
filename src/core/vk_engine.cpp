@@ -3,6 +3,7 @@
 #include "../static_headers/logger.hpp"
 #include "../util/debug.hpp"
 #include "../util/vk_tracy.hpp"
+#include "vk_aftermath.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -262,8 +263,9 @@ bool Engine::run()
 #endif
     setGameFocus(true);
 
-    while (!quit) {
-        ZoneScopedN("Frame");
+    try {
+        while (!quit) {
+            ZoneScopedN("Frame");
 
         const auto currentTime = std::chrono::high_resolution_clock::now();
         frameCount++;
@@ -413,10 +415,15 @@ bool Engine::run()
             }
         }
 
-        lastTime = currentTime;
-        FrameMark;
+            lastTime = currentTime;
+            FrameMark;
+        }
+        deviceRef.waitIdle();
+    } catch (const vk::DeviceLostError& err) {
+        logError(std::format("Vulkan device lost: {}", err.what()), "Engine");
+        aftermath::waitForCrashDump();
+        throw;
     }
-    deviceRef.waitIdle();
 #if ENGINE_ENABLE_CHECKS
     return checks ? checks->finish() : true;
 #else
@@ -732,7 +739,11 @@ void Engine::cleanup()
         return;
     }
     if (device && *device->vkdevice) {
-        device->vkdevice.waitIdle();
+        try {
+            device->vkdevice.waitIdle();
+        } catch (const vk::DeviceLostError&) {
+            aftermath::waitForCrashDump();
+        }
     }
 
     if (tracyContext) {

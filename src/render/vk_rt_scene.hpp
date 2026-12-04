@@ -51,6 +51,8 @@ public:
         bool isPartitionReassignmentEnabled = true;
         // M9F SO-8 (V2): use compacted KHR Triangle BLAS for static meshes instead of Mega Geometry CLAS
         bool isStaticTriangleBlasEnabled = false;
+        // Double-buffer the PTLAS and trace ReSTIR DI/GI temporal visibility against prevTlas (0 extra VRAM when off)
+        bool isPrevTlasEnabled = false;
     };
 
     RayTracingScene(const Device& device, const VkAllocator& allocator, const FrameSync& frameSync, const Scene& scene,
@@ -70,9 +72,14 @@ public:
     // and the submit must wait for the previous frame's ray passes at the AS build stage (the update is in place)
     void recordBuild(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot);
 
-    [[nodiscard]] vk::DeviceAddress tlasAddress() const noexcept { return ptlas.storage.address; }
+    [[nodiscard]] vk::DeviceAddress tlasAddress(uint32_t frameSlot) const noexcept
+    {
+        return ptlases[activeBuildSlot(frameSlot)].storage.address;
+    }
+    // Previous-frame PTLAS for temporal DI/GI visibility; 0 when rt.prevTlas is off or without valid contiguous history
+    [[nodiscard]] vk::DeviceAddress prevTlasAddress(uint32_t frameSlot) const noexcept;
     // M9F SO-8 (V2): uint32_t[] per-triangle (meshletRow << 8 | localTri) when static Triangle BLAS is active; 0 when CLAS
-    [[nodiscard]] vk::DeviceAddress triToMeshletAddress() const noexcept { return ptlas.triToMeshlet.address; }
+    [[nodiscard]] vk::DeviceAddress triToMeshletAddress() const noexcept { return triToMeshlet.storage.address; }
     // GpuRayInstance[], indexed by InstanceIndex()
     [[nodiscard]] vk::DeviceAddress rayInstancesAddress(uint32_t frameSlot) const noexcept
     {
@@ -214,32 +221,42 @@ private:
         bool isSubmitted = false;
     };
 
-    // one per scene, traced by every frame in flight
+    // slot 0 serves all frames when rt.prevTlas is off; slot 1 is lazily allocated only while enabled
     struct Ptlas
     {
         AlignedBuffer storage;
         AlignedBuffer scratch;
         // one row per instance: the transform the PTLAS holds, for change detection
         AlignedBuffer state;
-        // M9F SO-8 (V2): device-local uint32_t[] triToMeshlet lookup when static Triangle BLAS is active
-        AlignedBuffer triToMeshlet;
-        HostBuffer triToMeshletStaging;
-        vk::DeviceSize triToMeshletCopyBytes = 0;
-        uint64_t triToMeshletCopyFrame = 0;
-        bool isTriToMeshletCopyPending = false;
-        uint32_t triToMeshletVersion = ~0u;
         PtlasShape sizedFor;
         // template version the PTLAS was last fully built for
         uint32_t version = ~0u;
+        uint64_t builtFrameNumber = 0;
+        uint64_t lastUsedFrame = 0;
     };
 
+    // M9F SO-8 (V2): device-local uint32_t[] triToMeshlet lookup shared across PTLAS slots
+    struct TriToMeshletState
+    {
+        AlignedBuffer storage;
+        HostBuffer staging;
+        vk::DeviceSize copyBytes = 0;
+        uint64_t copyFrame = 0;
+        bool isCopyPending = false;
+        uint32_t version = ~0u;
+    };
+
+    [[nodiscard]] uint32_t activeBuildSlot(uint32_t frameSlot) const noexcept
+    {
+        return settings.isPrevTlasEnabled ? frameSlot : 0u;
+    }
     void buildTemplates();
     void updateDynamicEntities();
     void uploadTemplates(uint32_t frameSlot);
     void syncTriToMeshlet(uint64_t lastSubmittedFrame);
-    // every frame in flight has finished with the PTLAS: replaces it with one for the templates' shape
-    void createPtlas(uint64_t lastSubmittedFrame);
-    void destroyPtlas();
+    // every frame in flight has finished with the PTLAS: replaces targetSlot with one for the templates' shape
+    void createPtlas(uint32_t targetSlot, uint64_t lastSubmittedFrame);
+    void destroyPtlas(Ptlas& target);
     // the slot is not in flight: replaces its buffers with ones for capacity instances
     void createFrameBuffers(uint32_t frameSlot, uint32_t capacity);
     void destroyFrameBuffers(FrameBuffers& buffers);
@@ -258,7 +275,10 @@ private:
     const ShaderObjects& shaderObjects;
     Templates templates;
     std::array<FrameBuffers, MAX_FRAMES_IN_FLIGHT> frames;
-    Ptlas ptlas;
+    std::array<Ptlas, MAX_FRAMES_IN_FLIGHT> ptlases;
+    TriToMeshletState triToMeshlet;
+    uint64_t currentFrameNumber = 0;
+    uint32_t lastBuildSlot = 0;
     uint32_t lastWrittenInstances = 0;
 
     vk::raii::QueryPool timestamps = nullptr;
