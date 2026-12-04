@@ -436,6 +436,20 @@ void MeshletCulling::writeCullView(uint32_t frameSlot, const Camera& camera, con
     };
     const uint32_t phaseVisibleRows =
         std::reduce(templates.binMeshlets.begin(), templates.binMeshlets.end(), 0u);
+    // the matrix the tested pyramid was built with: early the previous frame's, late this frame's; frozen, the
+    // freeze frame's in both phases, so the late re-test repeats the early answer. Match raster's clip-space jitter so
+    // thin silhouette meshlets behind occluder edges cannot pop in and out as Halton jitter alternates.
+    const auto applyClipJitter = [](glm::mat4 m, glm::vec2 jitter) -> glm::mat4 {
+        for (int col = 0; col < 4; ++col) {
+            m[col][0] += jitter.x * m[col][3];
+            m[col][1] += jitter.y * m[col][3];
+        }
+        return m;
+    };
+    const glm::vec2 prevJitter = camera.isCut() ? camera.cameraData.jitterOffset : camera.prevJitterOffset;
+    const glm::mat4 earlyOcclusionViewProj = applyClipJitter(camera.cameraData.prevViewProj, prevJitter);
+    const glm::mat4 lateOcclusionViewProj =
+        applyClipJitter(camera.cameraData.viewProj, camera.cameraData.jitterOffset);
     PhaseCullViews views{};
     for (uint32_t phase = 0; phase < kCullPhaseCount; ++phase) {
         GpuCullView& phaseView = views[phase];
@@ -450,11 +464,9 @@ void MeshletCulling::writeCullView(uint32_t frameSlot, const Camera& camera, con
         phaseView.lateCounters =
             isLate ? 0 : buffers.counters.address + std::to_underlying(CullPhase::Late) * sizeof(GpuCullCounters);
         phaseView.drawRecordBase = phase * static_cast<uint32_t>(templates.drawRecords.size());
-        // the matrix the tested pyramid was built with: early the previous frame's, late this frame's; frozen, the
-        // freeze frame's in both phases, so the late re-test repeats the early answer
         phaseView.occlusionViewProj = isPyramidFrozenThisFrame ? frozenViewProj
-                                      : isLate                 ? camera.cameraData.viewProj
-                                                               : camera.cameraData.prevViewProj;
+                                      : isLate                 ? lateOcclusionViewProj
+                                                               : earlyOcclusionViewProj;
         std::exclusive_scan(templates.binMeshlets.begin(), templates.binMeshlets.end(),
                             phaseView.binVisibleOffset.begin(), phase * phaseVisibleRows);
         buffers.binVisibleOffsets[phase] = phaseView.binVisibleOffset;

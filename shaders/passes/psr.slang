@@ -82,7 +82,7 @@ void psrMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
     const float3 rayVec = camera.rayOrigin + float(pixel.x) * camera.rayDx + float(pixel.y) * camera.rayDy;
     const float3 primaryPos = camera.cameraPos + rayVec * viewDepth;
     const float3 viewDir = normalize(camera.cameraPos - primaryPos);
-    float3 curOrigin = primaryPos + geoNormal * (max(length(primaryPos), viewDepth) * (1.0 / 65536.0));
+    float3 curOrigin = offsetRasterRayOrigin(primaryPos, viewDepth, geoNormal, viewDir);
     float3 curDir = reflect(-viewDir, normal);
     if (dot(curDir, geoNormal) <= 0.0)
     {

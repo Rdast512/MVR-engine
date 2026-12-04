@@ -127,6 +127,7 @@ public struct Surface
     public float2 uv1Ddx;
     public float2 uv0Ddy;
     public float2 uv1Ddy;
+    public float normalVariance; // screen-space tangential normal variance across the pixel (Specular AA)
     public bool isFrontFacing;
 };
 
@@ -167,7 +168,9 @@ static const float kMinConeCosine = 1e-4;
 // everything but the uv gradients, which raster and rays derive differently; bary.ddx/ddy are not read.
 // uv1_* hold the corners' second uv set for those gradients
 Surface buildSurfaceAt(DrawContext draw, TriangleCorners corners, Barycentrics bary, out float2 uv1_0,
-                       out float2 uv1_1, out float2 uv1_2, bool needsTangents, bool needsUv1)
+                       out float2 uv1_1, out float2 uv1_2, out float3 n0, out float3 n1, out float3 n2,
+                       out float3 objectNormal, out float3x3 toWorldNormal, out bool hasVertexNormal,
+                       bool needsTangents, bool needsUv1)
 {
     const float4x4 world = draw.nodeInstance.worldMatrix;
     const float3 objectPos = interpolate(bary, corners.p0, corners.p1, corners.p2);
@@ -177,9 +180,9 @@ Surface buildSurfaceAt(DrawContext draw, TriangleCorners corners, Barycentrics b
     surface.position = mul(world, float4(objectPos, 1.0)).xyz;
     surface.prevPosition = mul(draw.nodeInstance.prevWorldMatrix, float4(objectPos, 1.0)).xyz;
 
-    const float3 n0 = loadVertexNormal(draw, corners.v0);
-    const float3 n1 = loadVertexNormal(draw, corners.v1);
-    const float3 n2 = loadVertexNormal(draw, corners.v2);
+    n0 = loadVertexNormal(draw, corners.v0);
+    n1 = loadVertexNormal(draw, corners.v1);
+    n2 = loadVertexNormal(draw, corners.v2);
     const float4 tan0 = needsTangents ? loadVertexTangent(draw, corners.v0) : float4(0.0, 0.0, 0.0, 0.0);
     const float4 tan1 = needsTangents ? loadVertexTangent(draw, corners.v1) : float4(0.0, 0.0, 0.0, 0.0);
     const float4 tan2 = needsTangents ? loadVertexTangent(draw, corners.v2) : float4(0.0, 0.0, 0.0, 0.0);
@@ -188,18 +191,19 @@ Surface buildSurfaceAt(DrawContext draw, TriangleCorners corners, Barycentrics b
     uv1_2 = needsUv1 ? loadVertexUv1(draw, corners.v2) : float2(0.0, 0.0);
 
     // front faces wind counter-clockwise in object space; the normal matrix keeps it outward under mirroring
-    const float3x3 toWorldNormal = normalMatrix(world);
+    toWorldNormal = normalMatrix(world);
     const float facing = corners.isFrontFacing ? 1.0 : -1.0;
     const float3 worldGeoNormal = mul(toWorldNormal, cross(corners.p1 - corners.p0, corners.p2 - corners.p0));
-    const float3 objectNormal = interpolate(bary, n0, n1, n2);
+    objectNormal = interpolate(bary, n0, n1, n2);
     const float geoLenSq = dot(worldGeoNormal, worldGeoNormal);
     const bool hasGeoNormal = geoLenSq > kMinGeoNormalLengthSq;
-    const bool hasVertexNormal = dot(objectNormal, objectNormal) > 0.0;
+    hasVertexNormal = dot(objectNormal, objectNormal) > 0.0;
     const float3 vertexNormal =
         hasVertexNormal ? normalize(mul(toWorldNormal, objectNormal)) * facing : kFallbackNormal;
     // slivers underflow the cross product: the vertex normal stands in
     surface.geoNormal = hasGeoNormal ? worldGeoNormal * (rsqrt(geoLenSq) * facing) : vertexNormal;
     surface.normal = hasVertexNormal ? vertexNormal : surface.geoNormal;
+    surface.normalVariance = 0.0;
 
     surface.tangent = float4(0.0, 0.0, 0.0, 0.0);
     if (needsTangents)
@@ -220,6 +224,25 @@ Surface buildSurfaceAt(DrawContext draw, TriangleCorners corners, Barycentrics b
     return surface;
 }
 
+// Scale-invariant screen-space tangential normal variance across one raster pixel (for geometric Specular AA).
+float computeNormalVariance(float3x3 toWorldNormal, float3 objectNormal, float3 n0, float3 n1, float3 n2,
+                            Barycentrics bary)
+{
+    const float3 centerW = mul(toWorldNormal, objectNormal);
+    const float centerLenSq = dot(centerW, centerW);
+    if (!(centerLenSq > 1.0e-12))
+    {
+        return 0.0;
+    }
+    const float invLen = rsqrt(centerLenSq);
+    const float3 dndx = mul(toWorldNormal, interpolateDdx(bary, n0, n1, n2)) * invLen;
+    const float3 dndy = mul(toWorldNormal, interpolateDdy(bary, n0, n1, n2)) * invLen;
+    const float3 nUnit = centerW * invLen;
+    const float3 tDndx = dndx - nUnit * dot(nUnit, dndx);
+    const float3 tDndy = dndy - nUnit * dot(nUnit, dndy);
+    return dot(tDndx, tDndx) + dot(tDndy, tDndy);
+}
+
 // vis-buffer pixel: exact screen gradients from the barycentric derivatives
 public Surface buildSurface(DrawContext draw, TriangleCorners corners, Barycentrics bary,
                             bool needsTangents = true, bool needsUv1 = true)
@@ -227,7 +250,16 @@ public Surface buildSurface(DrawContext draw, TriangleCorners corners, Barycentr
     float2 uv1_0;
     float2 uv1_1;
     float2 uv1_2;
-    Surface surface = buildSurfaceAt(draw, corners, bary, uv1_0, uv1_1, uv1_2, needsTangents, needsUv1);
+    float3 n0;
+    float3 n1;
+    float3 n2;
+    float3 objectNormal;
+    float3x3 toWorldNormal;
+    bool hasVertexNormal;
+    Surface surface = buildSurfaceAt(draw, corners, bary, uv1_0, uv1_1, uv1_2, n0, n1, n2, objectNormal,
+                                     toWorldNormal, hasVertexNormal, needsTangents, needsUv1);
+    surface.normalVariance =
+        hasVertexNormal ? computeNormalVariance(toWorldNormal, objectNormal, n0, n1, n2, bary) : 0.0;
     surface.uv0Ddx = interpolateDdx(bary, corners.t0, corners.t1, corners.t2);
     surface.uv0Ddy = interpolateDdy(bary, corners.t0, corners.t1, corners.t2);
     if (needsUv1)
@@ -349,5 +381,6 @@ public Surface buildRaySurface(DrawContext draw, TriangleCorners corners, float2
     surface.uv0Ddy = float2(0.0, foot0);
     surface.uv1Ddx = float2(foot1, 0.0);
     surface.uv1Ddy = float2(0.0, foot1);
+    surface.normalVariance = 0.0;
     return surface;
 }

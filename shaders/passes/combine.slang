@@ -22,18 +22,6 @@ float lum(float3 color)
     return dot(color, float3(0.2126, 0.7152, 0.0722));
 }
 
-// Fast 5-element median (6 compare-swaps; zero register arrays) for C8 indirect spike guard
-float median5(float a, float b, float c, float d, float e)
-{
-    float t;
-    t = min(a, b); b = max(a, b); a = t;
-    t = min(c, d); d = max(c, d); c = t;
-    if (a > c) { t = a; a = c; c = t; t = b; b = d; d = t; }
-    t = min(b, e); e = max(b, e); b = t;
-    if (b > c) { t = b; b = c; c = t; }
-    return min(c, min(d, e));
-}
-
 // M9F Phase D C9: edge-stopping 4-neighbor depth+normal bilateral fill for skipped checkerboard indirect pixels
 // (radiance plus optional hit-distance and reflection-MV guides so DLSS-RR sees zero checkerboard holes)
 float3 fillCheckerboardIndirect(GpuTargets targets, int2 pixel)
@@ -130,34 +118,73 @@ float3 fillCheckerboardIndirect(GpuTargets targets, int2 pixel)
 // M9F Phase D C8: smooth soft-knee clamp of indirect radiance against 5-tap spatial median luminance.
 // Under C9 checkerboard indirect, always sample 4 traced neighbors: diagonals (±1, ±1) for traced pixels (same parity)
 // and cardinals (±1, 0)/(0, ±1) for skipped pixels (opposite parity) so unfilled zeros never poison the median.
-float3 softClampIndirect(GpuFrameRoot root, GpuTargets targets, int2 pixel, float3 indirect, bool isSkippedCheckerboard)
+// 2nd-largest finite luminance among the 8 surrounding 3x3 neighbors: preserves 1px thin rims and shadow edges
+// (where >= 2 neighbors share the lit feature) while catching isolated 1/pdf stochastic fireflies.
+void secondMax3x3Luminances(GpuTargets targets, int2 pixel, bool isDirectEnabled, bool isIndirectEnabled,
+                            out float outDirectTop2, out float outIndirectTop2)
 {
-    const float mult = gamePreDenoiserSoftClamp(root);
+    const int2 maxPx = int2(targets.renderSize) - 1;
+    float dTop1 = 0.0;
+    float dTop2 = 0.0;
+    float iTop1 = 0.0;
+    float iTop2 = 0.0;
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        [unroll]
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            if (dx == 0 && dy == 0)
+            {
+                continue;
+            }
+            const int2 nb = clamp(pixel + int2(dx, dy), int2(0, 0), maxPx);
+            if (isDirectEnabled)
+            {
+                const float dl = lum(tex2D(targets.directRadianceSampled).Load(int3(nb, 0)).rgb);
+                if (isfinite(dl))
+                {
+                    if (dl > dTop1)
+                    {
+                        dTop2 = dTop1;
+                        dTop1 = dl;
+                    }
+                    else if (dl > dTop2)
+                    {
+                        dTop2 = dl;
+                    }
+                }
+            }
+            if (isIndirectEnabled)
+            {
+                const float il = lum(tex2D(targets.indirectRadianceSampled).Load(int3(nb, 0)).rgb);
+                if (isfinite(il))
+                {
+                    if (il > iTop1)
+                    {
+                        iTop2 = iTop1;
+                        iTop1 = il;
+                    }
+                    else if (il > iTop2)
+                    {
+                        iTop2 = il;
+                    }
+                }
+            }
+        }
+    }
+    outDirectTop2 = dTop2;
+    outIndirectTop2 = iTop2;
+}
+
+float3 softClampByNeighbor(float3 radiance, float top2Lum, float mult, float minFloor)
+{
     if (!(mult > 0.0))
     {
-        return indirect;
+        return radiance;
     }
-    const int2 maxPx = int2(targets.renderSize) - 1;
-    const float c0 = lum(indirect);
-    float l1, l2, l3, l4;
-    if (kGameIndirectCheckerboardSpec && !isSkippedCheckerboard)
-    {
-        l1 = lum(tex2D(targets.indirectRadianceSampled).Load(int3(clamp(pixel + int2(-1, -1), int2(0, 0), maxPx), 0)).rgb);
-        l2 = lum(tex2D(targets.indirectRadianceSampled).Load(int3(clamp(pixel + int2(1, -1), int2(0, 0), maxPx), 0)).rgb);
-        l3 = lum(tex2D(targets.indirectRadianceSampled).Load(int3(clamp(pixel + int2(-1, 1), int2(0, 0), maxPx), 0)).rgb);
-        l4 = lum(tex2D(targets.indirectRadianceSampled).Load(int3(clamp(pixel + int2(1, 1), int2(0, 0), maxPx), 0)).rgb);
-    }
-    else
-    {
-        l1 = lum(tex2D(targets.indirectRadianceSampled).Load(int3(clamp(pixel + int2(-1, 0), int2(0, 0), maxPx), 0)).rgb);
-        l2 = lum(tex2D(targets.indirectRadianceSampled).Load(int3(clamp(pixel + int2(1, 0), int2(0, 0), maxPx), 0)).rgb);
-        l3 = lum(tex2D(targets.indirectRadianceSampled).Load(int3(clamp(pixel + int2(0, -1), int2(0, 0), maxPx), 0)).rgb);
-        l4 = lum(tex2D(targets.indirectRadianceSampled).Load(int3(clamp(pixel + int2(0, 1), int2(0, 0), maxPx), 0)).rgb);
-    }
-    const float med = median5(isfinite(c0) ? c0 : 0.0, isfinite(l1) ? l1 : 0.0, isfinite(l2) ? l2 : 0.0,
-                              isfinite(l3) ? l3 : 0.0, isfinite(l4) ? l4 : 0.0);
-    const float threshold = max(med * mult, 1.0e-3);
-    return softKneeClampRadiance(indirect, threshold);
+    const float threshold = max(top2Lum * mult, minFloor);
+    return softKneeClampRadiance(radiance, threshold);
 }
 
 // the 3x3 neighbors' mean luminance of this frame's noisy input, the center excluded
@@ -277,7 +304,7 @@ void combineMain(uint3 id : SV_DispatchThreadID)
             kCombineIndirectSpec == 2u
                 ? ((root.frameFlags & (kFrameFlagIndirectDisabled | kFrameFlagDlssInputDirectOnly)) == 0)
                 : (kCombineIndirectSpec == 1u);
-        const float3 direct = isDirectEnabled
+        float3 direct = isDirectEnabled
             ? tex2D(targets.directRadianceSampled).Load(int3(id.xy, 0)).rgb
             : float3(0.0, 0.0, 0.0);
         float3 indirect = float3(0.0, 0.0, 0.0);
@@ -293,9 +320,33 @@ void combineMain(uint3 id : SV_DispatchThreadID)
             {
                 indirect = indSample.rgb;
             }
-            if (kCombineSoftClampSpec)
+        }
+        if (kCombineSoftClampSpec)
+        {
+            const float rawExposure =
+                WaveIsFirstLane() ? storageTex2D<float, kImageFormatR32f>(targets.exposureStorage)[uint2(0, 0)] : 0.0;
+            const float exposureVal = WaveReadLaneFirst(rawExposure);
+            const float safeInvExp = 1.0 / ((isfinite(exposureVal) && exposureVal > 1.0e-4) ? exposureVal : 1.0);
+            const float mult = gamePreDenoiserSoftClamp(root);
+            if (mult > 0.0)
             {
-                indirect = softClampIndirect(root, targets, int2(id.xy), indirect, isSkippedCheckerboard);
+                const uint surfW = uint4Tex2D(targets.current.sampled[kGuideSurface]).Load(int3(id.xy, 0)).w;
+                const uint matCode = surfW >> 24u;
+                const float linearRoughness = matCode > 0u ? float(matCode - 1u) * (1.0 / 254.0) : 1.0;
+                const float indirectFloor = lerp(0.6, 10.0, linearRoughness * linearRoughness) * safeInvExp;
+                const float directFloor = indirectFloor * 2.0;
+                float directTop2;
+                float indirectTop2;
+                secondMax3x3Luminances(targets, int2(id.xy), isDirectEnabled, isIndirectEnabled, directTop2,
+                                       indirectTop2);
+                if (isDirectEnabled)
+                {
+                    direct = softClampByNeighbor(direct, directTop2, mult * 2.0, directFloor);
+                }
+                if (isIndirectEnabled)
+                {
+                    indirect = softClampByNeighbor(indirect, indirectTop2, mult, indirectFloor);
+                }
             }
         }
         float3 lighting = direct + indirect;

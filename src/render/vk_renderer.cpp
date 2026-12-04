@@ -365,7 +365,7 @@ void Renderer::drawFrame()
     }
     const bool isNrcHardCut = camera.isCut() || culling.isSceneLayoutChanged() || isLightSetChanged;
     nrc.prepareFrame(currentFrame, rtScene.getSceneBounds(), isNrcPaused(), isNrcSceneChanged,
-                     gameMode.isNrcSteadyQuietEnabled ? 128u : 0u, isNrcHardCut);
+                     gameMode.isNrcSteadyQuietEnabled ? 48u : 0u, isNrcHardCut);
     const bool isSharcLayoutChanged =
         lastSharcLayoutGeneration != kNoneIndex && frameData.layoutGeneration() != lastSharcLayoutGeneration;
     lastSharcLayoutGeneration = frameData.layoutGeneration();
@@ -1694,7 +1694,7 @@ const vk::raii::CommandBuffer& Renderer::recordReconstruction(const vk::raii::Co
         .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead | combineStorageAccess,
     };
     cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &combineBarrier});
-    const bool hasSoftClamp = isIndirectEnabled && appliedGameMode.preDenoiserSoftClamp > 0.0f;
+    const bool hasSoftClamp = (isDirectEnabled || isIndirectEnabled) && appliedGameMode.preDenoiserSoftClamp > 0.0f;
     const bool hasAccumulation = appliedAccumulationMode != DlssInputAccumulationMode::None;
     dispatchFullscreen(cmd, shaderObjects.getCombineShader(isDirectEnabled, isIndirectEnabled, hasSoftClamp,
                                                            isCheckerboardIndirect, hasAccumulation));

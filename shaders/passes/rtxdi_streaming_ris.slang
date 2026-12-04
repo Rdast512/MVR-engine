@@ -1,5 +1,6 @@
 import types;
 import core.binding;
+import core.blue_noise;
 import core.frame;
 import lighting.glass;
 
@@ -94,33 +95,62 @@ void rtxdiStreamingRisMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_Group
             {
                 sampling.numInfiniteLightSamples = 0;
             }
-            RAB_LightSample lightSample = RAB_EmptyLightSample();
-            const RTXDI_DIReservoir reservoir =
-                (kGameNeeAtSpec && root.neeAtCells != 0 && constants.lightBuffer.localLightBufferRegion.numLights > 0u)
-                    ? sampleLightsWithNeeAt(rng, coherentRng, surface, sampling, constants.lightBuffer,
-                                            constants.localLightRisBuffer, constants.environmentLightRisBuffer,
-                                            lightSample)
-                    : RTXDI_SampleLightsForSurface(rng, coherentRng, surface, sampling, constants.lightBuffer,
-                                                   constants.localLightRisBuffer, constants.environmentLightRisBuffer,
-                                                   regirParameters(), lightSample);
-            if (RTXDI_IsValidDIReservoir(reservoir))
+            const bool useTwoStrata = kGameStbnSpec && gRtxdiBridge.stbnTexture != kNoneIndex &&
+                constants.lightBuffer.localLightBufferRegion.numLights > 0u && sampling.numLocalLightSamples >= 2u &&
+                (sampling.numBrdfSamples == 0u || sampling.numBrdfSamples >= 2u) &&
+                (sampling.numInfiniteLightSamples == 0u || sampling.numInfiniteLightSamples >= 2u);
+            const uint strataCount = useTwoStrata ? 2u : 1u;
+            if (useTwoStrata)
             {
-                const float invPdf = RTXDI_GetDIReservoirInvPdf(reservoir);
-                if (invPdf > 0.0)
+                sampling.numLocalLightSamples /= 2u;
+                sampling.numBrdfSamples /= 2u;
+                sampling.numInfiniteLightSamples /= 2u;
+            }
+            const float strataScale = 1.0 / float(strataCount);
+            for (uint stratum = 0u; stratum < strataCount; ++stratum)
+            {
+                RTXDI_RandomSamplerState stratumRng = stratum == 0u
+                    ? rng
+                    : RTXDI_InitRandomSampler(pixel, frameIndex, RTXDI_DI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED + 17u);
+                RTXDI_RandomSamplerState stratumCoherentRng = stratum == 0u
+                    ? coherentRng
+                    : initCoherentRandomSampler(constants, pixel, frameIndex,
+                                                RTXDI_DI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED + 17u);
+                const float4 stbnShift = (kGameStbnSpec && gRtxdiBridge.stbnTexture != kNoneIndex)
+                    ? sampleStbn4(gRtxdiBridge.stbnTexture, pixel, frameIndex, 7u + stratum)
+                    : float4(-1.0, 0.0, 0.0, 0.0);
+                RAB_LightSample lightSample = RAB_EmptyLightSample();
+                const RTXDI_DIReservoir reservoir =
+                    (kGameNeeAtSpec && root.neeAtCells != 0 && constants.lightBuffer.localLightBufferRegion.numLights > 0u)
+                        ? sampleLightsWithNeeAt(stratumRng, stratumCoherentRng, surface, sampling, constants.lightBuffer,
+                                                constants.localLightRisBuffer, constants.environmentLightRisBuffer,
+                                                lightSample, stbnShift)
+                        : RTXDI_SampleLightsForSurface(stratumRng, stratumCoherentRng, surface, sampling,
+                                                       constants.lightBuffer, constants.localLightRisBuffer,
+                                                       constants.environmentLightRisBuffer, regirParameters(),
+                                                       lightSample);
+                if (RTXDI_IsValidDIReservoir(reservoir))
                 {
-                    const float3 shade = shadeLightSamplePrepared(surface, gRtxdiBridge.risBrdf, lightSample);
-                    if (any(shade > 0.0))
+                    const float invPdf = RTXDI_GetDIReservoirInvPdf(reservoir);
+                    if (invPdf > 0.0)
                     {
-                        float3 transmittance;
-                        const bool isVisible = traceDirectLightVisibility(root, spawnOrigin, lightSample, transmittance);
-                        if (isVisible)
+                        const float3 shade = shadeLightSamplePrepared(surface, gRtxdiBridge.risBrdf, lightSample);
+                        if (any(shade > 0.0))
                         {
-                            radiance = shade * (invPdf * transmittance);
-                        }
-                        if (kGameNeeAtSpec && lightSample.lightIndex < gRtxdiBridge.localLightCount)
-                        {
-                            recordNeeAtFeedback(root, surface.position, pixel, frameIndex, lightSample.lightIndex,
-                                                isVisible, isVisible ? luminance(radiance) : 0.0);
+                            float3 transmittance;
+                            const bool isVisible =
+                                traceDirectLightVisibility(root, spawnOrigin, lightSample, transmittance);
+                            float3 stratumRadiance = float3(0.0, 0.0, 0.0);
+                            if (isVisible)
+                            {
+                                stratumRadiance = shade * (invPdf * transmittance);
+                                radiance += stratumRadiance * strataScale;
+                            }
+                            if (kGameNeeAtSpec && lightSample.lightIndex < gRtxdiBridge.localLightCount)
+                            {
+                                recordNeeAtFeedback(root, surface.position, pixel, frameIndex, lightSample.lightIndex,
+                                                    isVisible, isVisible ? luminance(stratumRadiance) : 0.0);
+                            }
                         }
                     }
                 }

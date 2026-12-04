@@ -85,6 +85,7 @@ public:
     GpuCameraData cameraData = {};
     glm::mat4 prevViewProj = {};
     glm::vec3 prevCameraPos{0.0f};
+    glm::vec2 prevJitterOffset{0.0f};
     glm::vec3 prevRayOrigin{0.0f};
     glm::vec3 prevRayDx{0.0f};
     glm::vec3 prevRayDy{0.0f};

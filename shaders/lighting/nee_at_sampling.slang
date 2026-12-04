@@ -15,7 +15,8 @@ RTXDI_DIReservoir sampleLocalLightsNeeAt(inout RTXDI_RandomSamplerState rng, ino
                                          RTXDI_InitialSamplingMisData misData,
                                          RTXDI_LightBufferRegion localLightBufferRegion,
                                          RTXDI_RISBufferSegmentParameters localLightRISBufferSegmentParams,
-                                         out RAB_LightSample o_selectedSample)
+                                         out RAB_LightSample o_selectedSample,
+                                         float4 stbnShift = float4(-1.0, 0.0, 0.0, 0.0))
 {
     o_selectedSample = RAB_EmptyLightSample();
     if (localLightBufferRegion.numLights == 0u || sampleParams.numLocalLightSamples == 0u)
@@ -55,9 +56,11 @@ RTXDI_DIReservoir sampleLocalLightsNeeAt(inout RTXDI_RandomSamplerState rng, ino
     const uint numSamples = sampleParams.numLocalLightSamples;
     const float invNumSamples = 1.0 / float(numSamples);
 
+    const bool hasStbn = stbnShift.x >= 0.0;
     for (uint i = 0u; i < numSamples; ++i)
     {
-        const float uMix = (RTXDI_GetNextRandom(rng) + float(i)) * invNumSamples;
+        const float u0 = hasStbn ? frac(stbnShift.z + float(i) * 0.6180339887) : RTXDI_GetNextRandom(rng);
+        const float uMix = (u0 + float(i)) * invNumSamples;
         uint lightIndex = RTXDI_InvalidLightIndex;
         RAB_LightInfo lightInfo = RAB_EmptyLightInfo();
         float invSourcePdf = 0.0;
@@ -152,7 +155,9 @@ RTXDI_DIReservoir sampleLocalLightsNeeAt(inout RTXDI_RandomSamplerState rng, ino
             }
         }
 
-        const float2 uv = RTXDI_RandomlySelectLocalLightUV(rng);
+        const float2 uv = hasStbn
+            ? frac(stbnShift.xy + float(i) * float2(0.754877666, 0.569840291))
+            : RTXDI_RandomlySelectLocalLightUV(rng);
         if (invSourcePdf > 0.0)
         {
             RTXDI_StreamLocalLightAtUVIntoReservoir(rng, misData, surface, sampleParams.brdfCutoff,
@@ -171,7 +176,8 @@ RTXDI_DIReservoir sampleLightsWithNeeAt(inout RTXDI_RandomSamplerState rng, inou
                                         RTXDI_LightBufferParameters lightBufferParams,
                                         RTXDI_RISBufferSegmentParameters localLightRISBufferSegmentParams,
                                         RTXDI_RISBufferSegmentParameters environmentLightRISBufferSegmentParams,
-                                        out RAB_LightSample o_lightSample)
+                                        out RAB_LightSample o_lightSample,
+                                        float4 stbnShift = float4(-1.0, 0.0, 0.0, 0.0))
 {
     o_lightSample = RAB_EmptyLightSample();
     const RTXDI_InitialSamplingMisData misData = RTXDI_ComputeInitialSamplingMisData(sampleParams);
@@ -179,7 +185,7 @@ RTXDI_DIReservoir sampleLightsWithNeeAt(inout RTXDI_RandomSamplerState rng, inou
     RAB_LightSample localSample = RAB_EmptyLightSample();
     const RTXDI_DIReservoir localReservoir = sampleLocalLightsNeeAt(
         rng, coherentRng, surface, sampleParams, misData, lightBufferParams.localLightBufferRegion,
-        localLightRISBufferSegmentParams, localSample);
+        localLightRISBufferSegmentParams, localSample, stbnShift);
 
     RAB_LightSample infiniteSample = RAB_EmptyLightSample();
     const RTXDI_DIReservoir infiniteReservoir = RTXDI_SampleInfiniteLights(

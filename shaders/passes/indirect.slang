@@ -520,7 +520,7 @@ BounceTraceResult traceAndShadeBounce(GpuFrameRoot root, GpuRtxdiConstants const
     return res;
 }
 
-// M9.4 adaptive edge/disocclusion check for AdaptiveTwoSpp (zero extra rays: reads disocclusion & neighbor surface)
+// M9.4 adaptive edge/disocclusion check for AdaptiveTwoSpp (zero extra rays: reads disocclusion & 4 cardinal neighbors)
 bool isHighVarianceEdgePixel(GpuTargets targets, uint2 pixel, RAB_Surface primary)
 {
     if (targets.disocclusionMaskStorage != kNoneIndex)
@@ -530,19 +530,27 @@ bool isHighVarianceEdgePixel(GpuTargets targets, uint2 pixel, RAB_Surface primar
             return true;
         }
     }
-    const uint2 rightPx = min(pixel + uint2(1u, 0u), targets.renderSize - 1u);
-    const uint2 downPx = min(pixel + uint2(0u, 1u), targets.renderSize - 1u);
-    const uint4 rightPacked = uint4Tex2D(targets.current.sampled[kGuideSurface]).Load(int3(rightPx, 0));
-    const uint4 downPacked = uint4Tex2D(targets.current.sampled[kGuideSurface]).Load(int3(downPx, 0));
-    if (rightPacked.x == 0u || downPacked.x == 0u)
+    const int2 maxPx = int2(targets.renderSize) - 1;
+    const int2 ipx = int2(pixel);
+    const float invDepth = 1.0 / max(primary.viewDepth, 1.0e-4);
+    const int2 offsets[4] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
+    [unroll]
+    for (int i = 0; i < 4; ++i)
     {
-        return true;
+        const int2 nb = clamp(ipx + offsets[i], int2(0, 0), maxPx);
+        const uint4 nbPacked = uint4Tex2D(targets.current.sampled[kGuideSurface]).Load(int3(nb, 0));
+        if (nbPacked.x == 0u)
+        {
+            return true;
+        }
+        const float relD = abs(asfloat(nbPacked.x) - primary.viewDepth) * invDepth;
+        const float nDot = dot(unpackOct16(nbPacked.y), primary.normal);
+        if (relD > 0.08 || nDot < 0.85)
+        {
+            return true;
+        }
     }
-    const float dR = abs(asfloat(rightPacked.x) - primary.viewDepth) / max(primary.viewDepth, 1.0e-4);
-    const float dD = abs(asfloat(downPacked.x) - primary.viewDepth) / max(primary.viewDepth, 1.0e-4);
-    const float nR = dot(unpackOct16(rightPacked.y), primary.normal);
-    const float nD = dot(unpackOct16(downPacked.y), primary.normal);
-    return (dR > 0.08 || dD > 0.08 || nR < 0.85 || nD < 0.85);
+    return false;
 }
 
 [shader("compute")]

@@ -354,20 +354,55 @@ uint duplicationSampleId(RTXDI_GIReservoir reservoir)
     return max(hashUint(bits.x ^ hashUint(bits.y ^ hashUint(bits.z))), 1u);
 }
 
+// Persist sanitized specular/diffuse hit distances for DLSS-RR (writing 0.0 when untraced so guide_finalize repairs it).
+void writeGiHitDistances(GpuTargets targets, uint2 pixel, float specDist, float diffDist)
+{
+    if (targets.specularHitDistanceStorage != kNoneIndex)
+    {
+        storageTex2D<float, kImageFormatR16f>(targets.specularHitDistanceStorage)[pixel] =
+            isfinite(specDist) ? clamp(specDist, 0.0, kMaxSpecularHitDistance) : 0.0;
+    }
+    if (targets.diffuseHitDistanceStorage != kNoneIndex)
+    {
+        storageTex2D<float, kImageFormatR16f>(targets.diffuseHitDistanceStorage)[pixel] =
+            isfinite(diffDist) ? clamp(diffDist, 0.0, kMaxSpecularHitDistance) : 0.0;
+    }
+}
+
 // the initial sample alone: the reference's estimate, and a decorrelated pixel's. The MIS of a sample with itself is
 // the identity, and it was traced from this surface this frame, so it needs no visibility ray
-float3 shadeInitialSample(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin, RTXDI_GIReservoir initial)
+float3 shadeInitialSample(GpuFrameRoot root, RAB_Surface surface, float3 spawnOrigin, RTXDI_GIReservoir initial,
+                          bool computeHitDistances, out float outSpecDist, out float outDiffDist)
 {
+    outSpecDist = 0.0;
+    outDiffDist = 0.0;
     if (!RTXDI_IsValidGIReservoir(initial))
     {
         return float3(0.0, 0.0, 0.0);
     }
-    const float3 radiance = shadeGiSample(surface, initial.position, initial.radiance) * initial.weightSum;
+    const GiBrdfEval initEval = evaluateGiBrdf(surface, initial.position);
+    if (!initEval.isValid)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float3 radiance = initEval.totalNdotL * initial.radiance * initial.weightSum;
     if (isGiShadowTransmitted(root) && any(radiance > 0.0))
     {
         float3 trans;
         traceReconnection(root, surface, spawnOrigin, initial.position, false, trans);
-        return radiance * trans;
+        radiance *= trans;
+    }
+    if (computeHitDistances && any(radiance > 0.0))
+    {
+        const float clampedDist = min(initEval.distance, kMaxSpecularHitDistance);
+        if (any(surface.specularF0 > 0.0) && 2.0 * luminance(initEval.specNdotL) > luminance(initEval.totalNdotL))
+        {
+            outSpecDist = clampedDist;
+        }
+        else
+        {
+            outDiffDist = clampedDist;
+        }
     }
     return radiance;
 }
@@ -403,6 +438,9 @@ void rtxdiGiShadeMain(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
         : (kGiDuplicationSpec == 1u);
 
     float3 radiance = float3(0.0, 0.0, 0.0);
+    const bool writeSpecDist = targets.specularHitDistanceStorage != kNoneIndex;
+    const bool writeDiffDist = targets.diffuseHitDistanceStorage != kNoneIndex;
+    const bool computeHitDistances = writeSpecDist || writeDiffDist;
     // uniform
     if (!isReuseEnabled)
     {
@@ -410,7 +448,14 @@ void rtxdiGiShadeMain(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
         const RTXDI_GIReservoir initial = isInBounds
             ? RTXDI_LoadGIReservoir(constants.giReservoirBuffer, reservoirPosition, kGiInitialReservoirArray)
             : RTXDI_EmptyGIReservoir();
-        radiance = shadeInitialSample(root, surface, spawnOrigin, initial);
+        float initSpecDist = 0.0;
+        float initDiffDist = 0.0;
+        radiance = shadeInitialSample(root, surface, spawnOrigin, initial, computeHitDistances, initSpecDist,
+                                      initDiffDist);
+        if (isInBounds)
+        {
+            writeGiHitDistances(targets, pixel, initSpecDist, initDiffDist);
+        }
     }
     else
     {
@@ -499,6 +544,8 @@ void rtxdiGiShadeMain(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
                 RTXDI_InitRandomSampler(pixel, constants.runtime.frameIndex, kGiDecorrelationSeed);
             isReplaced = RTXDI_GetNextRandom(rng) < probability;
         }
+        float outSpecDist = 0.0;
+        float outDiffDist = 0.0;
         if (isDecorrelated && isReplaced)
         {
             RTXDI_GIReservoir initial = isInBounds
@@ -509,35 +556,18 @@ void rtxdiGiShadeMain(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
                 initial.weightSum =
                     min(decorrelation.fireflyReplacementMultiplyBound * reservoir.weightSum, initial.weightSum);
             }
-            radiance = shadeInitialSample(root, surface, spawnOrigin, initial);
+            radiance = shadeInitialSample(root, surface, spawnOrigin, initial, computeHitDistances, outSpecDist,
+                                          outDiffDist);
         }
         else
         {
-            const bool writeSpecDist = targets.specularHitDistanceStorage != kNoneIndex;
-            const bool writeDiffDist = targets.diffuseHitDistanceStorage != kNoneIndex;
-            float reconnectionSpecularDistance = 0.0;
-            float reconnectionDiffuseDistance = 0.0;
             radiance = shadeFinalReservoir(root, constants, surface, spawnOrigin, reservoirPosition, isInBounds,
                                            reservoir, resEval, isFinalVisEnabled, isFinalMisEnabled,
-                                           writeSpecDist || writeDiffDist, reconnectionSpecularDistance,
-                                           reconnectionDiffuseDistance);
-            if (isInBounds)
-            {
-                if (writeSpecDist)
-                {
-                    storageTex2D<float, kImageFormatR16f>(targets.specularHitDistanceStorage)[pixel] =
-                        isfinite(reconnectionSpecularDistance)
-                            ? clamp(reconnectionSpecularDistance, 0.0, kMaxSpecularHitDistance)
-                            : 0.0;
-                }
-                if (writeDiffDist)
-                {
-                    storageTex2D<float, kImageFormatR16f>(targets.diffuseHitDistanceStorage)[pixel] =
-                        isfinite(reconnectionDiffuseDistance)
-                            ? clamp(reconnectionDiffuseDistance, 0.0, kMaxSpecularHitDistance)
-                            : 0.0;
-                }
-            }
+                                           computeHitDistances, outSpecDist, outDiffDist);
+        }
+        if (isInBounds)
+        {
+            writeGiHitDistances(targets, pixel, outSpecDist, outDiffDist);
         }
     }
     if (!isInBounds)

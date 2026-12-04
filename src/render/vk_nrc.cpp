@@ -245,7 +245,7 @@ void NrcCache::prepareFrame(uint32_t frameSlot, const BoundingBox& sceneBounds, 
     //   smooth motion                  -> 1 training iter (tracks motion at 1x cost),
     //   static settled (> 128 frames)  -> 0 training iters (frozen weights, 0% flicker)
     if (maxIdleTrainingFrames > 0) {
-        if (isNewScene || isHardCut) {
+        if (isNewScene || isHardCut || trainingFramesRemaining > (effectiveIdleFrames / 4u)) {
             activeTrainingIterations = std::max(settings.trainingIterations, 2u);
         } else if (isSceneChanged) {
             activeTrainingIterations = 1u;

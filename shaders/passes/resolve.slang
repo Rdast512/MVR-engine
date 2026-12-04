@@ -169,6 +169,16 @@ float computeDisocclusion(GpuFrameRoot root, GpuCameraData camera, GpuTargets ta
         for (int dx = minOff; dx <= maxOff; ++dx)
         {
             const int2 tap = clamp(basePixel + int2(dx, dy), int2(0, 0), maxPixel);
+            if (isStill)
+            {
+                const uint4 prevPacked = prevGuide.Load(int3(tap, 0));
+                if (prevPacked.x != 0u &&
+                    abs(asfloat(prevPacked.x) - expectedPrevDepth) / depthDenom <= 0.15)
+                {
+                    return 0.0;
+                }
+                continue;
+            }
             if (all(tap == nearestTap))
             {
                 continue;
@@ -205,9 +215,17 @@ bool resolveSurface(GpuFrameRoot root, GpuTargets targets, uint2 pixel, bool isU
 
     const float3 view = normalize(camera.cameraPos - surface.position);
     const BrdfInputs brdfInputs = fromMaterial(material);
+    // Geometric Specular AA: gently widen GGX roughness only on high-curvature sub-pixel geometry (zero on flat planes)
+    float effectiveRoughness = material.roughness;
+    if (!isUnlit && surface.normalVariance > 0.0)
+    {
+        const float r2 = effectiveRoughness * effectiveRoughness;
+        const float aaAlpha2 = saturate(r2 * r2 + min(0.08 * surface.normalVariance, 0.06));
+        effectiveRoughness = max(effectiveRoughness, sqrt(sqrt(aaAlpha2)));
+    }
     // unlit: f0 and the DLSS specular albedo go to 0 with the weight
     const float3 f0 = brdfInputs.f0 * material.specularWeight;
-    float3 specAlbedo = envBrdfApprox(brdfInputs.f0, saturate(dot(material.n, view)), material.roughness) *
+    float3 specAlbedo = envBrdfApprox(brdfInputs.f0, saturate(dot(material.n, view)), effectiveRoughness) *
                         material.specularWeight;
     if (!isUnlit && material.specularWeight > 0.0 && dot(brdfInputs.cDiff + specAlbedo, float3(1.0 / 3.0)) < 1.0e-4)
     {
@@ -216,11 +234,11 @@ bool resolveSurface(GpuFrameRoot root, GpuTargets targets, uint2 pixel, bool isU
     const float4 currentClip = mul(camera.viewProj, float4(surface.position, 1.0));
     const float4 previousClip = mul(camera.prevViewProj, float4(surface.prevPosition, 1.0));
     const uint4 surfaceGuide = uint4(asuint(currentClip.w), packOct16(material.n), packOct16(surface.geoNormal),
-                                     packSurfaceMaterial(f0, material.roughness, material.specularWeight > 0.0));
+                                     packSurfaceMaterial(f0, effectiveRoughness, material.specularWeight > 0.0));
     const float3 dlssNormal = (root.frameFlags & kFrameFlagInvertDlssNormal) != 0 ? -material.n : material.n;
     const float dlssRoughness = (root.frameFlags & kFrameFlagSquareDlssRoughness) != 0
-        ? material.roughness * material.roughness
-        : material.roughness;
+        ? effectiveRoughness * effectiveRoughness
+        : effectiveRoughness;
     const float3 motion = motionPixels(root, currentClip, previousClip, targetSize);
     writeGuides(targets.current, pixel, float4(dlssNormal, dlssRoughness), float4(brdfInputs.cDiff, material.ao),
                 specAlbedo, material.emissive, motion, surfaceGuide);

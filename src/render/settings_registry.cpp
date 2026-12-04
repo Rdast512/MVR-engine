@@ -1185,7 +1185,7 @@ LabConfig pipelinePresetConfig(PipelinePreset preset)
             .isSpecularHitDistanceUsed = true,
             .isDiffuseHitDistanceUsed = true,
             .isReflectionMotionVectorsUsed = true,
-            .isDisocclusionMaskUsed = true,
+            .isDisocclusionMaskUsed = false,
         };
         config.game.isStbnEnabled = true;
         config.game.isPreExposureEnabled = true;
@@ -1194,7 +1194,8 @@ LabConfig pipelinePresetConfig(PipelinePreset preset)
         config.game.isRegirBiasFixEnabled = true;
         config.game.lightSampling = GameLightSamplingMode::NeeAt;
         config.game.isPathRoughnessRegEnabled = true;
-        config.game.pathRoughnessFloor = 0.25f;
+        config.game.pathRoughnessFloor = 0.40f;
+        config.game.preDenoiserSoftClamp = 4.0f;
         if (preset == PipelinePreset::GameBalancedNrc) {
             config.directMode = DirectMode::StreamingRis;
             config.directResampling = DirectResamplingMode::TemporalAndSpatial;

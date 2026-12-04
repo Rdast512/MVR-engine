@@ -63,6 +63,16 @@ public float4 jitterClip(GpuCameraData camera, float4 clip)
     return clip;
 }
 
+// Grazing-aware conservative ray origin offset for rasterized vis-buffer surfaces lacking exact vertex positions:
+// compensates f32 viewDepth reconstruction error and packOct16(geoNormal) quantization without overshooting thin geometry.
+public float3 offsetRasterRayOrigin(float3 position, float viewDepth, float3 geoNormal, float3 viewDir)
+{
+    const float nDotV = max(abs(dot(geoNormal, viewDir)), 0.05);
+    const float extent = max(max(length(position), viewDepth), 1.0);
+    const float offset = max(1.0e-5, extent * (1.0 / 65536.0) * rsqrt(nDotV));
+    return position + geoNormal * offset;
+}
+
 // pixel center in NDC; y grows down like the framebuffer (proj[1][1] is flipped)
 public float2 pixelToNdc(float2 pixel, float2 targetSize)
 {

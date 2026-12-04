@@ -483,13 +483,10 @@ float RAB_SurfaceEvaluateBrdfPdf(RAB_Surface surface, float3 direction)
 }
 
 // raster surfaces carry no traced triangle, so safeSpawnPoint does not apply: offset strictly along the viewer-facing
-// geometric normal, scaled by the larger of the position's magnitude and its view depth (m8 I14 F24)
-static const float kRasterOriginScale = 1.0 / 65536.0;
-
+// geometric normal with grazing-angle compensation for viewDepth / oct16 quantization (m8 I14 F24)
 float3 rasterRayOrigin(RAB_Surface surface)
 {
-    const float scale = kRasterOriginScale * max(length(surface.position), surface.viewDepth);
-    return surface.position + surface.geoNormal * scale;
+    return offsetRasterRayOrigin(surface.position, surface.viewDepth, surface.geoNormal, surface.viewDir);
 }
 
 bool RAB_SurfaceImportanceSampleBrdf(RAB_Surface surface, inout RTXDI_RandomSamplerState rng, out float3 direction)

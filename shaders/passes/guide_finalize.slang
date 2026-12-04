@@ -116,9 +116,12 @@ void guideFinalizeMain(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    if (fillSpec && specWSum > 1.0e-5)
+    if (fillSpec)
     {
-        const float filledSpec = clamp(specSum / specWSum, 0.0, kMaxSpecularHitDistance);
+        // Deterministic analytic fallback prevents 0.0 <-> hit.t toggling when all valid 5x5 neighbors sampled diffuse.
+        const float filledSpec = specWSum > 1.0e-5
+            ? clamp(specSum / specWSum, 0.0, kMaxSpecularHitDistance)
+            : clamp(centerDepth * max(1.0 - roughness, 0.05), 0.1, kMaxSpecularHitDistance);
         storageTex2D<float, kImageFormatR16f>(targets.specularHitDistanceStorage)[pixel] = filledSpec;
 
         if (targets.reflectionMotionVectorsStorage != kNoneIndex && roughness <= 0.35 && hasHistory(root))
@@ -147,9 +150,11 @@ void guideFinalizeMain(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    if (fillDiff && diffWSum > 1.0e-5)
+    if (fillDiff)
     {
-        storageTex2D<float, kImageFormatR16f>(targets.diffuseHitDistanceStorage)[pixel] =
-            clamp(diffSum / diffWSum, 0.0, kMaxSpecularHitDistance);
+        const float filledDiff = diffWSum > 1.0e-5
+            ? clamp(diffSum / diffWSum, 0.0, kMaxSpecularHitDistance)
+            : clamp(centerDepth * 0.5, 0.1, kMaxSpecularHitDistance);
+        storageTex2D<float, kImageFormatR16f>(targets.diffuseHitDistanceStorage)[pixel] = filledDiff;
     }
 }

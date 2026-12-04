@@ -231,6 +231,7 @@ void Camera::updateCameraData(uint8_t currentImage, uint64_t frameIndex, bool is
 
     prevViewProj = cameraData.viewProj;
     prevCameraPos = cameraData.cameraPos;
+    prevJitterOffset = cameraData.jitterOffset;
     prevRayOrigin = cameraData.rayOrigin;
     prevRayDx = cameraData.rayDx;
     prevRayDy = cameraData.rayDy;

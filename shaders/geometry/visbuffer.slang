@@ -86,3 +86,13 @@ public float2 interpolateDdy(Barycentrics bary, float2 a, float2 b, float2 c)
 {
     return bary.ddy.x * a + bary.ddy.y * b + bary.ddy.z * c;
 }
+
+public float3 interpolateDdx(Barycentrics bary, float3 a, float3 b, float3 c)
+{
+    return bary.ddx.x * a + bary.ddx.y * b + bary.ddx.z * c;
+}
+
+public float3 interpolateDdy(Barycentrics bary, float3 a, float3 b, float3 c)
+{
+    return bary.ddy.x * a + bary.ddy.y * b + bary.ddy.z * c;
+}
