@@ -3,8 +3,10 @@ cmake_minimum_required(VERSION 3.29)
 # Compiler launcher must be set before project() so try_compile is cached too.
 find_program(CCACHE_PROGRAM ccache HINTS "C:/msys64/clang64/bin" "C:/msys64/usr/bin")
 if (CCACHE_PROGRAM)
-  set(CMAKE_C_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
-  set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
+  # without this sloppiness every TU that uses a PCH is uncacheable ("Could not use precompiled header")
+  set(_ccacheLauncher "${CCACHE_PROGRAM}" "sloppiness=pch_defines,time_macros,include_file_mtime,include_file_ctime")
+  set(CMAKE_C_COMPILER_LAUNCHER ${_ccacheLauncher})
+  set(CMAKE_CXX_COMPILER_LAUNCHER ${_ccacheLauncher})
 endif ()
 
 project(engine)
@@ -22,9 +24,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 option(ENABLE_SANITIZERS "ASan+UBSan in Debug (engine and third-party)" OFF)
-option(ENGINE_ENABLE_COVERAGE "Clang source-based coverage in Debug (engine targets)" ON)
+option(ENGINE_ENABLE_COVERAGE "Clang source-based coverage in Debug (engine targets)" OFF)
 option(ENGINE_UNITY_BUILD "UNITY_BUILD on engine libraries" OFF)
 option(ENGINE_USE_MIMALLOC "Use mimalloc for engine and third-party allocations" ON)
+option(ENGINE_BUILD_CHECKS "engine checks, bench and settings lab (engine_checks.dll)" OFF)
 
 if (NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU")
   message(FATAL_ERROR "Unsupported compiler: ${CMAKE_CXX_COMPILER_ID}. This project targets Clang toolchains.")
@@ -60,7 +63,8 @@ if (WIN32)
   engine_add_config_compile_options(RelWithDebInfo
       -O2 -g -gdwarf -gcodeview -march=native -mtune=native -pthread)
   engine_add_config_link_options(Debug -pthread)
-  engine_add_config_link_options(Release -pthread -flto=thin)
+  # the cache lets a relink re-optimize only the modules that changed
+  engine_add_config_link_options(Release -pthread -flto=thin "-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/thinlto-cache")
   engine_add_config_link_options(RelWithDebInfo -pthread)
   add_link_options("$<$<CONFIG:Debug,RelWithDebInfo>:-Wl,--pdb=>")
 else ()
@@ -76,6 +80,13 @@ else ()
 endif ()
 
 add_compile_definitions($<$<NOT:$<CONFIG:Debug>>:NDEBUG>)
+# Release writes stdout and stderr (engine logs, validation layers) to logs/engine.log next to the executable
+add_compile_definitions($<$<CONFIG:Release>:ENGINE_LOG_TO_FILE=1>)
+
+# ccache can only cache PCH users when the PCH carries no timestamp
+if (CCACHE_PROGRAM)
+  add_compile_options("$<$<COMPILE_LANG_AND_ID:CXX,Clang>:SHELL:-Xclang -fno-pch-timestamp>")
+endif ()
 
 # ASan/UBSan are Debug-only. Release/RelWithDebInfo never get -fsanitize even if
 # ENABLE_SANITIZERS is ON (CLion cache). Release presets force the option OFF.
@@ -125,10 +136,14 @@ foreach (CONFIG DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
 endforeach ()
 
 # --- Shader Compilation (Slang only) ---
-# Include-only libraries (types/, core/, geometry/, material/, …) are not compiled.
+# Library modules (types, core/, geometry/, material/, …) are imported, not compiled on their own.
 # Compile units live in shaders/passes/ and each lists its slangc -entry names.
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/shaders)
 set(ENGINE_SLANG_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/shaders")
+set(ENGINE_SLANG_INCLUDE_ARGS -I ${ENGINE_SLANG_INCLUDE_DIR})
+foreach (_dir IN LISTS ENGINE_SLANG_THIRDPARTY_INCLUDE_DIRS)
+  list(APPEND ENGINE_SLANG_INCLUDE_ARGS -I ${_dir})
+endforeach ()
 
 if (WIN32)
   set(SLANGC_EXECUTABLE "${CMAKE_SOURCE_DIR}/ThirdParty/Slang-win/bin/slangc.exe")
@@ -151,9 +166,10 @@ set(ENGINE_SLANG_CAPABILITIES
     SPIRV_1_6
     vk_mem_model
 
-    # Vulkan 1.2 core: buffer device address / SSBO-as-pointer (BDA push / ObjectUB)
+    # Vulkan 1.2 core: buffer device address / SSBO-as-pointer (BDA push / ObjectUB) + 64-bit atomics (SHaRC, M8.4)
     SPV_EXT_physical_storage_buffer
     GL_EXT_buffer_reference
+    spvInt64Atomics
 
     # Vulkan 1.2 core: descriptor indexing (non-uniform resource indexing)
     SPV_EXT_descriptor_indexing
@@ -192,23 +208,43 @@ set(ENGINE_SLANG_CAPABILITIES
     # vk::NVClusterAccelerationStructureExtensionName
     SPV_NV_cluster_acceleration_structure
     spvRayTracingClusterAccelerationStructureNV
+
+    # vk::KHRRayTracingPositionFetchExtensionName
+    SPV_KHR_ray_tracing_position_fetch
+    spvRayQueryPositionFetchKHR
+    spvRayTracingPositionFetchKHR
 )
 # Join with '+' for a single slangc -capability argument.
 list(JOIN ENGINE_SLANG_CAPABILITIES "+" ENGINE_SLANG_CAPABILITY_STRING)
 message(STATUS "Slang shader capabilities: ${ENGINE_SLANG_CAPABILITY_STRING}")
 
-# Debug / empty: -g2 -O0. RelWithDebInfo: -g2 -O2. Release/MinSizeRel: -g0 -O2.
+# Debug / empty: -g3 -O0. RelWithDebInfo: -g2 -O2. Release/MinSizeRel: -g0 -O3.
 # Always emit non-empty args via $<IF:...> — bare $<$<CONFIG:...>:-flag> leaves
 # "" placeholders that slangc treats as inputs.
 set(ENGINE_SLANG_CONFIG_FLAGS
-    "$<IF:$<OR:$<CONFIG:Debug>,$<CONFIG:>>,-g2,$<IF:$<CONFIG:RelWithDebInfo>,-g2,-g0>>"
-    "$<IF:$<OR:$<CONFIG:Debug>,$<CONFIG:>>,-O0,-O2>"
+    "$<IF:$<OR:$<CONFIG:Debug>,$<CONFIG:>>,-g3,$<IF:$<CONFIG:RelWithDebInfo>,-g2,-g0>>"
+    "$<IF:$<OR:$<CONFIG:Debug>,$<CONFIG:>>,-O0,$<IF:$<CONFIG:RelWithDebInfo>,-O2,-O3>>"
+)
+
+# shared by engine passes and test shaders
+set(ENGINE_SLANG_FLAGS
+    -target spirv
+    -profile sm_6_10
+    -capability ${ENGINE_SLANG_CAPABILITY_STRING}
+    -matrix-layout-column-major
+    -fvk-use-entrypoint-name
+    -fvk-use-scalar-layout
+    ${ENGINE_SLANG_INCLUDE_ARGS}
+    ${ENGINE_SLANG_CONFIG_FLAGS}
 )
 
 set(COMPILED_SHADERS)
 
+# compile units that include lighting/rtxdi_bridge.slang: RTXDI's HLSL converts uint to bool implicitly
+set(RTXDI_SLANG_FLAGS -warnings-disable 30081)
+
 function(engine_add_slang_pass rel_path)
-  cmake_parse_arguments(PARSE_ARGV 1 ARG "" "" "ENTRIES;DEPENDS")
+  cmake_parse_arguments(PARSE_ARGV 1 ARG "" "" "ENTRIES;FLAGS;DEPENDS")
   set(_src "${ENGINE_SLANG_INCLUDE_DIR}/${rel_path}")
   get_filename_component(_rel_dir ${rel_path} DIRECTORY)
   get_filename_component(_name_we ${_src} NAME_WE)
@@ -224,27 +260,18 @@ function(engine_add_slang_pass rel_path)
     list(APPEND _entry_args -entry ${_e})
   endforeach ()
 
-  set(_depends "${_src}")
-  foreach (_d IN LISTS ARG_DEPENDS)
-    list(APPEND _depends "${ENGINE_SLANG_INCLUDE_DIR}/${_d}")
-  endforeach ()
-
   add_custom_command(
       OUTPUT ${_spv}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${_out_dir}
       COMMAND ${SLANGC_EXECUTABLE}
       ${_src}
-      -target spirv
-      -profile sm_6_9
-      -capability ${ENGINE_SLANG_CAPABILITY_STRING}
-      -matrix-layout-column-major
-      -fvk-use-entrypoint-name
-      -fvk-use-scalar-layout
-      -I ${ENGINE_SLANG_INCLUDE_DIR}
-      ${ENGINE_SLANG_CONFIG_FLAGS}
+      ${ENGINE_SLANG_FLAGS}
+      ${ARG_FLAGS}
       ${_entry_args}
+      -depfile ${_spv}.d
       -o ${_spv}
-      DEPENDS ${_depends}
+      DEPENDS ${_src}
+      DEPFILE ${_spv}.d
       COMMENT "Compiling Slang shader ${rel_path}"
       VERBATIM
   )
@@ -270,3 +297,8 @@ file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}/textures" ENGINE_TEXTURES_DIR_PATH)
 
 add_subdirectory(src)
 add_subdirectory(tools)
+
+if (EXISTS "${CMAKE_SOURCE_DIR}/tests/CMakeLists.txt")
+  enable_testing()
+  add_subdirectory(tests)
+endif ()

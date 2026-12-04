@@ -86,16 +86,18 @@ target_link_libraries(VulkanMemoryAllocator INTERFACE Vulkan::Vulkan)
 # ------------------------------------------------------------------------------
 # 1. Slang (Manual Download & Extract)
 # ------------------------------------------------------------------------------
-set(SLANG_TAG "v2026.20")
+set(SLANG_TAG "v2026.22.1")
 string(REGEX REPLACE "^v" "" SLANG_VERSION "${SLANG_TAG}")
 set(SLANG_RELEASE_URL "https://github.com/shader-slang/slang/releases/download")
 
 if (WIN32)
     set(SLANG_OS_NAME "win")
     set(SLANG_ARTIFACT_NAME "slang-${SLANG_VERSION}-windows-x86_64.zip")
+    set(SLANG_ARTIFACT_SHA256 "e72344f7b0323cec8b039c534caaf4680e7ba629489fc796ea4c7f7adb7deb68")
 elseif (UNIX AND NOT APPLE)
     set(SLANG_OS_NAME "linux")
     set(SLANG_ARTIFACT_NAME "slang-${SLANG_VERSION}-linux-x86_64.zip")
+    set(SLANG_ARTIFACT_SHA256 "460c7ca4eae2b7c08e56bed2c8e35ffc539c60d8501d241536412d726b2b7f98")
 else ()
     message(FATAL_ERROR "Unsupported OS for Slang.")
 endif ()
@@ -106,7 +108,8 @@ set(SLANG_DOWNLOAD_URL "${SLANG_RELEASE_URL}/${SLANG_TAG}/${SLANG_ARTIFACT_NAME}
 
 if (NOT EXISTS "${SLANG_EXTRACT_DIR}/README.md")
     message(STATUS "Downloading Slang from ${SLANG_DOWNLOAD_URL}")
-    file(DOWNLOAD ${SLANG_DOWNLOAD_URL} "${SLANG_DOWNLOAD_DIR}/${SLANG_ARTIFACT_NAME}" SHOW_PROGRESS STATUS download_status)
+    file(DOWNLOAD ${SLANG_DOWNLOAD_URL} "${SLANG_DOWNLOAD_DIR}/${SLANG_ARTIFACT_NAME}"
+            EXPECTED_HASH SHA256=${SLANG_ARTIFACT_SHA256} SHOW_PROGRESS STATUS download_status)
     list(GET download_status 0 error_code)
 
     if (NOT error_code EQUAL 0)
@@ -266,13 +269,13 @@ engine_fetch_declare(meshoptimizer
 # 15. RTXDI (ReSTIR DI host lib + HLSL headers)
 engine_fetch_declare(rtxdi
         GIT_REPOSITORY https://github.com/NVIDIA-RTX/RTXDI-Library.git
-        GIT_TAG f12037fa8e97ebc08e9e3edfd2de528ed1772a4b
+        GIT_TAG b67f61cd0bfa6792acbf5429bb29a68ee5cdd808 # 3.2
 )
 
-# 16. SHaRC (header-only shader lib)
+# 16. SHaRC (header-only HLSL spatial hash radiance cache, M8.4)
 engine_fetch_declare(sharc
         GIT_REPOSITORY https://github.com/NVIDIA-RTX/SHARC.git
-        GIT_TAG 4e21b585c33c83d723ca9a1e11bbb1090d145793
+        GIT_TAG 4e21b585c33c83d723ca9a1e11bbb1090d145793 # v1.8.3
         SOURCE_SUBDIR skip-add-subdirectory
 )
 
@@ -284,7 +287,21 @@ engine_fetch_declare(omm
         SOURCE_SUBDIR skip-add-subdirectory
 )
 
-set(_tp_rtx_names rtxdi sharc omm)
+set(_tp_rtx_names rtxdi sharc omm nrd)
+
+# NRD (NVIDIA Real-Time Denoisers v4.17.3, RELAX SPIR-V)
+engine_fetch_declare(nrd
+        GIT_REPOSITORY https://github.com/NVIDIA-RTX/NRD.git
+        GIT_TAG 792eff196afdd350fd9c3f862119017ccb438a0e # v4.17.3
+        SOURCE_SUBDIR skip-add-subdirectory
+)
+
+# 19. bcdec: header-only BC decoder for the OMM bake's BC7 alpha; its CMake builds only a test
+engine_fetch_declare(bcdec
+        GIT_REPOSITORY https://github.com/iOrange/bcdec.git
+        GIT_TAG 80859ed3b7afb1c527a2a99d70c61457bea72d0c
+        SOURCE_SUBDIR skip-add-subdirectory
+)
 
 # 18. NRC: prebuilt x64 Windows binaries only (git-lfs, ~230 MB)
 if (WIN32)
@@ -297,7 +314,7 @@ if (WIN32)
 endif ()
 
 # fmt before spdlog: spdlog's CMake uses TARGET fmt::fmt when SPDLOG_FMT_EXTERNAL=ON.
-set(_tp_fetch_names glm SDL3 fmt spdlog ImGui taskflow KTXSoftware mimalloc meshoptimizer ${_tp_rtx_names})
+set(_tp_fetch_names glm SDL3 fmt spdlog ImGui taskflow KTXSoftware mimalloc meshoptimizer bcdec ${_tp_rtx_names})
 message(STATUS "Fetching ThirdParty dependencies: ${_tp_fetch_names}")
 FetchContent_MakeAvailable(${_tp_fetch_names})
 
@@ -370,11 +387,6 @@ endif ()
 set_target_properties(Rtxdi PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_library(ThirdParty::rtxdi ALIAS Rtxdi)
 
-# --- SHaRC (shader headers; slang -I via INTERFACE_INCLUDE_DIRECTORIES) ---
-add_library(sharc INTERFACE)
-target_include_directories(sharc INTERFACE "${sharc_SOURCE_DIR}/include")
-add_library(ThirdParty::sharc ALIAS sharc)
-
 # --- OMM: CPU baker only ---
 # xxHash's min version predates CMP0077; without NEW its option() ignores the overrides below
 set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
@@ -419,12 +431,146 @@ set_target_properties(omm-lib PROPERTIES
 )
 add_library(ThirdParty::omm ALIAS omm-lib)
 
-# --- NRC: headers only. Bin/Lib export MSVC-mangled C++; the windows-gnu/libc++ toolchain cannot link them ---
+# --- NRD (RELAX SPIR-V denoiser) ---
+block()
+        set(BUILD_SHARED_LIBS OFF)
+        set(BUILD_STATIC_LIBS ON)
+        set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+        set(NRD_STATIC_LIBRARY ON CACHE BOOL "" FORCE)
+        set(NRD_NRI OFF CACHE BOOL "" FORCE)
+        set(NRD_EMBEDS_DXIL_SHADERS OFF CACHE BOOL "" FORCE)
+        set(NRD_EMBEDS_DXBC_SHADERS OFF CACHE BOOL "" FORCE)
+        set(NRD_EMBEDS_SPIRV_SHADERS ON CACHE BOOL "" FORCE)
+        set(NRD_SUPPORTS_VIEWPORT_OFFSET OFF CACHE BOOL "" FORCE)
+        set(NRD_SUPPORTS_CHECKERBOARD OFF CACHE BOOL "" FORCE)
+        # RGBA16_SNORM (can be used with RGBA16_SFLOAT without 101010A2 oct-packing errors)
+        set(NRD_NORMAL_ENCODING "4" CACHE STRING "" FORCE)
+        set(NRD_ROUGHNESS_ENCODING "1" CACHE STRING "" FORCE)
+        set(SHADERMAKE_FIND_FXC OFF CACHE BOOL "" FORCE)
+        set(SHADERMAKE_FIND_DXC OFF CACHE BOOL "" FORCE)
+        set(SHADERMAKE_FIND_DXC_VK OFF CACHE BOOL "" FORCE)
+        set(SHADERMAKE_DXC_VK_PATH "${VULKAN_SDK_ROOT}/Bin/dxc.exe" CACHE STRING "" FORCE)
+        set(SHADERMAKE_DXC_PATH "${VULKAN_SDK_ROOT}/Bin/dxc.exe" CACHE STRING "" FORCE)
+        set(NRD_SHADERS_PATH "${ENGINE_TP_BIN}/nrd-shaders" CACHE STRING "" FORCE)
+        set(DXC_SPIRV_PATH "${VULKAN_SDK_ROOT}/Bin/dxc.exe" CACHE STRING "" FORCE)
+        # Build ShaderMake in-tree (rather than ExternalProject_Add) so toolchain flags & headers apply cleanly
+        set(SHADERMAKE_TOOL OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${nrd_SOURCE_DIR}" "${ENGINE_TP_BIN}/nrd" EXCLUDE_FROM_ALL)
+        if (TARGET ShaderMake)
+                # ShaderMake v18f5a344 calls std::unique without <algorithm> under libc++ 23
+                target_compile_options(ShaderMake PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-include algorithm>)
+                set_target_properties(ShaderMake PROPERTIES
+                        RUNTIME_OUTPUT_DIRECTORY "${ENGINE_TP_BIN}/shadermake"
+                )
+        endif ()
+        if (TARGET NRD)
+                set_target_properties(NRD PROPERTIES
+                        POSITION_INDEPENDENT_CODE ON
+                        ARCHIVE_OUTPUT_DIRECTORY "${ENGINE_TP_BIN}/nrd"
+                        LIBRARY_OUTPUT_DIRECTORY "${ENGINE_TP_BIN}/nrd"
+                )
+        endif ()
+        if (TARGET MathLib)
+                set_target_properties(MathLib PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        endif ()
+endblock()
+add_library(ThirdParty::nrd ALIAS NRD)
+
+# --- bcdec: BCDEC_IMPLEMENTATION lives in its one user (src/core/omm_baker.cpp), not in ThirdParty::all ---
+add_library(bcdec INTERFACE)
+target_include_directories(bcdec INTERFACE "${bcdec_SOURCE_DIR}")
+add_library(ThirdParty::bcdec ALIAS bcdec)
+
+# --- NRC: Lib exports MSVC-mangled C++ the windows-gnu/libc++ toolchain cannot link ---
+# NrcLibrary binds NRC_Vulkan.dll at runtime instead
 if (WIN32)
         add_library(nrc INTERFACE)
-        target_include_directories(nrc INTERFACE "${nrc_SOURCE_DIR}/Include")
+        target_include_directories(nrc SYSTEM INTERFACE "${nrc_SOURCE_DIR}/Include")
         add_library(ThirdParty::nrc ALIAS nrc)
+        # nvrtc is delay-loaded and cudart loaded by name: both must sit next to the exe
+        file(GLOB _nrcDlls "${nrc_SOURCE_DIR}/Bin/x64/*.dll")
+        list(FILTER _nrcDlls EXCLUDE REGEX "NRC_D3D12\\.dll$")
+        set(ENGINE_NRC_RUNTIME_DLLS ${_nrcDlls} PARENT_SCOPE)
 endif ()
+
+# --- DLSS SDK (NGX): SR, RR (dlssd), FG (dlssg) ---
+# repo carries every platform's binaries (>1 GB); only Windows x64 files are fetched.
+# commit-pinned raw URLs are immutable, so no per-file hash
+if (WIN32)
+        set(DLSS_COMMIT 9981c6350dc58c0ce21f024fd65e31e851c31689) # v310.9.16
+        set(DLSS_DIR "${ENGINE_TP_SRC}/dlss/${DLSS_COMMIT}")
+        set(_dlssLib "lib/Windows_x86_64/x64/nvsdk_ngx_d.lib")
+        set(_dlssRuntimeDlls
+                lib/Windows_x86_64/rel/nvngx_dlss.dll
+                lib/Windows_x86_64/rel/nvngx_dlssd.dll
+                lib/Windows_x86_64/rel/nvngx_dlssg.dll
+        )
+        set(_dlssFiles ${_dlssLib} ${_dlssRuntimeDlls})
+        foreach (_header
+                nvsdk_ngx.h nvsdk_ngx_defs.h nvsdk_ngx_defs_vk.h nvsdk_ngx_defs_dlssd.h nvsdk_ngx_defs_dlssg.h
+                nvsdk_ngx_loader.h nvsdk_ngx_params.h nvsdk_ngx_params_dlssd.h nvsdk_ngx_params_dlssg.h
+                nvsdk_ngx_vk.h nvsdk_ngx_helpers_vk.h nvsdk_ngx_helpers_dlssd_vk.h nvsdk_ngx_helpers_dlssg_vk.h)
+                list(APPEND _dlssFiles "include/${_header}")
+        endforeach ()
+
+        foreach (_file IN LISTS _dlssFiles)
+                set(_dest "${DLSS_DIR}/${_file}")
+                if (EXISTS "${_dest}")
+                        continue()
+                endif ()
+                message(STATUS "Downloading DLSS ${_file}")
+                # .part + rename: an interrupted download must not pass the EXISTS check
+                file(DOWNLOAD "https://raw.githubusercontent.com/NVIDIA/DLSS/${DLSS_COMMIT}/${_file}" "${_dest}.part"
+                        STATUS _dlssStatus)
+                list(GET _dlssStatus 0 _dlssError)
+                if (NOT _dlssError EQUAL 0)
+                        list(GET _dlssStatus 1 _dlssMessage)
+                        file(REMOVE "${_dest}.part")
+                        message(FATAL_ERROR "Failed to download DLSS ${_file}: ${_dlssMessage}")
+                endif ()
+                file(RENAME "${_dest}.part" "${_dest}")
+        endforeach ()
+
+        # nvsdk_ngx_d.lib is MSVC /MD code: the shim supplies the static MSVC CRT pieces,
+        # vcruntime140.dll the C++ EH, UCRT the rest. msvcprt/OLDNAMES have no mingw equivalent
+        add_library(ngx_msvc_shim STATIC ngx_msvc_shim.cpp)
+        set_target_properties(ngx_msvc_shim PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        add_library(ngx INTERFACE)
+        target_include_directories(ngx SYSTEM INTERFACE "${DLSS_DIR}/include")
+        target_link_libraries(ngx INTERFACE "${DLSS_DIR}/${_dlssLib}" ngx_msvc_shim vcruntime140)
+        target_link_options(ngx INTERFACE
+                "LINKER:-Xlink=-nodefaultlib:msvcprt"
+                "LINKER:-Xlink=-nodefaultlib:OLDNAMES"
+        )
+        add_library(ThirdParty::ngx ALIAS ngx)
+        # NGX loads feature dlls from the application directory
+        list(TRANSFORM _dlssRuntimeDlls PREPEND "${DLSS_DIR}/")
+        set(ENGINE_DLSS_RUNTIME_DLLS ${_dlssRuntimeDlls} PARENT_SCOPE)
+endif ()
+
+# --- Nsight Aftermath SDK (Debug-only GPU crash dumps & diagnostics) ---
+if (WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Aftermath-sdk/include/GFSDK_Aftermath.h")
+        set(_aftermathDir "${CMAKE_CURRENT_SOURCE_DIR}/Aftermath-sdk")
+        add_library(aftermath INTERFACE)
+        target_include_directories(aftermath SYSTEM INTERFACE "${_aftermathDir}/include")
+        target_link_libraries(aftermath INTERFACE "$<$<CONFIG:Debug>:${_aftermathDir}/lib/x64/GFSDK_Aftermath_Lib.x64.lib>")
+        add_library(ThirdParty::aftermath ALIAS aftermath)
+        set(ENGINE_AFTERMATH_RUNTIME_DLL "${_aftermathDir}/lib/x64/GFSDK_Aftermath_Lib.x64.dll" PARENT_SCOPE)
+endif ()
+
+# --- Shader-side headers (HLSL, slangc only) ---
+set(_slangIncludeDirs "${rtxdi_SOURCE_DIR}/Include" "${sharc_SOURCE_DIR}/include")
+if (WIN32)
+        list(APPEND _slangIncludeDirs "${nrc_SOURCE_DIR}/Include")
+endif ()
+set(_slangHeaders)
+foreach (_dir IN LISTS _slangIncludeDirs)
+        file(GLOB_RECURSE _dirHeaders "${_dir}/*.h" "${_dir}/*.hlsli")
+        list(APPEND _slangHeaders ${_dirHeaders})
+endforeach ()
+set(ENGINE_SLANG_THIRDPARTY_INCLUDE_DIRS ${_slangIncludeDirs} PARENT_SCOPE)
+# configure-time glob: a GIT_TAG bump reconfigures anyway
+set(ENGINE_SLANG_THIRDPARTY_HEADERS ${_slangHeaders} PARENT_SCOPE)
 
 # ------------------------------------------------------------------------------
 set(IMGUI_SOURCES
@@ -500,7 +646,7 @@ endif ()
 
 engine_fetch_declare(tracy
         GIT_REPOSITORY https://github.com/wolfpld/tracy.git
-        GIT_TAG v0.14.0
+        GIT_TAG v0.15.0
         GIT_SHALLOW TRUE
         GIT_PROGRESS TRUE
 )
@@ -534,19 +680,7 @@ add_library(ThirdPartyImpl STATIC implementations.cpp)
 # *_IMPLEMENTATION TUs must not pick up the engine PCH (guards already set).
 set_source_files_properties(implementations.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 
-# Add tiny glTF C source to static ThirdPartyImpl
-# tiny_gltf_v3.c is C code; compile it as C11 and enable stdio-backed fs helpers.
-target_sources(ThirdPartyImpl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tiny_gltf_v3.c)
-set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/tiny_gltf_v3.c PROPERTIES LANGUAGE C)
-
-# Ensure C11 is used for C sources and define TINYGLTF3_ENABLE_FS for the C compilation unit.
-target_compile_options(ThirdPartyImpl PRIVATE
-        $<$<AND:$<COMPILE_LANGUAGE:C>,$<NOT:$<C_COMPILER_ID:MSVC>>>:-std=c11>
-        $<$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:MSVC>>:/std:c11>
-)
-target_compile_definitions(ThirdPartyImpl PRIVATE
-        $<$<COMPILE_LANGUAGE:C>:TINYGLTF3_ENABLE_FS>
-)
+# tiny_gltf_v3.c is compiled inside implementations.cpp (TINYGLTF3_IMPLEMENTATION includes it), not on its own
 
 # IMPORTANT: Because this static lib will be linked into a SHARED library (engine_util.dll),
 # it must be compiled with Position Independent Code (PIC).

@@ -1,71 +1,81 @@
 ---
 name: pbr-implementation-plan
-description: Task plan for glTF metallic-roughness PBR built only on NVIDIA RTX SDKs (NVIDIA RTX hardware only, no AMD target) — RTXDI (ReSTIR DI) for direct light, RTXGI NRC (Neural Radiance Cache) for indirect light, opacity micromaps for alpha-tested rays, DLSS Ray Reconstruction for denoise and upscale. Raster G-buffer, KHR BLAS/TLAS, ray queries in compute. Use when implementing BRDF, lights, FrameRoot, G-buffer, BLAS/TLAS, OMM, RTXDI, NRC, DLSS-RR, or vk_pbr.
+description: Task plan for glTF metallic-roughness PBR on the engine_spec architecture (NVIDIA RTX 20+ only) — visibility-buffer compute resolve, Mega Geometry cluster RT (CLAS, GPU PTLAS), compute ray queries in 1.0 (SER RT pipeline when Slang supports EXT HitObject / post-1.0 V1), composable runtime toggles covering RTXPT / RTXDI / RTXGI (RTXDI Streaming RIS or Temporal-only Basic ReSTIR DI, raw uncorrelated 1-bounce PT + ReSTIR GI toggle, NRC + SHaRC multi-bounce cache toggle), per-cluster opacity micromaps, DLSS Ray Reconstruction (with Off + Accumulation toggle). Use when implementing BRDF, lights, materials, sampleMaterial, the resolve and its guides, CLAS/TLAS, OMM, RTXDI, NRC, SHaRC, ReSTIR GI, DLSS-RR, or post.
 ---
 
-# Plan: PBR on RTXDI + RTXGI NRC + OMM + DLSS-RR
+# Plan: PBR on the visibility buffer + RTXDI + 1-Bounce PT / ReSTIR GI + NRC / SHaRC + OMM + DLSS-RR
 
-**Date:** 2026-10-25 · **Verified against:** working tree on `fd67395d1`, Slang `2026.14.1`, Vulkan SDK `1.4.363.0`, meshoptimizer `v1.3`
-**Status:** Phase A is partly in place (frame root, model table, shared material table, node instances, debug view field); no lighting code exists. See §3.
+**Date:** 2026-11-07, updated 2026-11-25 · **Verified against:** `feature-pbr` working tree on `3d24416c6`, Slang `v2026.22.1`, meshoptimizer `v1.3`
+**Precedence:** [docs/engine_spec.md](../docs/engine_spec.md) is the architecture. This plan holds the shading tasks and follows it; where they disagree, the spec wins. Milestones are the spec's M0–M10 (§16.2).
+**Status (2026-11-25):** owned by engine spec §16.2 (spec §20.4). M0–M4, M6, M7 and the prior `spec/fixesM1-6/` fixes (I1–I10, I13–I16) are built on the RTX 5070. New **M8** ([spec/m8/README.md](./m8/README.md)) shifts the 1.0 target to one unified Vulkan RTXPT / RTXDI / RTXGI renderer with composable toggles (Streaming RIS or Temporal-only Basic ReSTIR DI with Max History 4–8 & Spatial OFF; raw uncorrelated 1-bounce PT; NRC with SHaRC toggle; ReSTIR GI toggle; DLSS-RR with Off toggle) aimed at beating NVIDIA's demos in FPS. 2060 Super timings stay open. See §3.
 
 | Doc | Role |
 |---|---|
+| [engine_spec.md](../docs/engine_spec.md) | Target architecture, milestones, budgets (normative) |
+| [visibility_buffer.md](./features/done/visibility_buffer.md) | Vis buffer and resolve design, as-built notes (§10) |
 | [pbr_lighting_materials.md](./pbr_lighting_materials.md) | Shading rules (normative for agents) |
-| [pbr_lighting_materials.html](./pbr_lighting_materials.html) | Human explainer with live graphs and scenes |
-| [gltf_parse_resources.md](./gltf_parse_resources.md) §5, §13.3, §14 | Normative glTF math |
-| [gltf_storage_plan.md](./gltf_storage_plan.md) | CPU/GPU storage (done) |
-| [../docs/resource_architecture.md](../docs/resource_architecture.md) | Current buffers, model slices, frame root, BDA + heap handle rules |
-| [../docs/shader_architecture_plan.md](../docs/shader_architecture_plan.md) | Shader file map and pass order (follows this plan) |
+| [pbr_lighting_materials.html](../docs/pbr_lighting_materials.html) | Human explainer with live graphs and scenes |
+| glTF 2.0 [§3.9 Materials](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#materials), [Appendix B](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#appendix-b-brdf-implementation), [Khronos extension specs](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos) | Normative glTF math |
+| [resource_architecture.md](./resource_architecture.md) | Buffers, model slices, frame root, BDA + heap handle rules |
+| [shader_architecture_plan.md](./shader_architecture_plan.md) | Shader file map and pass order |
 | [VK_EXT_opacity_micromap.md](./VkExtensionsSpecs/VK_EXT_opacity_micromap.md) | OMM extension notes |
-| `ThirdParty/_deps/src/meshoptimizer/src/meshoptimizer.h` | Geometry processing API (v1.3): tangents, normals, opacity micromaps, meshlets |
+| `reference/vk_lod_clusters` | CLAS, cluster BLAS and GPU instance-write reference |
+| `ThirdParty/_deps/src/meshoptimizer/src/meshoptimizer.h` | Geometry processing API (v1.3): tangents, normals, opacity micromaps, clusters |
 
 ---
 
 ## 0. The short version
 
-Four SDKs own all lighting. The engine writes only the glue they require.
+Vendor SDKs own all lighting. The engine writes only the glue they need.
 
 | Concern | Owner | Engine writes |
 |---|---|---|
-| Direct light | **RTXDI** ReSTIR DI | `RAB_*` bridge, light buffer, two CS entry points |
-| Indirect light | **RTXGI NRC** (Neural Radiance Cache) | one path loop (update + query variants), one combine CS, host train/infer/resolve calls |
-| Alpha-tested rays | **meshoptimizer** OMM baker + `VK_EXT_opacity_micromap` | load-time bake, micromap build, attach to BLAS |
-| Denoise + upscale | **DLSS Ray Reconstruction** (NGX) | guide images, host evaluate |
+| Primary visibility | engine: vis buffer + compute resolve (**done**) | payload raster, resolve, guides |
+| RT geometry | **Mega Geometry**: CLAS per cluster, cluster BLAS per primitive, PTLAS | load-time builds, GPU-written PTLAS ops |
+| Direct light | **RTXDI** Streaming RIS or ReSTIR DI (target: Temporal ON, Max History 4–8, Basic, Spatial OFF; full modes + Off toggleable) | `RAB_*` bridge, GPU light buffer, Streaming RIS / DI compute passes |
+| Indirect light | **Raw uncorrelated 1-bounce PT** (1 diffuse-or-specular ray/px, OMM, SER when Slang adds it, ReGIR or simple NEE) + **NRC / SHaRC** multi-bounce cache toggle + optional **ReSTIR GI** toggle | compute indirect pass, NRC bridge + custom resolve, SHaRC update/resolve/query (M8.4), ReSTIR GI passes, composable toggles |
+| Alpha-tested rays | **NVIDIA OMM SDK** CPU baker + `VK_EXT_opacity_micromap`, attached per cluster | load-time bake, micromap build, CLAS attach |
+| Denoise + upscale | **DLSS Ray Reconstruction** (NGX) + `Off` (`No AA` / `Accumulation`) toggle | guides (exist), host evaluate, accumulation pass |
 
-Load-time geometry processing (tangents, normals, opacity micromaps, meshlets) is **meshoptimizer**, already linked. The engine writes no tangent, normal, OMM or clustering algorithm of its own.
+Load-time geometry processing (tangents, normals, clusters) is **meshoptimizer**; OMM baking is the **NVIDIA OMM SDK**. The engine has no tangent, normal, clustering or OMM algorithm of its own.
 
 Everything else is the minimum those SDKs need:
 
-1. **One BRDF, one light model.** glTF Appendix B GGX + `KHR_lights_punctual`, written once in Slang. RTXDI and NRC call it through their bridges. There is no reference light loop, no homegrown cache, no custom denoiser.
-2. **Primary visibility is raster.** The existing mesh shader + DGC path writes a G-buffer. Alpha test is an exact `discard`. RTXDI, NRC and DLSS-RR all read this one surface.
-3. **Rays are ray queries in compute.** Standard KHR BLAS (one per primitive) and one TLAS per frame. No RT pipeline, no SBT, no any-hit, no SER.
-4. **Alpha on rays is OMM 2-state.** Every alpha-tested instance forces 2-state micromaps, so traversal never yields a candidate.
+1. **One BRDF, one light model.** glTF Appendix B GGX with VNDF sampling + `KHR_lights_punctual`, written once in Slang. RTXDI, the indirect pass and the caches call it through their bridges. No reference light loop, no homegrown cache, no custom denoiser.
+2. **Primary visibility is the visibility buffer.** Raster writes depth + a 32-bit payload. One compute resolve builds the surface, calls `sampleMaterial` and writes every guide. RTXDI, the caches and DLSS-RR all read those guides.
+3. **1.0 uses ray queries in compute for both shaded and visibility rays.** The SER RT pipeline shape (G1) was shelved on 2026-11-17 (considerations C-G1-3) and returns as a post-1.0 toggle (spec §16.5 V1). No any-hit anywhere.
+4. **One decode for pixels and hits.** A vis-buffer pixel and a ray hit both resolve to `(nodeInstance, cluster, triangle)` and build the same `Surface`. `sampleMaterial` serves both.
+5. **Alpha on rays is OMM 2-state.** Every ray forces 2-state micromaps with a ray flag (PTLAS has no instance flag for it), and every instance that is not alpha-tested is `FORCE_OPAQUE`, so traversal never yields a candidate.
 
 ---
 
 ## 1. Frame at a glance
 
+Spec §5 is the authority. Task ids in brackets.
+
 ```
 load (once per asset)
-  tangents / normals        meshopt_generateTangents / generateNormals where missing    [A4]
-  OMM bake (meshopt, CPU)   MASK/BLEND primitives → micromap arrays + per-tri indices   [D1]
-  vkCmdBuildMicromapsEXT → BLAS build (one per primitive)                              [D2 C1]
+  clean-up, normals/tangents (meshopt)                                                   [A4]
+  clusters (clusterlod level 0) → optimize level 1 → OMM bake per primitive              [D1]
+  micromaps → CLAS per cluster → cluster BLAS per primitive                              [D2 C1]
 
-every frame
-  TLAS build (CPU-written instances, full rebuild)                                     [C2]
-  gbuffer (mesh + frag, DGC)  jittered raster → G-buffer + motion + DLSS guides        [E1]
-  rtxdi_initial (CS + RQ)     local + infinite + BRDF candidates → reservoirs           [F3]
-  rtxdi_shade (CS + RQ)       fused spatiotemporal resampling → final visibility → direct [F3]
-  nrc_update (CS + RQ)        sparse training paths, NRC_UPDATE                         [G2]
-  nrc_query (CS + RQ)         1 path per pixel → query records, NRC_QUERY               [G2]
-  NRC QueryAndTrain (SDK)     inference on query records + one training step            [G3]
-  NRC Resolve (SDK)           throughput × cached radiance → indirect                   [G3]
-  noisy_color (CS)            direct + indirect + emissive → noisy color                [G3]
-  DLSS-RR (host NGX)          noisy HDR + guides → display-res HDR                     [H1]
-  composite (CS)              exposure + tonemap → swapchain                           [H2]
+every frame                                     GRAPHICS                     ASYNC COMPUTE
+  2-phase cull, vis-buffer raster, Hi-Z         (done, M1)                 │ instance ops + PTLAS [C4]
+  resolve (CS)          vis buffer → Surface → sampleMaterial → guides     │
+                        (done, M1; per-bin shaders in M7)          [E1]    │
+  ─────────────── timeline wait: TLAS ready ───────────────────────────────┘
+  direct (CS+RQ)        [Off | Streaming RIS | ReSTIR DI (target: Temporal, Hist 4-8, Basic, Spatial OFF)] [F3, M8]
+  cache update (CS+RQ)  [Off | NRC nrc_update | SHaRC sharc_update + sharc_resolve]                        [G3, M8.4]
+  indirect (CS+RQ)      [Off | Raw 1-bounce PT (1 diffuse/spec ray/px, NEE + cache query)]                 [G2, M8.3]
+  NRC resolve           QueryAndTrain → nrc_resolve (when Cache = NRC)                                     [G3]
+  rtxdi_gi_* (CS+RQ)    [Off (target) | On (RTXDI analog)] temporal + spatial → indirect                   [G5, M8.3]
+  combine (CS)          direct + indirect + emissive → noisy HDR                                           [G6]
+  glass (CS+RQ)         thin-walled glass layers (skipped without glass)                                   [I13]
+  denoiser              [DLSS-RR (target) | Off (No AA / Accumulation)] → display-res HDR                  [H1, M8]
+  post (CS) + present   exposure → tonemap → display image → swapchain, ImGui                              [H2]
 ```
 
-Every ray-query pass traces the TLAS address in `GpuFrameRoot.tlas`.
+Every ray pass reads the TLAS address from `GpuFrameRoot.tlas`: the one PTLAS (C4).
 
 ---
 
@@ -73,64 +83,66 @@ Every ray-query pass traces the TLAS address in `GpuFrameRoot.tlas`.
 
 | # | Decision |
 |---|---|
-| 0 | **Target hardware:** NVIDIA RTX GPUs only. AMD (and Intel) compatibility is out of scope for now: no vendor checks, no fallbacks, no workarounds for non-NVIDIA drivers. Every SDK below is NVIDIA-only anyway |
-| 1 | **Lighting stack:** RTXDI (direct), RTXGI NRC (indirect), OMM (alpha on rays, baked with meshoptimizer), DLSS-RR (denoise + upscale). All four are required. There are no fallbacks, compile-time toggles, or alternative paths |
-| 2 | **Primary visibility:** raster G-buffer via the existing mesh shader + DGC pipeline, at DLSS render resolution, 1× sample count |
-| 3 | **Rays:** `VK_KHR_ray_query` in compute only. `VK_KHR_acceleration_structure` BLAS/TLAS. No RT pipeline, no SBT, no SER, no NV cluster/partitioned AS |
-| 4 | **BLAS granularity:** one BLAS per **mesh primitive** (`GpuPrimitive` row), one triangle geometry, built from its model's vertex slice (stride 32) and index slice. Meshes are stored once per model, so every node and every entity instancing the model shares these BLASes. A built BLAS no longer reads its inputs, so unload compaction moving other models' slices does not invalidate it |
-| 5 | **IDs on a hit:** `CommittedInstanceIndex()` → `GpuRayInstance { nodeInstanceIndex, primitiveIndex }`, a per-frame table written next to the TLAS instances. `CommittedPrimitiveIndex()` = triangle within the primitive. Nothing persistent stores an entity, node-instance or primitive row, because all three shift on load and unload |
-| 6 | **Alpha on rays:** OMM with `VK_GEOMETRY_INSTANCE_FORCE_OPACITY_MICROMAP_2_STATE_EXT` on every alpha-tested instance. Every other instance is `FORCE_OPAQUE`. Ray queries therefore never see candidates |
-| 7 | **Bind model:** descriptor heaps for images and samplers, BDA typed pointers for engine buffers. SDK-declared resources (`RWStructuredBuffer`, `RWTexture2D`, …) get heap slots in their bridge files |
-| 8 | **Material table:** `MaterialStore` on `Scene`, deduplicated and refcounted across models; `GpuPrimitive::materialId` is an absolute row. `vk_pbr` hosts passes and does not own a second table |
+| 0 | **Hardware:** NVIDIA RTX 20+ only, no vendor checks, fallbacks or ports (spec §1.2). NVIDIA-only pieces (Mega Geometry, SER, NRC, NGX, cooperative vectors) are the target stack. Each SDK still lives in its own module (`vk_nrc`, `vk_dlss`, `vk_mega_geometry`) for ownership |
+| 1 | **Lighting stack (updated 2026-11-25, M8):** composable runtime toggles on one base reproducing RTXPT, RTXDI, and RTXGI while beating NVIDIA demos in FPS. **1.0 target default:** **DLSS-RR** + **RTXDI** (`Streaming RIS` or `ReSTIR DI` Temporal ON, Max History 4–8, `Basic` bias correction, Spatial OFF) + **raw uncorrelated 1-bounce PT** (1 diffuse-or-specular ray/px, OMM, SER when Slang adds it, ReGIR or simple/`Power_RIS` NEE) + **NRC** (default) with runtime toggle to **SHaRC**. ReSTIR GI, full ReSTIR DI presets, and `Off` per stage stay runtime toggles (spec §11.7) |
+| 2 | **Primary visibility:** visibility buffer (`R32_UINT`, `visibleRow << 7 \| triangle`) + reverse-Z `D32_SFLOAT`, render resolution, 1 sample, jittered from M3. The compute resolve writes the guides (spec §8.3, §9) |
+| 3 | **Rays:** in 1.0 every ray pass (both shaded hits and visibility) runs in compute with `RayQuery` (`traceClosest` / `traceVisibility`). The SER RT pipeline shape (`HitObject::TraceRay` → `ReorderThread(hit, materialBin)` → minimal closest-hit → shade in raygen, dispatched with `vkCmdTraceRaysIndirect2KHR`) was built in G1 and shelved on 2026-11-17 (considerations C-G1-3), returning as a toggle in post-1.0 V1 (spec §11.1, §16.5). No any-hit anywhere |
+| 4 | **RT geometry:** one CLAS per cluster (the raster meshlets, same triangle order), one cluster BLAS per mesh primitive built once at load and shared by every instance of the model. Instance ops are written on the GPU and one PTLAS is updated in place every frame, on async compute (C4; required since 2026-11-14). No KHR triangle BLAS. This is the state through 1.0. After it, cluster LOD (spec §16.3 L2) builds cluster BLAS per frame from the RT LOD cut, with sharing, merging and caching, so no code may assume a BLAS lives as long as its model |
+| 5 | **IDs on a hit:** `InstanceIndex()` → `GpuRayInstance { nodeInstanceIndex, primitiveRow }`, written per frame next to the TLAS instances. `ClusterID` → the cluster's model-relative `meshletRow` (set at CLAS build). `PrimitiveIndex()` → triangle in the cluster. Same triple as the vis buffer's `GpuVisibleMeshlet` + triangle. Nothing persistent stores an entity, node-instance or primitive row |
+| 6 | **Alpha:** raster tests alpha only in the `AlphaTested` bin's fragment shader (`discard`), never in the resolve. Rays use OMM per cluster. Every ray sets the 2-state ray flag, since PTLAS has no 2-state instance flag; alpha-tested instances carry no opacity flag and every other instance is `FORCE_OPAQUE` |
+| 7 | **Bind model:** descriptor heaps for images and samplers, BDA typed pointers for engine buffers, render-target indices in the per-frame `GpuTargets` block (`GpuFrameRoot::targets`). SDK-declared resources get heap slots in their bridge files |
+| 8 | **Material table:** `MaterialStore` on `Scene`, deduplicated and refcounted across models. `GpuPrimitive::materialId` is an absolute row. No pass owns a second table |
 | 9 | **Default material:** metallic 1, roughness 1, white. It renders dark without GI, which is correct |
-| 10 | **AO:** sampled into the G-buffer, applied only to indirect at the primary vertex. Never on direct |
-| 11 | **GI cache:** NRC only. SHaRC is out of scope |
-| 12 | **RTXDI local light sampling:** `ReSTIRDI_LocalLightSamplingMode::Uniform` in v1 (no PDF texture, no presample pass). Resampling: `FusedSpatiotemporal` |
-| 13 | **Scene data per frame:** CPU writes TLAS instances, `GpuRayInstance` rows, RTXDI light rows and `GpuFrameRoot`. Light and instance counts are small |
-| 14 | **C++ style** (`cpp-guidelines` skill, `.clang-tidy`): PascalCase types and `enum class` enumerators; camelCase functions, members, locals; class constants `kPascalCase`; getters `getX` / `isX` / `hasX`; no `m_` or trailing `_`. RAII owners of AS, micromaps and SDK objects are move-only (Rule of Five); everything else follows the Rule of Zero. `const`/`constexpr` by default, `explicit` single-argument constructors, `[[nodiscard]]` on getters, named constants instead of magic numbers. Failures throw `std::runtime_error` with context, as the rest of the engine does. `.hpp` + `#pragma once`, no `using namespace` in headers |
+| 10 | **AO:** sampled in the resolve and stored with the guides. Applied only to the radiance-cache query term at the primary vertex. Never on direct light |
+| 11 | **GI cache (updated 2026-11-25, M8.4):** **NRC** integrated as the default multi-bounce tail, with a runtime toggle to **SHaRC** (reversing 2026-11-14 "NRC only", `C-G3-1`) and `Off` (1-bounce only). NRC stays paused rather than destroyed on a switch (C-G3-3); SHaRC BDA buffers are allocated lazily when active and retired when off (spec §11.4, §11.7) |
+| 12 | **RTXDI light sampling (updated 2026-11-25, M8):** `Power_RIS`, `ReGIR_RIS`, and `Uniform` all selectable ([m7/f1_light_presampling.md](./m7/f1_light_presampling.md)). Target direct lighting: **Streaming RIS** (Initial Sampling only) or **ReSTIR DI Temporal-only** (`Max History = 4–8`, `Basic` bias correction, Spatial OFF); `Spatial` and `TemporalAndSpatial` stay callable as toggles (spec §11.2) |
+| 13 | **Scene data per frame:** the CPU writes `GpuFrameRoot`, the camera and changed transforms. Ray instance ops, the PTLAS update and the RTXDI light buffer are written on the GPU from the persistent tables (spec P2) |
+| 14 | **C++ style** (`cpp-guidelines` skill, `.clang-tidy`): PascalCase types and `enum class` enumerators; camelCase functions, members, locals; class constants `kPascalCase`; getters `getX` / `isX` / `hasX`; no `m_` or trailing `_`. RAII owners of AS, micromaps, RT pipelines and SDK objects are move-only (Rule of Five); everything else follows the Rule of Zero. `const`/`constexpr` by default, `explicit` single-argument constructors, `[[nodiscard]]` on getters, named constants instead of magic numbers. Failures throw `std::runtime_error` with context. `.hpp` + `#pragma once`, no `using namespace` in headers |
 | 15 | **Comments** (`main-guidelines` skill), in C++ and Slang: lowercase, 2–8 words, why or non-obvious behavior only, no trailing period |
-| 16 | **Geometry processing:** meshoptimizer v1.3 (`ThirdParty::meshoptimizer`) for missing tangents (`meshopt_generateTangents`, `meshopt_TangentCompatible`), missing normals, OMM baking (`meshopt_opacityMap*`) and meshlets. No homegrown version of any of these |
+| 16 | **Geometry processing:** meshoptimizer v1.3 for missing tangents (`meshopt_generateTangents`, `meshopt_TangentCompatible`), missing normals and clusters (`clusterlod.h` level 0). OMM baking is the NVIDIA OMM SDK's CPU baker. No homegrown version of any of these |
+| 17 | **Static geometry only** (spec §7.3): no skinning or morph targets. The animation code is removed in M0, before A4 |
+| 18 | **Texture LOD:** the resolve uses `SampleGrad` with analytic barycentric gradients; ray hits use ray-cone gradients through the same function. LOD bias `log2(render / display)` from M3. Implicit-LOD `Sample` only in the alpha-tested fragment shader |
+| 19 | **Material model** (spec §9.4): glTF metallic-roughness, `KHR_texture_transform`, `KHR_materials_emissive_strength`, and `KHR_materials_pbrSpecularGlossiness` as a row flag in the `Standard` bin (2026-11-21, Bistro). Further KHR PBR extensions become separate material bins (M7+) |
 
 ---
 
-## 3. Current state (verified 2026-10-25, working tree on `fd67395d1`)
+## 3. Current state (verified 2026-11-20)
 
-Resource details: [resource_architecture.md](../docs/resource_architecture.md).
+Resource details: [resource_architecture.md](./resource_architecture.md). Vis-buffer details: [visibility_buffer.md §10](./features/done/visibility_buffer.md#10-as-built-2026-11-07).
 
 | Piece | State |
 |---|---|
-| glTF parse → `MaterialStore` / `LightStore` / `GeometryStore` | done |
-| Shared resources | done: one refcounted `ModelAllocation` per model file, reused by later loads of the same file (`findModel` / `instantiateModel`). Entities point at models. Materials are deduplicated across models (`MaterialStore`, refcounted rows, free list, **absolute** `materialId`); textures are refcounted per model |
-| Meshes and nodes | done: a glTF mesh is stored once per model; each scene node referencing it is a `NodeDraw` / `GpuNode` (`localToModel`, model-space sphere, primitive range). `EXT_mesh_gpu_instancing` expands into nodes. Draw instance = entity × node, precomputed per frame into `GpuNodeInstance` (world, previous world, world sphere, `FlipWinding`) |
-| Asset buffers | 20 device-local buffers (`AssetBuffer`). 17 hold one **model slice** per loaded model; `Materials`, `PbrExt` are shared tables, `Lights` is per entity. `flushGpuAssets` uploads exactly one model. Indices, meshlet vertex ids and `GpuPrimitive` ranges are **model-relative**. Unload compacts the buffers, so later slices and their addresses move. Usage is `TransferSrc \| TransferDst \| Storage \| ShaderDeviceAddress`: **no** `eAccelerationStructureBuildInputReadOnlyKHR` |
-| Frame root | done: `GpuFrameRoot` (104 B: camera, instances, models, primitives, materials, pbrExtensions, lights, tlas, nodeInstances, drawRecords, 5 counts, `debugView`), one host-visible buffer per frame slot, written by `ResourceManager::writeFrameRoot(frameSlot, debugView)`. `GpuModel` (136 B) holds slice addresses (incl. `nodes`), `attributeMask`, `nodeCount`. `MeshPushData` is 16 B `{frameRoot, drawIndex, meshletCount}`; `drawIndex` selects a per-frame `GpuDrawRecord {nodeInstanceIndex, primitiveIndex, meshletOffset}`. All mirrored in `shaders/types.slang` with C++ `static_assert`s |
-| Raster: mesh shader + DGC (`vk_dgc.cpp`), CPU-filled sequences, MSAA color target resolved to the swapchain | done, on `VK_EXT_shader_object` (no pipelines), all raster state dynamic. Fragment outputs `sampleBaseColor` only. No G-buffer, no motion, `jitterOffset` unused. `passes/gbuffer.slang`, `postprocessing/gbuffer.slang` exist, unwired |
-| Raster variants + debug views | done: `ShaderObjects` holds one linked mesh + fragment pair per `RasterVariant` (`Lit`, `GeometryDebug`); DGC keeps one shader info + state command buffer per variant. `DebugView` (`src/render/debug_view.hpp`) reserves `Lighting` (albedo, normals, lighting only) and `Upscaling` (DLSS input, motion vectors) entries, disabled in the UI; `GpuFrameRoot::debugView` carries the mode |
-| Vertex streams | `GpuVertex` 32 B (pos, color, uv0). Normals `float3`, tangents `float4`, uv1 `float2` as separate float32 streams. Tangents are only what the file provides: **none are generated** (A4). Missing normals stay zero |
-| Lights | `GpuLight` rows are per entity, instantiated from the model's light template (`uploadLights`), stored in model space with `instanceIndex`; `loadWorldLight` places them with `GpuObjectUB::modelMatrix`. So lights already follow their entity on the GPU (E2 shrinks to the RTXDI light buffer) |
-| Meshlets | meshoptimizer `meshopt_buildMeshlets` (64 verts / 126 tris, cone weight 0) + `meshopt_optimizeMeshlet` + `meshopt_computeMeshletBounds` (sphere only, no cone). Built per primitive on worker threads |
-| Device: AS, ray query, OMM, fragment shader barycentric features enabled | done |
-| Device: RT pipeline, SER, RT maintenance1, NV cluster/partitioned AS enabled | **unused by this plan** (A3) |
-| `HardwareCapabilities`: OMM props | **queried but not cached** |
-| `src/render/vk_pbr.{hpp,cpp}` | **empty files** |
-| `GpuMaterial` | done: 112 B both sides, size + offset asserts |
-| `GpuMaterialFlag` (C++) | done. Slang flag constants **missing** |
-| `GpuLightType` | **missing**: `GpuLight.type` is a raw `uint` |
-| `shaders/material/brdf.slang` | Lambert stub |
-| Slang modules | **not used**: every file is `#include` + `#ifndef` guards |
-| `ThirdParty/` | `meshoptimizer` v1.3 (latest), `rtxdi`, `sharc`, `omm`, `nrc` (prebuilt, Windows) fetched. **DLSS (NGX) missing**. The `omm` SDK is no longer needed (D1 uses meshoptimizer) |
-| Engine exception type | none: code throws `std::runtime_error` / `std::logic_error` |
-| Stubs for dropped tech: `geometry/mega_geometry.slang`, `geometry/mega_tess.slang`, `passes/mega_select.slang`, `passes/mega_tess.slang`, `gi/sharc.slang`, `passes/sharc_resolve.slang`, `gi/rtxgi.slang` (SHaRC/NRC switch), `passes/nrc_pack.slang`, `passes/gbuffer.slang`, `raytracing/hit.slang`, `raytracing/payload.slang`, `raytracing/trace.slang`, `postprocessing/dlss.slang`, the `sharc` and `omm` fetches in `ThirdParty/CMakeLists.txt` | all still present, to delete (A3). `gi/nrc.slang` is replaced by `gi/nrc_bridge.slang` (G1) |
+| glTF parse → `MaterialStore` / `LightStore` / `GeometryStore`, shared refcounted models and materials, mesh/node split, `GpuNodeInstance` | done |
+| Frame root | `GpuFrameRoot` 192 B: camera, instances, models, primitives, materials, pbrExtensions, lights, `tlas` (the PTLAS, C4), nodeInstances, drawRecords, visibleMeshlets, 4 counts, `lateVisibleBase`, `debugView`, `cullCounters`, `triangleCull`, `subpixelSnap`, `targets`, `frameFlags` (`HistoryReset`, `IndirectHistoryReset`), `localLightCount`, `rayInstances`, `rtxdiConstants` (F1/G5, `GpuRtxdiConstants` 496 B), `cacheConstants` (G3, `GpuNrcConstants` 168 B; zeroed when NRC is paused), `frameIndex`, `exposure` (1: H2 keeps the exposure in an image, C-H2-1), `worldLights` (E2), `prevWorldLights` (last frame's rows, F2) |
+| Render targets | done: `RenderTargets` ([vk_render_targets.cpp](../src/render/vk_render_targets.cpp)); `GpuTargets` 208 B per frame slot: vis buffer, depth, display (RGBA16F), linear sampler, render size, `current` / `previous` guide sets by frame parity, `directRadiance` (RGBA16F, F3), `indirectRadiance` (RGBA16F, G5), `noisyColor` (RGBA16F, H1/G6), `presentSampled` (H1), `upscaledSampled` (display-res RR output, H1), `postStorage` (display-res RGBA16F, H2), `exposureStorage` (1×1 R32F, H2), `displaySize` (H2) |
+| Culling + raster | done: two-phase GPU culling, reverse Z, 3-level Hi-Z, `RasterBin {Opaque, AlphaTested}` with `DrawRecordFlag::TwoSided` and winding flip. Both bins share one fragment shader and DGC state until M6 |
+| Resolve | done: one tiled compute dispatch (8×8). Olano–Greer homogeneous barycentrics evaluated at (+1, 0) and (0, +1), `SampleGrad`, motion from current and previous transforms. `debug_view` writes the display image; `present` draws it (or the post target for Lit) into the sRGB swapchain with ImGui in the same rendering |
+| Guides | done, two sets: `NormalRoughness` RGBA16F, `GeoNormal` RG16_SNORM (oct), `DiffuseAlbedo` RGBA8 (`cDiff`, a = ao), `SpecularF0` RGBA8 (`f0`, a = specular weight), `SpecAlbedo` RGBA8 (`envBrdfApprox`), `Emissive` B10G11R11, `Motion` RGBA16F (z = view depth change, F2), `Position` RGBA32F (world, w = view depth; F2) |
+| `geometry/surface.slang`, `geometry/visbuffer.slang` | done: `TriangleCorners`, `loadTriangleCorners`, `Surface`, `buildSurface` (geometric-normal fallback, tangent sign flip under `FlipWinding`), payload pack/unpack, `computeBarycentrics` |
+| `material/pbr.slang` | **B1 done**: `SampledMaterial`, `sampleMaterial(GpuMaterial, Surface, lodBias)`, `sampleSlot` with `NonUniformResourceIndex`, unlit handling, `KHR_texture_transform` per slot from the A1 `GpuMaterial` matrices (2026-11-09) |
+| `material/brdf.slang` | **B2 done**: `evalBrdf`, `sampleBrdf` (VNDF), `pdfBrdf`, `fromMaterial`, `envBrdfApprox`; checked on the GPU by `tests/brdf_test.cpp` |
+| `lighting/lights.slang` | **B3 done**: `evalLight`, `rangeWindow`, `spotCone`; checked on the GPU by `tests/lights_test.cpp`. Called by the RTXDI bridge (F2) and the `Unshadowed lights` / `Shadowed lights` views |
+| Direct + indirect lighting, DLSS-RR, post | **M3 done, M4 built on RTX 5070**: ReSTIR DI 3.2 (`rtxdi_initial`, `rtxdi_temporal`, `rtxdi_shade`), compute ray-query indirect bounce (`indirect`, `path_shading`), NRC (`NrcCache`, `nrc_update`, `nrc_resolve`; paused by default), ReSTIR GI (`rtxdi_gi_temporal`, `rtxdi_gi_shade` + GI ground truth), `combine`, indirect mode toggle (ReSTIR GI default since 2026-11-20), DLSS-RR (`Dlss`), histogram exposure + ACES tonemap (`PostProcess`). SER RT pipeline built in G1 then shelved 2026-11-17 (C-G1-3) |
+| Debug views | Guides, Ray tracing, Lighting and Upscaling categories done: depth, shading/geometric normal, roughness, albedo, F0, spec albedo, emissive, AO, motion, reprojection, ray views, `Unshadowed lights`, `Shadowed lights`, `Direct lighting` (renamed from `LightingOnly` in G6), `DLSS input` (`noisyColor`, H1/G6), `RTXDI reservoirs` (F3), `Indirect samples` (G2), `NRC cache` (G3), `Indirect radiance` (G5) |
+| Vertex streams | `GpuVertex` 32 B (pos, color, uv0); normals, tangents, uv1 as separate float32 streams. Missing normals and needed tangents are generated at load (A4); the resolve's fallbacks to the geometric normal and no normal mapping remain only as guards |
+| Animation code | removed (2026-11-08): no morph or skin data is loaded or uploaded; glTF files load in their base pose |
+| Lights | `GpuLight` 64 B per entity in model space, point and spot rows before directional, `type` a `GpuLightType`; `light_world` writes this frame's world rows (E2), which `loadWorldLight` reads |
+| Clusters | `clusterlod.h` level 0 (Flex builder, cone weight 0, `optimizeMeshletLevel` 1), groups via `partitionClusters` |
+| Device | AS, ray query, RT pipeline, SER, OMM enabled. Cluster AS and position fetch required (C1); partitioned AS required (C4). OMM, SER and cluster AS properties cached in `HardwareCapabilities`, SER hint and cluster AS limits logged. Cooperative vectors **not enabled**. Fragment barycentrics removed |
+| Slang modules | done (A2): library files are `module x;`, passes `import` what they use. The SHaRC include was removed in G3 (considerations C-G3-1) |
+| `ThirdParty/` | meshoptimizer v1.3, `rtxdi`, `nrc`, `dlss` fetched; linkage tests in `tests/`. NVIDIA OMM SDK 1.9.2 fetched and built as `omm-lib` (CPU baker), no caller until D1 |
+| Shader stubs | none: deleted 2026-11-12 (spec §20.2 AU7); each file returns with the task that fills it. `raytracing/trace` exists since F2. The guide layout is `GuideImage` in `types.slang` |
 
-Toolchain facts (compiled with the engine capability string and checked with `spirv-val`):
+Toolchain facts (re-probed 2026-11-08 on Slang v2026.20, task A2):
 
 | Fact | Consequence |
 |---|---|
 | `RaytracingAccelerationStructure(uint64_t)` → `OpConvertUToAccelerationStructureKHR` | the TLAS address goes straight into `GpuFrameRoot.tlas` with no AS descriptor |
-| `module` / `import a.b;` (dot = folder), typed pointers in structs, `enum X : uint`, `RWTexture2D<float4>.Handle` in push data all validate | adopt them (§4) |
-| heap access (`getDescriptorFromHandle`, `ResourceDescriptorHeap[]`) **never** emits `NonUniform`, even with `NonUniformResourceIndex` | §4.4 |
-| `RAY_FLAG_FORCE_OMM_2_STATE` emits the flag without `RayTracingOpacityMicromapEXT` | avoided: 2-state is forced per instance (§2 #6), no ray flag needed |
-| `slangc -depfile` exists | replace hand-written `DEPENDS` lists (§4.5) |
+| `module` / `import a.b;`, typed pointers in structs, `enum X : uint`, `RWTexture2D<float4>.Handle` in push data all validate | adopted (§4). The module name is a plain identifier (`module binding;`, no dots); the path is in the import (`import core.binding;`) |
+| command-line `-D` reaches imported modules; `#define`s in a source file do not | one module per define value works; vendor headers that need `#define`s first stay textual |
+| heap access still emits no `NonUniform`, even with `NonUniformResourceIndex` | §4.4 |
+| `[format(...)]` on a heap handle is accepted but has no effect: `OpTypeImage` stays `Unknown` | the format goes in the type instead: `RWTexture2D<T, 0, format>` with a `SlangImageFormat` value (`core/binding.slang` `storageTex2D`) |
+| `slangc -depfile` lists imported modules and works with Ninja | hand-written `DEPENDS` lists removed (§4.5) |
 
 ---
 
@@ -138,23 +150,25 @@ Toolchain facts (compiled with the engine capability string and checked with `sp
 
 ### 4.1 Modules
 
-Library files become Slang modules (`module brdf;`, exports `public`). Passes `import` them. Vendor HLSL headers (RTXDI, NRC) are `#include`d **only** from pass files and their bridge file, because they depend on textual order (the bridge must define `RAB_*` before the RTXDI headers).
+Library files become Slang modules (`module brdf;`, exports `public`). Passes `import` them. Vendor HLSL headers (RTXDI, NRC) are `#include`d **only** from pass files and their bridge file, because they depend on textual order (the bridge defines `RAB_*` before the RTXDI headers).
 
-| Module (path) | Owns | New? |
+| Module (path) | Owns | State |
 |---|---|---|
-| `types` | POD mirrors of `src/core/types.hpp` (`GpuFrameRoot`, `GpuModel`, `GpuPrimitive`, `GpuRayInstance`), flags, enums | edit |
-| `core.binding` | heap helpers (`tex2D`, `samplerOf`, new `sampleOr`), `bdaPtr` | edit |
-| `core.frame` | `loadDrawContext`, `loadCamera`, `loadMaterial` (absolute material rows, row 0 default) | edit |
-| `core.math` | `kPi`, ONB, octahedral encode, PCG RNG | edit |
-| `geometry.mesh` | raster meshlet fetch (`loadMeshletCorner`, `loadFrontFacingTriangle`) | – |
-| `geometry.hit` | ray-query hit → 3 vertex ids → interpolated world `SurfaceHit` | **new** |
-| `material.pbr` | `SampledMaterial`, `sampleMaterial` | edit |
-| `material.brdf` | `evalBrdf`, `sampleBrdf`, `pdfBrdf` | edit |
-| `lighting.lights` | `LightSample`, `evalLight` | **new** |
-| `lighting/rtxdi_bridge.slang` | `RAB_*` + RTXDI resource macros (textual include) | **new** |
-| `gi/nrc_bridge.slang` | NRC buffers + `NrcConstants` setup (textual include) | **new** (replaces `gi/nrc.slang`) |
-| `postprocessing.gbuffer` | G-buffer layout, pack/unpack | edit |
-| `passes/*.slang` | entry points only | edit / new |
+| `types` | POD mirrors of `src/core/types.hpp`, flags, enums, guide ids | exists |
+| `core.binding` | heap helpers (`tex2D`, `samplerOf`, `storageTex2D<T, format>`, `uintTex2D`), `bdaPtr`, `CheckedBuffer<T>` | exists |
+| `core.frame` | `loadDrawContext`, `loadCamera`, `loadMaterial`, `loadTargets`, `loadWorldLight` | exists |
+| `core.math` | `kPi`, ONB, `octEncode`/`octDecode`, `jitterClip`, `pixelToNdc`, `normalMatrix`, PCG RNG | exists |
+| `geometry.visbuffer` | payload pack/unpack, `computeBarycentrics`, interpolation | exists |
+| `geometry.surface` | `TriangleCorners`, `Surface`, `buildSurface`, `loadCornerVertices`, `buildRaySurface`; shared by the resolve and hits | exists |
+| `geometry.hit` | `primaryRay`, `traceClosest`, `decodeHit`: hit ids + barycentrics → `TriangleCorners` (position fetch) → `Surface` with ray-cone gradients; `safeSpawnPoint` | exists (C3) |
+| `material.pbr` | `SampledMaterial`, `sampleMaterial`, `sampleSlot` | exists (B1) |
+| `material.brdf` | `evalBrdf`, `sampleBrdf`, `pdfBrdf`, `fromMaterial`, `envBrdfApprox` | exists (B2) |
+| `lighting.lights` | `LightSample`, `evalLight`, `rangeWindow`, `spotCone` | exists (B3) |
+| `lighting/path_shading.slang` | secondary-hit decode and direct-light shading shared by `indirect` and `nrc_update` (textual include) | exists (G2) |
+| `raytracing.*` | `traceVisibility`, `requireOmm2StateRayFlag` (`raytracing/trace.slang`, F2/C4); `raytracing/ser.slang` (`traceShaded`, minimal closest-hit; G1, shelved per C-G1-3) | exists / shelved |
+| `lighting/rtxdi_bridge.slang`, `lighting/rtxdi_constants.slang` | SDK resource macros, constants mirror and `RAB_*` callbacks (textual include) | exists (F2, G5) |
+| `gi/nrc_bridge.slang`, `gi/nrc_constants.slang` | NRC buffer accessors and `GpuNrcConstants` mirror (textual include) | exists (G3) |
+| `passes/*.slang` | entry points only (M1–M4 built; M6–M7 pending) | exists / new |
 
 ### 4.2 Types
 
@@ -168,173 +182,172 @@ public enum LightType : uint { Directional = 0, Point = 1, Spot = 2 }
 
 // mirrors GpuMaterialFlag in src/core/types.hpp
 public static const uint kMaterialAlphaModeMask = 0x3u;
-public static const uint kMaterialDoubleSided   = 1u << 2;
-public static const uint kMaterialUnlit         = 1u << 3;
+public static const uint kMaterialFlagDoubleSided = 1u << 2;   // exists
+public static const uint kMaterialFlagUnlit       = 1u << 3;   // moves here from material/pbr.slang
 
-// [CommittedInstanceIndex()]; rewritten with the tlas
+// [InstanceIndex()]; rewritten on the gpu with the tlas
 public struct GpuRayInstance
 {
     public uint nodeInstanceIndex; // row in GpuFrameRoot.nodeInstances
-    public uint primitiveIndex;    // row in GpuFrameRoot.primitives
+    public uint primitiveRow;      // row in GpuFrameRoot.primitives
 }
 
-// existing struct; new fields marked
+// appended to GpuFrameRoot after frameFlags; 192 B since F2's previous-frame lights (the static_assert in types.hpp
+// owns the size)
 public struct GpuFrameRoot
 {
-    public uint64_t camera;
-    public uint64_t instances;      // GpuObjectUB[entity]
-    public uint64_t models;         // GpuModel[model]
-    public uint64_t primitives;     // absolute rows, model-relative ranges
-    public uint64_t materials;      // whole shared table, absolute materialId
-    public uint64_t pbrExtensions;  // parallel to materials
-    public uint64_t lights;         // GpuLight per entity, model space
-    public uint64_t tlas;
-    public uint64_t nodeInstances;  // GpuNodeInstance[entity × node]
-    public uint64_t drawRecords;    // GpuDrawRecord[], raster only
-    public uint64_t rayInstances;   // new: GpuRayInstance[]
-    public uint     lightCount;
-    public uint     instanceCount;
-    public uint     primitiveCount;
-    public uint     nodeInstanceCount;
-    public uint     drawRecordCount;
-    public uint     debugView;      // DebugViewSettings::packed(); exists
-    public uint     frameIndex;     // new
-    public float    exposure;       // new
-}
-
-public struct PassPush
-{
-    public GpuFrameRoot* frame;
+    // ... existing fields through `frameFlags` ...
+    public uint64_t rayInstances;    // GpuRayInstance[], 0 until C2
+    public uint64_t rtxdiConstants;  // GpuRtxdiConstants (F1)
+    public uint64_t cacheConstants;  // GpuNrcConstants (M4 G3); zeroed when NRC is paused
+    public uint     frameIndex;
+    public float    exposure;        // 1: the exposure reaches post and DLSS-RR as an image (C-H2-1)
+    public uint64_t worldLights;     // E2
+    public uint64_t prevWorldLights; // last frame's worldLights; 0 on a history reset (F2)
 }
 ```
 
-`GpuFrameRoot` grows from 104 to 120 B. Update the C++ `static_assert`s (`sizeof == 120`, `offsetof(lightCount) == 88`). Raster keeps `MeshPushData`, whose first field is already the frame root address. `debugView` replaces the old `debugFlags` idea: lighting debug modes become `DebugView` entries (§3), not a separate bit field.
+Update the C++ `static_assert`s on size and every new offset. Jitter stays in `GpuCameraData::jitterOffset` (applied by `jitterClip`). Raster keeps `MeshPushData` (16 B); compute passes keep `FramePushData` (8 B, root address). Lighting debug modes become `DebugView` entries, not a separate bit field.
 
-The model of a hit is `models[nodeInstances[ray.nodeInstanceIndex].modelIndex]`, its world matrix `nodeInstances[…].worldMatrix`. Ranges and index values inside a `GpuPrimitive` are relative to that model's slices; `materialId` is an absolute row of the shared table (`frame.slang` `loadMaterial` already works this way).
+The model of a hit is `models[nodeInstances[ray.nodeInstanceIndex].modelIndex]`; its world matrix is `nodeInstances[…].worldMatrix`. Values inside a `GpuPrimitive` are relative to that model's slices; `materialId` is an absolute row of the shared table (`loadMaterial` already works this way).
 
-`GpuFrameRoot.lights` keeps the per-entity rows. RTXDI owns its own light buffer layout (F2).
-
-C++ mirrors use `vk::DeviceAddress` for every pointer, with `static_assert(sizeof)` and `static_assert(offsetof…)` per field (the `MeshPushData` pattern).
+C++ mirrors use `vk::DeviceAddress` for every pointer, with `static_assert(sizeof)` and `static_assert(offsetof…)` per field.
 
 ### 4.3 Rules of thumb
 
 | Rule | Why |
 |---|---|
 | Read `ptr[i]` into a local struct once | one load, readable code |
-| `SampleLevel(…, 0)` outside fragment shaders | no derivatives in compute. Ray-cone LOD is out of scope |
+| `SampleGrad` everywhere outside fragment shaders: analytic gradients in the resolve, ray-cone gradients at hits | no derivatives in compute or raygen; one material path (§2 #18) |
 | `enum` + `switch` for light types | data-dependent, interfaces would diverge |
+| No preprocessor variants for the cache | spec S9: only vendor-mandated defines (`NRC_UPDATE`, `NRC_QUERY`) |
 | `static const` for tunables | no magic numbers in bodies |
 | Entry points in `passes/`, logic in modules | each pass fits one screen |
 
 ### 4.4 Non-uniform heap indices
 
-Material texture indices diverge across a wave in compute. Slang 2026.14.1 never emits `NonUniform` on heap access. Route **all** material fetches through one helper:
+Material texture indices diverge across a wave in the resolve and at hits. Every material fetch goes through `sampleSlot` (`material/pbr.slang`, the spec's `sampleOr`), which wraps the index in `NonUniformResourceIndex`. Slang 2026.14.1 dropped the resulting `NonUniform` decoration on heap access; NVIDIA drivers tolerate it, but it is UB by spec.
 
-```slang
-public float4 sampleOr(uint tex, uint samp, float2 uv, float lod, float4 fallback)
-{
-    if (tex == kNoneIndex)
-        return fallback;
-    // slang 2026.14.1 drops NonUniform; re-probe on upgrade
-    return tex2D(tex).SampleLevel(samplerOf(samp), uv, lod);
-}
-```
-
-NVIDIA drivers tolerate the missing decoration, but it is UB by spec. Re-probe on every Slang upgrade (`NonUniformResourceIndex` → grep `NonUniform` in `spirv-dis`). If artifacts appear, add a `WaveReadLaneFirst` waterfall inside `sampleOr` only.
+Re-probe on every Slang upgrade: compile `resolve.slang`, `spirv-dis`, grep `NonUniform` (still missing on v2026.20). If artifacts appear, add a `WaveReadLaneFirst` waterfall inside `sampleSlot` only.
 
 ### 4.5 CMake
 
 - `engine_add_slang_pass` passes `-depfile ${_spv}.d` and `DEPFILE ${_spv}.d`. Drop `DEPENDS`.
-- Per-variant defines go in `DEFINES` (`NRC_UPDATE=1`, `NRC_QUERY=1`). One source may produce several `.spv`.
+- Vendor-mandated defines go in `DEFINES` (`NRC_UPDATE=1`, `NRC_QUERY=1`). One source may produce several `.spv`.
+- RT pipeline stages (`raygeneration`, `miss`, `closesthit`) compile to their own `.spv` per entry point.
 - Add `-warnings-as-errors all` once the tree compiles clean.
 
 ---
 
 ## 5. Tasks
 
-Each task lists **Do**, **Done when**, and **Must not** where relevant. Dependencies are in §6.
+Each task lists **Do**, **Done when**, and **Must not** where relevant, plus its milestone. Dependencies are in §6.
 
-### Phase A — Contracts
+### Phase A — Contracts (M0)
 
-#### A1 · POD layouts and constants
+See the [M0 as-built specs](./m0/README.md) for implementation contracts, verification and the remaining acceptance checks.
 
-- **Files:** `src/core/types.hpp`, `src/render/push_data.hpp`, `shaders/types.slang`
+#### A1 · POD layouts and constants — done (2026-11-08)
+
+- **Files:** `src/core/types.hpp`, `src/render/push_data.hpp`, `shaders/types.slang`, `src/core/vk_device.cpp`
 - **Do:**
-  - Slang flag constants mirroring `GpuMaterialFlag` (§4.2). `GpuMaterial` is already padded and asserted.
+  - Slang `AlphaMode`, `LightType` and material flag constants mirroring `GpuMaterialFlag` (§4.2); move `kMaterialFlagUnlit` out of `material/pbr.slang`.
   - `enum class GpuLightType : uint32_t { Directional, Point, Spot }` (values used by `lightTypeFromName`); `GpuLight.type` becomes `GpuLightType`. Keep 64 B.
-  - `GpuRayInstance` (8 B) and the `GpuFrameRoot` fields of §4.2, with size and offset asserts.
-  - Cache `vk::PhysicalDeviceOpacityMicromapPropertiesEXT` in `HardwareCapabilities::opacityMicromap`.
+  - `GpuRayInstance` (8 B) and the `GpuFrameRoot` fields of §4.2 plus `frameFlags` (`kFrameFlagHistoryReset`, [motion_vectors.md](./features/done/motion_vectors.md) §4), with size and offset asserts.
+  - Cache `vk::PhysicalDeviceOpacityMicromapPropertiesEXT` in `HardwareCapabilities::opacityMicromap`, and `vk::PhysicalDeviceRayTracingInvocationReorderPropertiesEXT` with its hint logged at startup ([g1_ser_rt_pipeline.md](./m4/g1_ser_rt_pipeline.md) SER1).
+  - **Core-material data lives in `GpuMaterial`** (decided 2026-11-08). The resolve and every hit already load one `GpuMaterial` row; a second table would add a pointer load and a second row of cache lines per pixel, and `GpuMaterialExtension` (724 B per row) is mostly data no shader reads yet. So:
+    - `KHR_materials_emissive_strength` is folded into `emissiveFactor` on the CPU when the row is packed: no field, no shader math;
+    - `KHR_texture_transform` is precomputed on the CPU into one 2×3 float matrix per slot (`M = T · R · S`; 24 B × 5 slots), so the shader does no `sin`/`cos`. Rotation block in rows is `[c s; −s c]`, as in the Khronos sample renderer and the extension's example (v grows down); the GLSL snippet in the extension README has the opposite sign;
+    - flag bits 4–8 (`kMaterialFlagUvTransformBaseColor` … `Emissive`) mark slots with a non-identity transform; the shader reads a slot's matrix only when its bit is set, so identity materials (almost all) load no extra bytes. `texCoord` overrides are already resolved into the slot's UV index.
+
+    `GpuMaterial` grows from 112 to 240 B; update the asserts on both sides. `GpuMaterialExtension` keeps the other KHR extensions for their future material bins.
 - **Done when:** changing any field or pad breaks the build.
-- **Must not:** add a slang `MaterialPbrExtension` (pbrExt stays unread in v1).
+- **Must not:** add a Slang mirror of `GpuMaterialExtension` or read it per pixel before a KHR extension bin needs it.
 
-#### A2 · Slang modules + frame root fields
+#### A2 · Slang modules + frame root fields — done (2026-11-08)
 
-- **Files:** all `shaders/**`, `CMakeLists.txt`, `src/core/vk_resource_manager.cpp`
-- **Do:** convert library files to modules (§4.1). `ResourceManager::writeFrameRoot(frameSlot, debugView)` (exists) also fills `frameIndex`, `exposure`; `rayInstances` stays 0 until C2. Compute push = `PassPush` (8 B).
-- **Done when:** `mesh_raster`, `mesh_fragment` and `mesh_debug` still compile and render. A dummy CS reads `push.frame.frameIndex`.
+- **Files:** all `shaders/**`, `CMakeLists.txt`, `src/core/vk_resource_manager.cpp` (split by AU2 since; the frame root is written in `src/core/vk_frame_data.cpp`)
+- **Do:** convert library files to modules (§4.1). `ResourceManager::writeFrameRoot` also fills `frameIndex` and `exposure` (1.0 until H2); the new addresses stay 0 until their tasks. Re-probe the §3 toolchain facts on Slang v2026.20 and update the table.
+- **Done when:** `mesh_raster`, `mesh_fragment`, `meshlet_cull`, `hiz_build`, `resolve`, `debug_view` and `present` compile and render unchanged; every guide debug view matches a capture taken before the conversion. Met by a stronger check: the release SPIR-V of all eight passes is byte-identical before and after.
 
-#### A3 · Remove what this plan does not use
+#### A3 · Remove what the plan no longer uses — done (2026-11-08)
 
-- **Files:** `src/core/vk_device.cpp`, `CMakeLists.txt`, `shaders/**`
-- **Do:**
-  - Stop requesting `VK_KHR_ray_tracing_pipeline`, `VK_EXT_ray_tracing_invocation_reorder`, `VK_KHR_ray_tracing_maintenance1`, and the NV cluster/partitioned AS features and capability queries; drop the matching `HardwareCapabilities` fields. Remove the matching Slang capabilities (`spvRayTracingKHR` pipeline stages, SER, `spvRayTracingClusterAccelerationStructureNV`); keep ray query.
-  - Delete the stub files listed in §3, and the `sharc` and `omm` fetches in `ThirdParty/CMakeLists.txt`.
-- **Done when:** the device creates and raster renders unchanged.
+- **Files:** `shaders/**`
+- **Do:** delete `postprocessing/gbuffer.slang` and `evalLambert`. Keep the RT pipeline, SER and cluster AS extensions and the stubs listed in §3 (spec §17 reverses the old A3).
+- **Done when:** the tree builds and renders unchanged.
 
-#### A4 · Shading vertex attributes (meshoptimizer)
+#### A4 · Shading vertex attributes (meshoptimizer) — done (M0)
 
 - **Files:** `src/core/assets_loader.cpp`, `src/core/geometry_store.{hpp,cpp}`
-- **Why:** glTF says a primitive without `TANGENT` should get MikkTSpace tangents, and one without `NORMAL` gets flat normals. Today the loader generates neither, so normal maps on tangent-less assets and normal-less meshes would shade wrong. B1, C3 and NRC all read these streams.
-- **Do,** per primitive, after the accessors are read and before `buildGltfMeshlets` (meshlets and BLASes must see the final vertex set):
+- **Precondition:** animation code removed (spec §7.3, M0), so no morph deltas need remapping.
+- **Why:** glTF says a primitive without `TANGENT` should get MikkTSpace tangents, and one without `NORMAL` gets flat normals. Today the loader generates neither; the resolve compensates with fallbacks (geometric normal, no normal map). The resolve, C3, RTXDI and the caches all read these streams.
+- **Do,** per primitive, after the accessors are read and before clusters are built (clusters, CLAS and OMM must see the final vertex set):
   - **Normals missing:** flat normals. Deindex the primitive, then `meshopt_generateNormals(…, crease_angle = 0, smoothing = 0)` per corner (experimental in v1.3; pin the call behind one helper).
   - **Tangents missing, normal texture used by the primitive's material:** `meshopt_generateTangents(result, indices, …, positions, normals, uv, meshopt_TangentCompatible)` per corner, on the UV set named by `normalTexture.texCoord`. `meshopt_TangentCompatible` matches MikkTSpace, which baked normal maps assume.
-  - **UV orientation:** the loader stores `v' = 1 - v` (`fillUvRange(…, flipV = true)`), which mirrors UV space and inverts tangent handedness. Feed `meshopt_generateTangents` the file's UVs (undo the flip in the scratch copy) so `w` matches MikkTSpace on the original asset, as file-provided tangents do. Textures are not flipped on upload, so confirm the flip itself on `NormalTangentTest` / `TextureCoordinateTest` before relying on it.
+  - **UV orientation:** the loader stores the file's UVs as they are, since glTF and Vulkan share a top-left origin. Feed `meshopt_generateTangents` `1 - v` in a scratch copy. Measured on `NormalTangentMirrorTest`: `1 - v` matches the shipped `w` on 2770 of 2770 vertices, the file's `v` on 0 of 2770; direction differs by at most 0.034° either way. glTF normal maps are +Y up while its `v` points down, so the shipped tangents are MikkTSpace over the flipped `v`.
   - **Reindex:** both functions return per-corner data. Weld with `meshopt_generateVertexRemapMulti` over every vertex stream plus the new per-corner stream, then `meshopt_remapVertexBuffer` / `meshopt_remapIndexBuffer`. Vertices split only on seams (UV mirror, hard edges).
-  - **Morph targets:** deltas are indexed by original vertex. Carry each new vertex's source vertex through the remap and gather the deltas by it. Morph tangent deltas are not generated (spec: absent means zero).
   - Set `GpuModelAttribute::Normals` / `Tangents` so the streams upload.
-- **Done when:** `NormalTangentTest` (provided tangents) and `NormalTangentMirrorTest` with `TANGENT` stripped render the same within the generator's tolerance; a mesh without `NORMAL` shows flat facets; the cache-hit path (`instantiateModel`) is untouched because generation happens before the model is cached.
-- **Must not:** generate tangents for primitives without a normal texture (wasted stream and vertex splits), overwrite file-provided tangents or normals, or write a homegrown tangent/normal generator.
+- **Done when:** `NormalTangentMirrorTest` with and without its `TANGENT` accessor shows the same shading-normal debug view within the generator's tolerance (`NormalTangentTest` ships no `TANGENT` and always takes the generated path); a mesh without `NORMAL` shows flat facets; the resolve's fallbacks remain only as guards; the cache-hit path (`instantiateModel`) is untouched.
+- **Must not:** generate tangents for primitives without a normal texture, overwrite file-provided tangents or normals, or write a homegrown generator.
+- **Checked (2026-11-13, RTX 5070, `ENGINE_GUIDE_CAPTURE=1`, validation clean):**
+  - `NormalTangentMirrorTest` with generated tangents against its shipped `TANGENT`: shading normal within 0.040° on 99.9% of 128 595 px (max 0.056°), same coverage.
+  - `MetalRoughSpheres` without `NORMAL`: shading normal against the geometric normal within 0.063° on 99.9% of 90 029 px. The smooth file normals sit 1.1° from their facets on average, so the check tells flat from smooth; it fails above 0.25°.
+  - `NormalTangentTest` (generated path) against the same mesh with tangents computed offline as d*P*/d*u* over (*u*, 1 − *v*): within 0.43° on 99.9% of the pixels (max 0.87°).
+  - The resolve keeps its guards: no normal map when `tangent.w` is 0 or the tangent is parallel to the normal (`material/pbr.slang`). `instantiateModel` is unchanged.
 
 ### Phase B — Shading library
 
-#### B1 · `sampleMaterial`
+#### B1 · `sampleMaterial` — done (M1); `KHR_texture_transform` checked (2026-11-14)
 
-- **Files:** `shaders/material/pbr.slang`, `shaders/core/binding.slang`
+- **Files:** `shaders/material/pbr.slang`, `shaders/geometry/surface.slang`
+- **As built:**
 
 ```slang
-public struct SampledMaterial
+struct SampledMaterial
 {
-    public float3 baseColor;   // linear, × COLOR_0
-    public float  opacity;
-    public float  metallic;
-    public float  roughness;   // perceptual; α = roughness² lives in brdf
-    public float3 emissive;
-    public float  ao;
-    public float3 n;           // world, normal-mapped, double-sided flipped
-    public uint   flags;
+    float3 baseColor; // linear, × COLOR_0
+    float  opacity;
+    float  metallic;
+    float  roughness; // perceptual; α = roughness² lives in brdf
+    float3 emissive;
+    float  ao;
+    float3 n;         // world, normal-mapped, facing-corrected
 }
 
-public SampledMaterial sampleMaterial(GpuMaterial mat, SurfaceHit hit, float lod);
+SampledMaterial sampleMaterial(GpuMaterial material, Surface surface, float lodBias);
 ```
 
 | Slot | Space | Channels | Missing |
 |---|---|---|---|
-| baseColor | sRGB format (HW decode) | rgb × factor × `COLOR_0`, a = coverage | factor |
+| baseColor | sRGB view (HW decode) | rgb × factor × `COLOR_0`, a = coverage | factor |
 | metallicRoughness | linear | **B** metal, **G** rough | factors |
 | normal | linear | rgb, OpenGL +Y, `scale` on xy | vertex N |
-| occlusion | linear | **R** | `ao = 1` |
-| emissive | sRGB format | rgb × factor | factor |
+| occlusion | linear | **R**, `lerp(1, r, strength)` | `ao = 1` |
+| emissive | sRGB view | rgb × factor | factor |
 
-- UV set from `*Uv` (0 → uv0, 1 → uv1). No `KHR_texture_transform` in v1. After A4 every primitive with a normal texture has tangents; the "no tangent → vertex N" branch stays only as a guard.
-- Normals and tangents are mesh-local: transform by the node instance's normal matrix (inverse-transpose of `GpuNodeInstance::worldMatrix`), and flip the bitangent sign when `kNodeFlagFlipWinding` is set.
-- **Unlit:** return `baseColor`/`metallic` such that `cDiff = f0 = 0`, and put `baseColor` into `emissive`. Every consumer then handles unlit with no special case.
-- One function serves the G-buffer fragment shader (`lod` from derivatives) and ray hits (`lod = 0`).
-- **Done when:** a metal/rough debug view on `MetalRoughSpheres` matches the texture layout.
-- **Must not:** sRGB-sample metal-rough/normal/occlusion, use Unity ORM on the metal-rough slot, or flip normal Y.
+  - `Surface` carries per-UV-set `uv`, `uvDdx`, `uvDdy`; `textureGradients` scales them by `exp2(lodBias)`. The resolve passes analytic gradients; hits pass ray-cone gradients (C3). One function serves both.
+  - Normals and tangents are transformed by the node instance's normal matrix; the bitangent sign flips under `FlipWinding`; back faces of two-sided materials flip the normal in `buildSurface`.
+  - **Unlit:** `baseColor = 0`, `metallic = 0`, the color goes into `emissive`. Every consumer then handles unlit with no special case.
+  - **`KHR_texture_transform`** (2026-11-09): per slot from the A1 `GpuMaterial` matrices, applied in `textureGradients` only when the slot's flag bit is set: `uv' = M·(uv, 1)`, and the matrix's 2×2 part on `ddx`/`ddy`. The normal slot also moves the tangent frame to `dP/du'`, `-dP/dv'` (`transformTangentFrame`).
+  - `KHR_materials_emissive_strength`: nothing in the shader; A1 folds it into `emissiveFactor`.
+- ~~**Open (M3, with E1):** `lodBias = log2(render / display)` once DLSS-RR sets the render resolution.~~ Done with H1 (E1): `Camera::updateProjection` writes `GpuCameraData.lodBias`, and the resolve passes it to `sampleMaterial`.
+- **Done when:** ~~the roughness and F0 debug views on `MetalRoughSpheres` match the texture layout~~ (done 2026-11-13 by the E1 guide capture); ~~`TextureTransformTest` matches the Khronos screenshot in kind~~ (done 2026-11-14).
+- **Checked (2026-11-14, RTX 5070):** `ENGINE_GUIDE_CAPTURE` now also captures `TextureTransformTest` and `TextureTransformMultiTest`, with validation clean (core, sync, best practices + NVIDIA). No code change was needed.
+  - `TextureTransformTest` (diffuse albedo) matches the screenshot. All three offset quads show their checkmark, and the rotation, scale and combined arrows each point at the green marker, not the yellow (not applied) or red (opposite rotation) one.
+  - `TextureTransformMultiTest` shows a checkmark in UV 0, UV 1 and Sample on every row it can show:
+    - base color (albedo view);
+    - emission and unlit (emissive view);
+    - normal (shading-normal view);
+    - metal/rough (roughness view, and albedo where metallic is 1);
+    - occlusion, through a temporary resolve build that wrote `ao` into the emissive guide. There is no AO view until E1 stores AO.
 
-#### B2 · BRDF
+    The clearcoat rows are dark, which the sample's README counts as a pass when clearcoat is not supported.
+  - So the transform reaches all five slots and both UV sets, including the tangent frame of the normal slot.
+- **Must not:** sRGB-sample metal-rough/normal/occlusion, use Unity ORM on the metal-rough slot, flip normal Y, or sample with implicit LOD outside a fragment shader.
 
-- **Files:** `shaders/material/brdf.slang` (delete `evalLambert`)
+#### B2 · BRDF (M3) — done (2026-11-09)
+
+- **Files:** `shaders/material/brdf.slang` (keeps `envBrdfApprox` and `kDielectricF0`)
 
 ```slang
 public float3 fresnelSchlick(float3 f0, float vDotH)
@@ -367,7 +380,7 @@ public float3 evalBrdf(float3 n, float3 cDiff, float3 f0, float roughness, float
     float  nDotV = max(dot(n, v), 1e-4);
     float  nDotH = saturate(dot(n, h));
     float  vDotH = saturate(dot(v, h));
-    float  alpha = max(roughness * roughness, 1e-4);
+    float  alpha = max(roughness * roughness, kMinAlpha); // 1e-3: at a2 = 1e-8 float makes D(nDotH = 1) inf
     float  a2    = alpha * alpha;
 
     float3 f = fresnelSchlick(f0, vDotH);
@@ -375,277 +388,494 @@ public float3 evalBrdf(float3 n, float3 cDiff, float3 f0, float roughness, float
 }
 ```
 
-The signature takes `cDiff`/`f0` rather than `SampledMaterial` so RTXDI and NRC can call it straight from G-buffer data. A `BrdfInputs fromMaterial(SampledMaterial)` helper computes `cDiff = baseColor·(1−metallic)`, `f0 = lerp(0.04, baseColor, metallic)`.
+The signature takes `cDiff`/`f0` rather than `SampledMaterial`, so RTXDI and the caches call it straight from guide data (`DiffuseAlbedo`, `SpecularF0`, `NormalRoughness`). A `BrdfInputs fromMaterial(SampledMaterial)` helper computes `cDiff = baseColor·(1−metallic)`, `f0 = lerp(kDielectricF0, baseColor, metallic)`; the resolve switches its inline computation to it, so pixels and hits share one definition.
 
-Also add `sampleBrdf(…, u) -> BrdfSample { l, weight, pdf }` (lobe pick by Fresnel-weighted luminance, cosine diffuse, GGX **VNDF** specular) and `pdfBrdf(…, l)`. RTXDI (`RAB_SurfaceImportanceSampleBrdf`, `RAB_SurfaceEvaluateBrdfPdf`) and NRC paths use them.
+Also add `sampleBrdf(…, u) -> BrdfSample { l, weight, pdf }` (lobe pick by Fresnel-weighted luminance, clamped to [0.1, 0.9] unless `cDiff` is black, cosine diffuse, GGX **VNDF** specular; `pdf = 0` marks an invalid sample) and `pdfBrdf(…, l)`. RTXDI (`RAB_SurfaceImportanceSampleBrdf`, `RAB_SurfaceEvaluateBrdfPdf`), the indirect pass and ReSTIR GI use them.
 
-- **Done when:** [pbr_lighting_materials.html §7](./pbr_lighting_materials.html#combined) numbers reproduce (white plastic r=0.5 → 0.295 head-on).
+- **Done when:** [pbr_lighting_materials.html §7](../docs/pbr_lighting_materials.html#combined) numbers reproduce (white plastic r=0.5 → 0.295 head-on).
 - **Must not:** feed perceptual roughness into `D`, drop `NdotL` after the correlated `V`, or multiply by it twice.
 
-#### B3 · `evalLight`
+#### B3 · `evalLight` (M3) — done (2026-11-13)
 
-- **Files:** `shaders/lighting/lights.slang` (new)
+- **Files:** `shaders/lighting/lights.slang`; checked on the GPU by `tests/lights_test.cpp`
+- **As built:**
 
 ```slang
+public static const float kInfiniteDistance = 3.402823466e38; // flt max: a valid ray tMax
+
 public struct LightSample
 {
-    public float3 l;          // unit, toward the light
-    public float3 radiance;   // L_i before NdotL
-    public float  distance;   // shadow ray tMax; kInfinity for directional
-}
+    public float3 l;        // unit, toward the light
+    public float3 radiance; // incident radiance before NdotL
+    public float distance;  // shadow ray tMax
+};
 
+// light in world space (loadWorldLight): unit direction, no node scale on intensity, range or cone
 public LightSample evalLight(GpuLight light, float3 p)
 {
     LightSample s;
     if (light.type == LightType.Directional)
     {
-        s.l = -light.worldDir;
-        s.radiance = light.color * light.intensity;   // lux
-        s.distance = kInfinity;
+        s.l = -light.direction;
+        s.radiance = light.color * light.intensity; // lux
+        s.distance = kInfiniteDistance;
         return s;
     }
 
-    float3 toLight = light.worldPos - p;
-    float  d2 = max(dot(toLight, toLight), 1e-8);
+    const float3 toLight = light.position - p;
+    const float d2 = max(dot(toLight, toLight), 1e-12);
     s.distance = sqrt(d2);
     s.l = toLight / s.distance;
 
-    float attenuation = rangeWindow(s.distance, light.range) / max(d2, 1e-4);
+    float attenuation = rangeWindow(s.distance, light.range) / max(d2, kMinDistanceSquared); // 1e-4
     if (light.type == LightType.Spot)
-        attenuation *= spotCone(dot(light.worldDir, -s.l), light.innerCone, light.outerCone);
+        attenuation *= spotCone(dot(light.direction, -s.l), light.innerCone, light.outerCone);
 
-    s.radiance = light.color * light.intensity * attenuation;   // candela
+    s.radiance = light.color * (light.intensity * attenuation); // candela
     return s;
 }
 
-// khronos window; 0 at d >= range; range 0 = infinite
-float rangeWindow(float d, float range)
-{
-    if (range <= 0.0)
-        return 1.0;
-    float r = d / range;
-    return saturate(1.0 - r * r * r * r);
-}
-
-float spotCone(float cosToAxis, float inner, float outer)
-{
-    float scale  = 1.0 / max(0.001, cos(inner) - cos(outer));
-    float offset = -cos(outer) * scale;
-    float t = saturate(cosToAxis * scale + offset);
-    return t * t;
-}
+// khronos window: 1 - (d/range)^4 clamped; range 0 means infinite
+public float rangeWindow(float d, float range);
+// cosToAxis = dot(spotDir, -l): +1 on axis; ((cosToAxis - cos(outer)) / max(1e-3, cos(inner) - cos(outer)))² saturated
+public float spotCone(float cosToAxis, float innerCone, float outerCone);
 ```
 
-This is the only light evaluation. `RAB_SamplePolymorphicLight` wraps it.
+`GpuLight` rows are stored in model space. Since E2, `passes/light_world.slang` writes each frame's world-space rows: `toWorldLight` (`core.frame`) moves position and direction into the world and normalizes the direction. `loadWorldLight` reads those rows. `evalLight` takes either. The directional distance is `FLT_MAX` rather than infinity, so it is a valid ray `tMax` and stays finite in arithmetic.
 
-- **Done when:** an on-axis spot debug gives `cosToAxis = +1`.
+This is the only punctual light evaluation. `RAB_SamplePolymorphicLight` wraps it; emissive triangles (M7) are sampled by RTXDI's own triangle-light path, not here.
+
+- **Checked** (`tests/lights_test.cpp`, 14 cases against a double-precision reference written from the KHR_lights_punctual text, plus hand-derived numbers): directional lux unattenuated with `l = -direction`; `4 cd / 2² = 1`; range window `1 - 0.5⁴ = 0.9375`; zero at and past the range; the 1e-4 floor on `d²` at 5 mm; on-axis spot `= 1` (`cosToAxis = +1`); 30° in a 45° cone `= 0.2944`; inner 20° / outer 40° at 30° `= 0.3315`; zero outside the cone and behind a spot facing away; `inner = outer` stays finite. Flipping the cone to `dot(spotDir, L)` fails 6 checks.
 - **Must not:** use `dot(spotDir, L)` or scale intensity, range, or cone by node scale.
 
-### Phase C — Acceleration structures
+### Phase C — Ray-tracing scene (M2)
 
-#### C1 · BLAS per primitive
+Spec §10. Reference: `vk_lod_clusters` (`renderer_raytrace_clusters_lod.cpp`, `instance_assign_blas.comp.glsl`). **Feature spec:** [ray_tracing_mega_geometry.md](./features/planned/ray_tracing_mega_geometry.md) (sample patterns mapped onto C2, C3, D4, G1; steps RT1–RT8).
 
-- **Files:** `src/render/vk_acceleration.{hpp,cpp}` (new), `src/core/vk_resource_manager.cpp`
+#### C1 · CLAS per cluster + cluster BLAS per primitive — built (M2)
+
+- **Files:** `src/core/vk_mega_geometry.{hpp,cpp}` (new; in `core`, since `AssetBuffers` owns it and `engine_core` cannot link `engine_render`), `src/core/vk_device.cpp`, `src/core/vk_asset_buffers.cpp`, `src/core/vk_frame_sync.cpp` (`computeCommands`: AS builds need a compute-capable queue)
 - **Do:**
-  - Add a per-row extra-usage column to `kAssetBufferInfo` and set `eAccelerationStructureBuildInputReadOnlyKHR` on `Vertices` and `Indices`. `createAssetBuffer` applies it on create, grow and unload compaction alike. `Indices` must stay uploaded: it is the BLAS input (this overrides "stop uploading indices", finding 5 of `docs/data_layout_optimization_spec.md`).
-  - One `VkAccelerationStructureGeometryTrianglesDataKHR` per **mesh** primitive of the model just flushed (not per node: nodes are TLAS instances). Ranges come from its `GpuPrimitive` (model-relative); addresses from the model's slices (`ResourceManager::modelAssetAddress`):
+  - `VK_NV_cluster_acceleration_structure` becomes **required**: `hasClusterAccelerationStructure == false` throws at device creation. Enable `VK_KHR_ray_tracing_position_fetch` (spec Q7: check `vulkaninfo` on the 2060 Super first).
+  - One CLAS per cluster of the model just flushed: positions gathered into scratch as cluster-local arrays with 8-bit cluster-local indices, freed after the build. `clusterID = meshletRow` (model-relative), triangle order = the raster cluster's triangle order, so `PrimitiveIndex()` equals the vis-buffer triangle. `positionTruncateBitCount = 0` until measured.
+  - Build into scratch, then move to the final allocation with the real sizes (host estimates are 3–5× too large, [clas_allocation.md](../reference/vk_lod_clusters/docs/clas_allocation.md)). **As built:** the sample's preloaded path (`scene_preloaded.cpp`) instead: a `COMPUTE_SIZES` pass, exact allocation, then an `EXPLICIT_DESTINATIONS` build. Same exact sizes, no move. BLAS sizes are computed the same way after the CLAS build, because a cluster BLAS refers to its CLAS by address.
+  - One cluster BLAS per **mesh** primitive from its CLAS (not per node: nodes are TLAS instances). Built right after `flushGpuAssets`, while the slice addresses are current. A cache hit (`instantiateModel`) builds nothing.
+  - CLAS and BLAS are grouped per model, indexed like `modelAllocations`, destroyed when the model's `refCount` reaches 0. Other models stay valid: a built AS does not read its inputs.
+  - Sizes, counts and alignments come from `VkPhysicalDeviceClusterAccelerationStructurePropertiesNV` and the AS properties, never constants.
+- **Done when:** one BLAS address per mesh primitive; validation clean; loading two models then unloading the first keeps the second traceable; a second Sponza adds no AS memory.
+- **Checked (2026-11-13, RTX 5070, validation clean with core, sync and best practices + NVIDIA):**
+  - One BLAS address per mesh primitive: Sponza 103 of 103, MetalRoughSpheres 5 of 5; a primitive without meshlets keeps address 0.
+  - Real sizes against the implicit-mode host estimate: Sponza 3500 CLAS in 4.72 MiB (estimate 15.81 MiB), BLAS 0.24 MiB; the build adds about 6 ms to the Sponza flush.
+  - `ENGINE_GUIDE_CAPTURE` loads each shot's model before unloading the previous one, so model 0 is erased 8 times while model 1 stays; validation stays clean, and the normal checks still pass 2 of 2. The motion test passes 13 of 13 and ctest 7 of 7.
+  - A second Sponza: `loadModel` takes the `instantiateModel` path, which `MegaGeometry` never sees (no diff there).
+  - **Revisited (2026-11-13, [ray_tracing_mega_geometry.md](./features/planned/ray_tracing_mega_geometry.md) RT1):** CLAS and BLAS are built with `PREFER_FAST_TRACE | ALLOW_DATA_ACCESS`, which position fetch requires (VUID-HitTriangleVertexPositionsKHR-None-08751, VUID-RuntimeSpirv-flags-08761). Sizes are unchanged at log precision, and validation stays clean on the motion test and the guide capture. Startup logs `accelerationStructureIndirectBuild` (false on the 5070) and `maxInstanceCount` for C2.
+  - **Closed by C3 (2026-11-13):** the remaining model stays *traceable*. Under `ENGINE_GUIDE_CAPTURE` with `ENGINE_RT_CHECK`, every frame's primary rays match the vis buffer across the 8 erasures of model 0 (70 of 70 frames, 0 misses, 0 hits on empty pixels).
+- **Must not:** build KHR triangle BLASes, build from a CPU-side ray mesh, or reorder cluster triangles between raster and CLAS.
 
-    | Field | Value |
-    |---|---|
-    | `vertexFormat` / `vertexStride` | `R32G32B32_SFLOAT` / `sizeof(GpuVertex)` (32) |
-    | `vertexData` | model vertex slice address (index values are model-relative vertex ids) |
-    | `maxVertex` | `firstVertex + vertexCount - 1` |
-    | `indexType` / `indexData` | `UINT32` / model index slice address `+ firstIndex * 4` |
-    | geometry flags | `OPAQUE` unless the primitive has an OMM (D2) |
-    | pNext | `VkAccelerationStructureTrianglesOpacityMicromapEXT` when baked (D2) |
+#### C2 · GPU instances + TLAS (async compute) — built (M2)
 
-  - Build flag `PREFER_FAST_TRACE`. Batch the model's primitives into one `vkCmdBuildAccelerationStructuresKHR`, sized with `vkGetAccelerationStructureBuildSizesKHR`, scratch aligned to `minAccelerationStructureScratchOffsetAlignment`.
-  - Build right after `flushGpuAssets` (one model per flush), while the slice addresses are current. A cache hit (`instantiateModel`) builds nothing: the new entity reuses the model's BLASes.
-  - BLASes are grouped per model in a vector indexed like `modelAllocations`. The group is destroyed when the model's `refCount` reaches 0 (the last entity using it is erased), and its slot is erased like the model's. Other BLASes stay valid: a built AS does not read its inputs.
-  - Morphed primitives: the BLAS holds bind-pose positions (§9), while raster applies the default morph weights, so rays and raster disagree on morphed meshes until a refit pass exists.
-- **Done when:** one BLAS address per mesh primitive, validation clean, loading two models then unloading the first keeps the second traceable, and a second Sponza adds no BLAS memory.
-- **Must not:** build from `meshletTriangles`, or duplicate a CPU-side ray mesh.
-
-#### C2 · TLAS per frame
-
+- **Files:** `src/render/vk_rt_scene.{hpp,cpp}` (new, `RayTracingScene`), `shaders/passes/rt_instances.slang` (new), `src/core/vk_frame_sync.cpp` (compute pool, per-slot compute command buffers, `computeTimeline`), `src/render/vk_renderer.cpp` (`submitComputeCommands`), `src/core/vk_frame_data.cpp` (root `tlas` / `rayInstances`). The per-model CLAS/BLAS stay in `src/core/vk_mega_geometry.cpp` (C1).
 - **Do:**
-  - Per frame slot: a host-visible `VkAccelerationStructureInstanceKHR` array, a host-visible `GpuRayInstance` array (same order), TLAS storage and scratch.
-  - CPU writes one instance per (active node instance, mesh primitive of that node): `transform` = 3×4 of the node instance's world matrix (`entity × localToModel`, the same value `writeNodeInstances` writes for raster), `instanceCustomIndex = 0` (unused), `mask = 0xff`, `accelerationStructureReference` = BLAS address. The matching `GpuRayInstance` holds the current node-instance and primitive rows. Walk the same entity → node → primitive order as `DeviceGeneratedCommands::updateSequences`.
-  - Instance flags: `FORCE_OPAQUE` when no OMM, `FORCE_OPACITY_MICROMAP_2_STATE_EXT` when OMM. No facing flags (no pass culls).
-  - Full rebuild every frame (`PREFER_FAST_TRACE`). Write the TLAS address to `GpuFrameRoot.tlas` and the `GpuRayInstance` array to `GpuFrameRoot.rayInstances`.
-- **Done when:** a debug CS ray-queries the TLAS and colors by `rayInstances[CommittedInstanceIndex()].primitiveIndex`; a yawing entity moves without BLAS rebuilds.
+  - A compute pass writes one `VkAccelerationStructureInstanceKHR` and the matching `GpuRayInstance` per (node instance, mesh primitive) from `GpuNodeInstance` and the per-model BLAS address table. `transform` = 3×4 of the node instance's world matrix; `mask = 0xff`; flags `FORCE_OPAQUE`, or `FORCE_OPACITY_MICROMAP_2_STATE_EXT` for alpha-tested primitives (from the material's alpha mode). No facing flags. Instance capacity, counter and overflow counter in the debug UI (spec S11).
+  - Full TLAS build every frame (`PREFER_FAST_TRACE`) on the async compute queue; graphics waits on a timeline semaphore before the first ray pass. Per-slot TLAS storage, scratch, instance and `GpuRayInstance` buffers. `GpuFrameRoot.tlas` and `GpuFrameRoot.rayInstances` point at them.
+  - ~~PTLAS only if the measured TLAS build exceeds 0.3 ms~~. Since 2026-11-14 PTLAS is required (spec §10.3): C4 replaces this build.
+- **Done when:** a yawing entity moves without BLAS rebuilds; Tracy/Nsight show the TLAS build overlapping the raster; no CPU loop over instances.
+- **As built** ([ray_tracing_mega_geometry.md](./features/planned/ray_tracing_mega_geometry.md) §3, RT2–RT3):
+  - `GpuRayInstance` rows and a parallel BLAS-address table only change with the scene layout, so the CPU writes them per slot when `FrameData::layoutGeneration` moves (the same filter as the cull templates: active entities, primitives with a BLAS). Per frame the GPU writes each instance's transform from the slot's `GpuNodeInstance`; the CPU writes nothing per instance.
+  - `instanceCustomIndex` = absolute primitive row (checked < 2^24), mask `0xFF`, `FORCE_OPAQUE` until D.
+  - The count is exact on the CPU, so the build range is a host value (`accelerationStructureIndirectBuild` is false on the 5070) and nothing can overflow; the capacity doubles with the layout and is shown in the UI.
+  - Queue: `Device::computeQueue` (family 2 on the 5070, its own family). Buffers are `CONCURRENT` over all families, so no ownership transfers. Each submit signals the frame number on `FrameSync::computeTimeline`; the CPU waits for the slot's last value before rewriting its node instances or buffers. Nothing on the graphics queue waited yet; since C3, the ray command buffer does ([ray_tracing_mega_geometry.md](./features/planned/ray_tracing_mega_geometry.md) §3.5).
+  - Requires the Vulkan 1.2 feature `timelineSemaphore`, now in the required set.
+- **Checked (2026-11-13, RTX 5070, driver 621.1):**
+  - A temporary readback compared every written instance against a CPU reference (transform from the entity and node matrices, custom index, mask, flags, BLAS address): 0 mismatches and transform error 0 for Sponza (103 instances) and instance fields of side 8, 16 and 64 (167, 359 and 4199 instances).
+  - Async compute, release build without layers (bench): instance write 0.0008 ms; TLAS build 0.101 ms (103), 0.104 ms (167), 0.119 ms (359), 0.150 ms (4199). These are the baseline C4 is measured against. The graphics total stays 0.29–0.33 ms.
+  - Validation clean (core, sync, best practices + NVIDIA) on the motion test (13 of 13) and the guide capture (7 layout rebuilds with model swaps, normal checks 2 of 2); GPU-AV reports no errors. ctest 7 of 7.
+  - A yawing entity moves without BLAS rebuilds by construction: BLAS are only built in `MegaGeometry::buildModel`.
+  - **Open:** the Tracy/Nsight capture of the overlap (the work runs on the compute family; no timeline view was taken), and the 2060 Super numbers.
+- **Must not:** write instances on the CPU, or cull TLAS instances by the camera.
 
-#### C3 · `geometry.hit`
+#### C3 · `geometry.hit` — built (M2)
 
 ```slang
-// committed ray-query hit → world-space surface
-public SurfaceHit decodeHit(GpuFrameRoot f, uint rayInstance, uint triangle, float2 bary,
-                            float3x4 objectToWorld, float3x4 worldToObject);
+// committed hit → the same DrawContext and Surface the resolve builds (as built)
+public bool traceClosest(GpuFrameRoot root, RayDesc ray, out RayHit hit);
+public DecodedHit decodeHit(GpuFrameRoot root, RayHit hit, float3 rayDirection, RayCone cone);
 ```
 
-`rayInstances[rayInstance]` → node-instance row → `GpuModel` and `GpuPrimitive` → `model.indices[firstIndex + 3·triangle + k]` → 3 model-relative vertex ids → interpolate pos/uv0 (`model.vertices`), uv1, normal, tangent (absent stream: address 0, mask bit clear → default; after A4 tangents exist wherever a normal texture does) → `objectToWorld` for positions, `transpose(worldToObject)` for normals, bitangent sign flipped for `kNodeFlagFlipWinding`. The material is `loadMaterial` semantics: absolute `materialId`, `kNoneIndex` → row 0.
+`rayInstances[rayInstance]` → node-instance row → `GpuModel` → cluster `meshletRow` → 3 cluster-local vertex ids → uv0/uv1/normal/tangent/color from the model slices (absent stream: mask bit clear → default; after A4 tangents exist wherever a normal texture does) → `buildSurface`. Positions come from `HitTriangleVertexPosition` (position fetch), the truncated CLAS positions: build the geometric normal and the next ray origin from them only (spec §10.2). UV gradients come from the ray cone at `hitT`. The material is `loadMaterial(primitiveRow)`.
 
-### Phase D — Opacity micromaps
+- **Debug pass:** a ray-query CS traces primary rays and colors by `meshletRow` and by `rayInstances[…].nodeInstanceIndex`, using the same palette as the vis-buffer `Meshlets` / `NodeInstances` debug views.
+- **Done when:** the ray-traced debug view matches the vis-buffer debug view pixel for pixel away from silhouettes; a decoded primary hit gives the same shading normal as the resolve.
+- **As built** ([ray_tracing_mega_geometry.md](./features/planned/ray_tracing_mega_geometry.md) §3.5, §5–7, RT4–RT5):
+  - `shaders/geometry/hit.slang` holds the following. `primaryRay`: through the pixel center minus the jitter, from the near to the far plane, with a ray cone. `traceClosest`: a ray query returning the committed hit with its cluster id, fetched positions and instance matrices. `decodeHit`, which returns `{DrawContext, Surface}`. `safeSpawnPoint`, a port of RTXMG's. The decode runs the resolve's functions (`loadDrawContext`, `loadCornerVertices`, and `buildRaySurface` beside `buildSurface`); only the positions (fetched), the facing and the gradients (cone) come from the ray.
+  - The debug views `Ray meshlets`, `Ray node instances` and `Ray shading normal` (category "Ray tracing") trace from `debug_view` with the vis-buffer palettes. There is no separate `rt_debug` pass.
+  - The ray passes run in a second graphics command buffer per slot. It is submitted with the frame and waits for the slot's compute timeline value, so raster and resolve do not wait for the TLAS.
+  - `ENGINE_RT_CHECK=1` (`src/core/engine_ray_check.*`, `passes/rt_check.slang`) is passive. It checks every frame of whichever runner scripts the scene (cull check, motion test, guide capture), or 32 frames of the startup view when run alone. It traces each pixel's primary ray, and on interior pixels (the 4 neighbours hold the same payload) requires:
+    - the same (node instance, meshlet, triangle);
+    - the decode of the ray's ids and fetched positions, at the resolve's barycentrics, reproduces the resolve's normal, geometric normal and material normal (≤ 1e-4°);
+    - the ray and raster intersections within 0.1 px of each other on screen;
+    - the ray-cone mip within 0.5 of the raster footprint;
+    - no self-hit for a ray spawned with `safeSpawnPoint`.
 
-#### D1 · Bake
+    Two kinds of disagreement do not count as failures. When the pixel center lies within √2 · `subpixelSnap` of either triangle's edge, it is an edge mismatch: the rasterizer snaps vertices and rays do not. When another triangle lies within 1e-4 of the hit distance, it is a depth tie: coplanar overlap.
+- **Checked (2026-11-13, RTX 5070):**
+  - Frames matched: cull check 214 of 214, motion test 318 of 318, guide capture 70 of 70. The guide capture ran with validation clean (core, sync, best practices + NVIDIA). Misses, id mismatches, empty-pixel hits, self-hits and mip outliers are all 0, and 0.05–0.17% of edge pixels disagree.
+  - The decode at the resolve's barycentrics reproduces the normal, geometric normal and material normal at 0.0000°.
+    - At the ray's own barycentrics they differ by up to 0.066° (normal) and 1.87° (material normal).
+    - The cause is float noise between the two intersections, crossing the sub-texel filter steps of steep normal maps.
+    - This is reported, not gated.
+  - Position within 0.056 px on screen, from the precision of the hardware hit barycentrics on large triangles; mip within 0.22 levels. The position error was first measured as a share of the hit distance (9.3e-5). E1's jitter pushed it past that gate on one frame without changing anything visible, so it moved to pixels (2026-11-14).
+  - Excluded from the id check:
+    - 7 pixel-frames (3 distinct pixels) in the cull check, 0.0001–0.0006 px from a triangle edge (the snap is 0.0028 px);
+    - 1 pixel in the motion test, two coplanar double-sided triangles 1.4e-6 apart at 3.1 m.
 
-- **Files:** `src/core/omm_baker.{hpp,cpp}` (new); links `ThirdParty::meshoptimizer` (already linked by `engine_core`)
-- **Baker:** meshoptimizer v1.3 `meshopt_opacityMapMeasure` → `meshopt_opacityMapRasterize` (per entry) → `meshopt_opacityMapCompact`. It writes the `VK_EXT_opacity_micromap` layout directly: micro-triangles in the spec's "bird" order, 1 bit (2-state) or 2 bits (4-state) each, and special indices `-1..-4` equal to `VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_TRANSPARENT_EXT … FULLY_UNKNOWN_OPAQUE_EXT`. No NVIDIA OMM SDK, no format conversion.
-- **Do:**
-  - Qualify: `AlphaMode::Mask` (cutoff = `alphaCutoff`) and `AlphaMode::Blend` (cutoff 0.5) with a base-color alpha texture. Anything else is opaque for rays.
-  - Bake at load time, per mesh primitive (cached models reuse it like their BLASes), disk cache keyed by (texture hash, primitive, cutoff). It runs before `flushGpuAssets`: material rows and index scratch are dropped after upload, and decoded pixels are freed after texture upload, so the loader keeps the base-color alpha (UNORM8, mip 0) of qualifying textures until the bake.
-  - `meshopt_opacityMapMeasure(levels, sources, ommIndices, indices, …, uv, texW, texH, maxLevel, targetEdge)`: `maxLevel` from §9 clamped to `opacityMicromap.maxOpacity4StateSubdivisionLevel`; `targetEdge > 0` makes the level adaptive to texel area. It also deduplicates triangles that share UVs.
-  - `meshopt_opacityMapRasterize(…, states = 4, …)`: 4-state keeps unknown regions classified; the instance flag collapses them to 2-state at trace time.
-  - **Cutoff:** meshopt rasterizes at a fixed 0.5 alpha cutoff. For `Mask` with another `alphaCutoff`, hand the baker a remapped alpha copy: piecewise linear, `[0, cutoff] → [0, 0.5]` and `[cutoff, 1] → [0.5, 1]`, so the threshold lands where raster `discard` puts it.
-  - UVs and texture must be in the orientation the shader samples (stored `uv0`/`uv1` against the uploaded image), or the micromap is mirrored relative to raster `discard`.
-  - Triangle order is index-buffer order (`indices[firstIndex..]`), which matches `CommittedPrimitiveIndex()`. Corner order matters (micromap data is corner-sensitive), so bake from the final index buffer after A4 reindexing.
-  - Keep `meshopt_optimizeMeshlet` at level 0 (it never rotates corners). `meshopt_optimizeMeshletLevel` ≥ 1 rotates triangle corners; meshlet triangles do not feed the BLAS, but never apply it to the index buffer.
-- **Done when:** the cache round-trips, and baker stats show > 70 % known micro-triangles on Sponza foliage.
+    Both are deterministic, not culling losses.
+  - Release bench without layers: frame 0.31 ms, in line with the ≈0.3 ms before C3; `Debug view` 0.040 ms (lit view, now in the ray command buffer).
+  - Regressions: motion test 13 of 13, cull check 16 of 16, normal checks 2 of 2, ctest 7 of 7.
+  - **Open:** the ray views were not compared by eye; the check above compares the same ids numerically.
 
-#### D2 · Build and attach
+#### C4 · PTLAS (M2, reopened 2026-11-14)
 
-- **Do:**
-  - Buffers with `eMicromapBuildInputReadOnlyEXT` / `eMicromapStorageEXT`. The input is meshopt's compacted data plus one `VkMicromapTriangleEXT { dataOffset = offsets[i], subdivisionLevel = levels[i], format = OPACITY_4_STATE }` per entry; the per-triangle index buffer is `ommIndices` (int32). `vkGetMicromapBuildSizesEXT` → `vkCmdBuildMicromapsEXT`, one `VkMicromapEXT` per mesh primitive, RAII-owned, built before C1 in the same command buffer.
-  - C1 geometry pNext: `VkAccelerationStructureTrianglesOpacityMicromapEXT { indexType, indexBuffer, indexStride, baseTriangle = 0, micromap }`. Geometry not `OPAQUE`.
-- **Done when:** validation is clean, and shadow rays through `AlphaBlendModeTest` foliage show cut-outs.
+PTLAS became required on 2026-11-14 (spec §10.3). Design: [ray_tracing_mega_geometry.md](./features/planned/ray_tracing_mega_geometry.md) §3.6, step RT9.
 
-#### D3 · Ray-query contract
+- **Device:** `VK_NV_partitioned_acceleration_structure` moves into the required set: device creation throws when it is missing, as for cluster AS. Sizes and limits from `HardwareCapabilities::partitionedAccelerationStructure` (`maxPartitionCount` bounds partitions plus global-partition instances, VUID-10535).
+- **One PTLAS, updated in place** (src = dst; VUID-10549 forbids overlap only when they differ, and the sample does the same). It replaces C2's per-slot TLAS and full build. One scratch buffer, 256-byte aligned. Frame N's update waits for frame N−1's last ray pass: the ray command buffer signals a graphics timeline value that the compute submit waits on.
+- **Ops from `rt_instances`:** after a layout change, a `WRITE_INSTANCE` for every ray-instance row (`instanceIndex` = row); otherwise one only for rows whose world matrix differs from the one the PTLAS holds, appended with one atomic per wave. The pass writes the op count, so the build is indirect with no readback, which also removes the `accelerationStructureIndirectBuild` limit. `GpuRayInstance` is unchanged.
+- **Partitions:** a uniform grid over the instances' world positions. ~~Moving entities go to the global partition and return after N still frames~~: measured slower on the 5070 and removed (as built below).
+- **OMM:** alpha-tested instances drop `FORCE_OPAQUE` and carry no opacity flag. Every ray sets the 2-state ray flag (`0x400`): add it to the built `traceVisibility` (F2) and `traceClosest` (C3) now, and G1's SER trace has it from the start. With no OMMs before M6, the images do not change.
+- **Done when:** `ENGINE_RT_CHECK` matches every frame of the cull check, the motion test and the guide capture (with unloads) as before; a still frame writes zero ops; validation clean (core, sync, best practices + NVIDIA); update and trace times recorded on the 5070 against C2's full-build numbers for Sponza and the 8 to 64 instance fields, including a case with moving entities.
+- **Must not:** write ops on the CPU, rebuild every instance on frames without a layout change, or keep a per-slot TLAS.
+- **As built** ([ray_tracing_mega_geometry.md](./features/planned/ray_tracing_mega_geometry.md) §3.6, RT9):
+  - `Device` requires `VK_NV_partitioned_acceleration_structure` and its `partitionedAccelerationStructure` feature. The optional-extension path is gone, and `maxPartitionCount` is logged (16,777,215 on the 5070).
+  - `RayTracingScene` owns one PTLAS (storage and scratch 256-byte aligned) and a state buffer with one 48-byte row per instance: the transform the PTLAS holds. Each frame slot owns its `GpuRayInstance` rows, a parallel `GpuRayInstanceBuild {blas, partition}` table (both CPU-written per layout), a write-instance list and a host-visible op entry with its op count.
+  - **Partitions:** a uniform XZ grid over the instances' world-space centers at layout time, with about 64 instances per cell (Sponza 2×2, the side-64 field 9×9). An instance keeps its cell until the next layout change. There is no global partition: the measured update was slower with it (Checked).
+  - **`rt_instances`:** a full build (layout change or new PTLAS) writes every row. Otherwise a row is written only when its world matrix differs from its state row, and the state row is updated with it. The write gets `instanceID` = primitive row, `instanceIndex` = row, mask `0xFF` and `FORCE_OPAQUE` (until D). Writes are appended to the op's `argCount` with one atomic per wave.
+  - **Build:** `vkCmdBuildPartitionedAccelerationStructuresNV` with the PTLAS's sized input (`PREFER_FAST_TRACE`). The source is 0 on a full build and the destination itself otherwise. The op list and its count are device addresses, so nothing is read back. The CPU resets the slot's op entry (`argCount` 0) after the slot's compute wait, so no transfer command is recorded. The written count is read back after the slot's wait, for the UI and the bench only.
+  - **Sync:** the ray command buffer signals `FrameSync::rayTimeline` = frame number. The compute submit for frame N waits for N−1 at `ACCELERATION_STRUCTURE_BUILD`, so the in-place update never runs while frame N−1 traces. Growing the PTLAS waits on the CPU for both timelines at the last submitted frame. A growth keeps headroom (instances doubled, other sizes monotonic) and forces a full build.
+  - **OMM 2-state ray flag:** `traceVisibility` uses `ACCEPT_FIRST_HIT | SKIP_PROCEDURAL | FORCE_OMM_2_STATE` (`0x604`), and `traceClosest` uses `SKIP_PROCEDURAL | FORCE_OMM_2_STATE` (`0x600`). Slang 2026.20 emits the flag without the `RayTracingOpacityMicromapKHR` capability, which spirv-val rejects, so `requireOmm2StateRayFlag()` in `raytracing.trace` declares it through `spirv_asm` (considerations C-C4-3).
+  - UI and bench show PTLAS instances, capacity, partitions and the last completed frame's written count.
+- **Checked (2026-11-14, RTX 5070, driver 621.1):**
+  - `ENGINE_RT_CHECK` matched every frame: motion test 318 of 318 (13 of 13 scenarios), cull check 294 of 294 (16 of 16 poses), guide capture 154 of 154 (model swaps and unloads, normal checks 2 of 2). `InstanceIndex()` returns the written `instanceIndex`: no id mismatches.
+  - Validation clean (core, sync, best practices + NVIDIA) on all three runners. GPU-AV on the guide capture reports no errors. spirv-val passes on every pass. ctest 7 of 7.
+  - A still frame writes 0 instances. A moving entity rewrites only its own instances each frame (103 for Sponza), and nothing once it stops. This was seen in a temporary per-frame log taken while the global partition still existed, when a stop cost one extra write to return home. Without the global partition, a stop needs no write.
+  - Bench, release build without layers. Moving cases used a temporary per-frame yaw on every entity, or on every 16th entity; it was removed afterwards. Times are PTLAS build on async compute, against C2's full build:
 
-- Ray-query passes need no pipeline flag for OMM.
-- Every ray query in the engine goes through one helper in `geometry.hit`:
-
-```slang
-// opaque or 2-state omm only: no candidates
-public bool traceVisibility(float3 origin, float3 dir, float tMax);
-public bool traceClosest(float3 origin, float3 dir, float tMax, out RayHit hit);
-```
-
-- In debug builds, count any candidate in `Proceed()` into a debug buffer and assert zero.
-- **Must not:** write candidate alpha-test loops, or premultiply alpha.
-
-### Phase E — G-buffer
-
-#### E1 · Raster G-buffer + DLSS guides
-
-- **Files:** `shaders/passes/mesh_raster.slang`, `shaders/passes/mesh_fragment.slang`, `shaders/postprocessing/gbuffer.slang`, `src/render/vk_renderer.cpp`, `src/scene/vk_camera.cpp`
-- **Do:**
-  - Render at DLSS render resolution (H1 optimal settings), 1× samples. MSAA is not used on this path.
-  - Projection is jittered by `jitterOffset` (Halton 2,3, phase count `8 · (displayRes / renderRes)²`). Motion is computed from **unjittered** current and previous clip positions (`prevViewProj`, `prevModelMatrix`).
-  - Mesh shader outputs world position, world normal, tangent, uv0, uv1, color, current and previous clip. World and previous world come from `GpuNodeInstance::worldMatrix` / `prevWorldMatrix` (already precomputed per frame); keep the corner swap for `kNodeFlagFlipWinding`.
-  - The G-buffer pass is the `RasterVariant::Lit` shader pair. The reserved `DebugView` lighting entries (albedo, normals, lighting only) become fullscreen views of these images, and the upscaling entries (DLSS input, motion vectors) views of the H1 inputs; mark them `isImplemented` as each lands.
-  - Fragment: `sampleMaterial` → `discard` when `opacity < cutoff` (Mask: `alphaCutoff`, Blend: 0.5) → flip `n` on back faces for double-sided → write:
-
-    | Image | Format | Content | Read by |
+    | Scene | Still (0 written) | Moving | C2 full build |
     |---|---|---|---|
-    | depth | D32F | hardware depth | RTXDI, NRC, DLSS (`InUseHWDepth`) |
-    | `normalRoughness` | RGBA16F | world shading N, **perceptual** roughness | RTXDI, NRC, DLSS (packed roughness) |
-    | `geoNormal` | RG16_SNORM | oct geometric normal | ray origin offset |
-    | `diffuseAo` | RGBA8 | `cDiff`, ao | RTXDI, NRC, DLSS diffuse albedo |
-    | `specularF0` | RGBA8 | `f0` | RTXDI, NRC |
-    | `specAlbedo` | RGBA8 | env-BRDF approx of `f0`, roughness, `NdotV` | DLSS specular albedo |
-    | `emissive` | R11G11B10F | emissive (unlit: baseColor) | `noisy_color` |
-    | `motion` | RG16F | render-res pixels, current → previous | DLSS, RTXDI temporal |
+    | Sponza (103) | 0.015–0.018 ms | 0.12 ms (103 written) | 0.101 ms |
+    | Field 8 (167) | 0.017 ms | — | 0.104 ms |
+    | Field 16 (359) | 0.017 ms | — | 0.119 ms |
+    | Field 64 (4199) | 0.016–0.019 ms | 0.12 ms (359 written), 0.18 ms (4199 written) | 0.150 ms |
 
-  - Two G-buffer sets, ping-ponged by frame parity. RTXDI temporal resampling reads the previous set.
-- **Done when:** debug views of every image are plausible on `MetalRoughSpheres`, and `AlphaBlendModeTest`, `TwoSidedPlane`, `UnlitTest` match the Khronos screenshots in kind.
+    The instance pass stays at 0.0008–0.0010 ms. Trace passes do not change between still and moving runs (ReSTIR DI initial 0.011–0.013 ms, `Debug view` 0.027 ms). The graphics total is 0.31–0.33 ms still and 0.31–0.36 ms moving.
+  - **A/B (single runs, ±5% noise):**
+    - Global partition holding every instance, moving entities parked there and returned after 16 still frames: 0.19 / 0.21 / 0.21 ms for the three moving cases. A global partition of 256 instances: 0.18 / 0.21 / 0.18 ms. Without it: 0.12 / 0.18 / 0.12 ms. The global partition was removed.
+    - Build flags: none or `PREFER_FAST_BUILD` gave no gain on moving frames, and `PREFER_FAST_BUILD` raised still frames to 0.09–0.14 ms.
+    - Grid of ~16 instances per cell: 0.11 / 0.16 / 0.16 ms. ~256 per cell: 0.13 / 0.18 / 0.12 ms. ~64 kept.
+  - Any non-empty update costs at least ~0.11 ms, so a scene where everything moves updates slower than C2's full build (considerations C-C4-4).
+  - **Open:** the 2060 Super, Bistro (M10, spec Q10), and the Nsight overlap capture inherited from C2.
+
+### Phase D — Alpha: raster bin + opacity micromaps (M6)
+
+Spec §8.2, §10.5. Planned 2026-11-20. Each step has its own spec under [m6/](./m6/README.md), which holds the scope, decisions, done-when and log of that step; this section only indexes them.
+
+| Step | Spec | Summary | Status |
+|---|---|---|---|
+| D1 | [d1_omm_bake.md](./m6/d1_omm_bake.md) | OMM SDK CPU bake per alpha primitive over its final cluster triangles, from the runtime texture's alpha (BC7 decoded with `bcdec`); `VK_EXT_opacity_micromap` kept | built 2026-11-20; Sponza bake 741 ms, chains at 0.19 known area (C-D1-2) |
+| D2 | [d2_micromap_clas.md](./m6/d2_micromap_clas.md) | `VkMicromapEXT` per baked primitive built before the CLAS, per-cluster OMM index ranges, alpha instances drop `FORCE_OPAQUE` | built 2026-11-20; address rule confirmed; Sponza micromaps 1.11 MiB, CLAS +0.64 MiB, load build +30–120 ms (C-D2-1) |
+| D3 | [d3_alpha_raster_bin.md](./m6/d3_alpha_raster_bin.md) | draw records routed to `AlphaTested`, a mesh variant with UV + material, `discard` fragment, one DGC state per bin | built 2026-11-20; Sponza alpha bin 0.015 ms, opaque bin not slower; RT check edge differences C-D3-1 |
+| D4 | [d4_ray_contract.md](./m6/d4_ray_contract.md) | zero-candidate debug counter, `pointOffset` / `minT` on measured need, alpha shots in the self-test runners | built 2026-11-20; 0 candidates in every Debug runner, `pointOffset` / `minT` not needed, RT check `alpha-edge` class, GI check 8 of 8 |
+
+### Phase E — Resolve and guides
+
+#### E1 · Vis-buffer resolve + guides — done (M1); AO, jitter and unlit specular done (2026-11-14), `lodBias` done with H1
+
+- **Files:** `shaders/passes/resolve.slang`, `src/render/vk_render_targets.cpp`, `src/render/vk_renderer.cpp`, `src/scene/vk_camera.cpp`
+- **As built:** one 8×8-tiled compute dispatch. Payload → `DrawContext` → `loadTriangleCorners` → `computeBarycentrics` (Olano–Greer, also at (+1, 0) and (0, +1) for gradients) → `buildSurface` → `sampleMaterial` → guides. Empty pixels (depth 0) write zero guides and the motion of a direction at infinity. Two guide sets by frame parity (`GpuTargets::current` / `previous`); RTXDI and ReSTIR temporal passes read `previous`.
+
+  | Image | Format | Content | Read by |
+  |---|---|---|---|
+  | depth | D32F reverse-Z | hardware depth | RTXDI, ReSTIR GI, DLSS (`InUseHWDepth`) |
+  | `NormalRoughness` | RGBA16F | world shading N, **perceptual** roughness | RTXDI, indirect, DLSS (packed roughness) |
+  | `GeoNormal` | RG16_SNORM | oct geometric normal | ray origin offset |
+  | `DiffuseAlbedo` | RGBA8 | `cDiff`, a = ao | RTXDI, indirect, DLSS diffuse albedo |
+  | `SpecularF0` | RGBA8 | `f0` × specular weight, a = specular weight (0: unlit) | RTXDI, indirect |
+  | `SpecAlbedo` | RGBA8 | `envBrdfApprox(f0, NdotV, roughness)` | DLSS specular albedo |
+  | `Emissive` | B10G11R11 | emissive (unlit: baseColor) | combine |
+  | `Motion` | RGBA16F | render-res pixels, current → previous, no jitter; z = view depth there − here (F2) | DLSS, RTXDI / ReSTIR GI temporal |
+  | `Position` | RGBA32F | world position, w = view depth, 0 on empty pixels (F2) | RTXDI surfaces and ray origins, both frames |
+
+- **Open:**
+  - ~~**AO into `DiffuseAlbedo.a`** (M3, needed by G2). DLSS reads only rgb.~~ Done 2026-11-14: `ao = lerp(1, R, strength)`, with an `Ambient occlusion` debug view that the guide capture writes for every shot.
+  - ~~**Jitter** (M3, spec §12.2): Halton(2,3), phase count `8 · (display / render)²`, applied through `jitterClip` in the raster and the resolve's pixel → NDC mapping; motion stays unjittered; culling uses the unjittered matrix and the exact pixel tests widen by the jitter amplitude.~~ Built 2026-11-14, off by default:
+    - `Camera` writes `jitterOffset` (NDC) from Halton(2,3), starting the cycle at index 1. There are `8 · display area / render area` phases, 8 today.
+    - Primary rays subtract the jitter (C3).
+    - The cull views widen `subpixelSnap` by this frame's jitter in pixels, since `cullViewProj` is unjittered; the per-triangle test already reads jittered clip positions.
+    - On by default since H1, which resolves it. `ENGINE_JITTER=0` or the Camera panel's `Jitter` checkbox turns it off. The motion test and the guide capture default to off, since they compare frames pixel by pixel.
+  - ~~**`lodBias`** = `log2(render / display)` (B1).~~ Done with H1: `Camera::updateProjection` writes `GpuCameraData.lodBias` (the former `pad0`) from the render and swapchain widths, −0.585 at Quality, and the resolve passes it to `sampleMaterial`.
+  - ~~`DebugView::LightingOnly`~~ done with F3 (`directRadiance` + emissive). ~~`DlssInput`~~ done with H1: it shows `noisyColor`.
+  - **Motion vectors:** [motion_vectors.md](./features/done/motion_vectors.md): history bugs B1–B4, the history-reset flag, and a reprojection debug view that proves the vectors (MV1–MV5).
+  - Spec §2.3 timings deferred (2026-11-08); take them on a release build with validation off (vulkan-dev skill §6.1).
+  - M7 splits the resolve into per-material-bin shaders (spec §9.1–9.2); the per-pixel body stays this one.
+- **Unlit specular (done 2026-11-14, before E2/F1):** unlit surfaces reached the guides with `f0` 0.04 and roughness 1, so a light loop would add a specular term that `KHR_materials_unlit` forbids. `f0` 0 alone is not enough, since Schlick's grazing term remains.
+  - **As built:** `SampledMaterial.specularWeight` scales the whole specular lobe, Fresnel included: 1, or 0 for unlit. It is the role `KHR_materials_specular`'s `specular` factor would take.
+  - The resolve writes it to `SpecularF0.a` and multiplies `f0` and `SpecAlbedo` by it, so unlit surfaces read `f0` 0 and DLSS specular albedo 0.
+  - F2's `RAB_GetMaterial` and the path code must skip the specular lobe where the weight is 0. `evalBrdf` takes no weight yet; it gets one when the first light loop reads guides.
+- **Done when:** ~~`MetalRoughSpheres`, `TwoSidedPlane` and `UnlitTest` guides match the Khronos screenshots in kind~~: done 2026-11-13 by the scripted guide capture. `ENGINE_GUIDE_CAPTURE=1` loads each sample alone, frames it and writes every guide view as a PNG under `logs/guides` (`src/core/engine_guide_capture.*`, `Renderer::requestDisplayCapture`).
+  - `MetalRoughSpheres`: the metal row (top) has zero `cDiff` and a colored `f0`; the dielectric row has `f0` 0.04; roughness rises from Smooth (left) to Rough (right), as the labels say. Sphere normals point +X right, +Y up and +Z at the center.
+  - `TwoSidedPlane`: both sides draw the same albedo and roughness. The shading and geometric normals read +Y from above and −Y from below.
+  - `UnlitTest`: diffuse albedo 0; emissive uniform at sRGB (255, 128, 0) and (0, 128, 255). The README says `#FF7F00` / `#007FFF`, but the factor 0.2176 is 0.5 under gamma 2.2, so 128 is its exact sRGB encoding. On scattered pixels a 1.0 channel reads one storage step low (254 or 253): the interpolated `surface.color` sums to 1 − ε, and the B10G11R11 store rounds toward zero. This is storage precision, not shading.
+
+  ~~Motion is zero for a static scene and consistent under rotation~~: done 2026-11-13 by the scripted motion test ([motion_vectors.md](./features/done/motion_vectors.md) §5.1).
+- **Checked (2026-11-14, RTX 5070):**
+  - **AO and unlit:** the `Ambient occlusion` view shows `TextureTransformMultiTest`'s occlusion row (checkmarks in UV 0, UV 1 and Sample), and 1 elsewhere. `f0` is black on `UnlitTest` and on that model's Unlit row.
+  - **Culling with jitter on:** `ENGINE_CULL_CHECK` 16 of 16 bit-identical. Its unculled captures now come a whole number of jitter cycles after the culled ones, so both sit on the same phase. Without the widening the 16 poses still pass, so Sponza does not exercise it; the widening is the spec's conservative rule.
+  - **Rays with jitter on:** `ENGINE_RT_CHECK` 294 of 294 (cull check) and 318 of 318 (motion test). With the jitter subtraction removed from the primary rays, 0 of 32 frames pass, which shows the jitter is real.
+  - **Motion test with jitter on:** 9 of 13 is expected. The still-scene scenarios (static, teleport, FOV change, resize) also require identical albedo frame to frame, which jitter changes by design; their motion stays 2.2e-5 px. Camera-motion errors are ≤ 0.03 px, and entity reprojection passes. Run the motion test without `ENGINE_JITTER`; it passes 13 of 13.
+  - Validation clean (core, sync, best practices + NVIDIA) on the guide capture with the ray check, and on the cull check with the ray check and jitter. ctest 7 of 7. Resolve 0.130 ms (0.142 ms before, within noise).
 - **Must not:** write GGX `α` as roughness, jitter without unjittered motion, or sRGB-encode guides.
 
-#### E2 · Lights follow their entity
+#### E2 · GPU light buffer — punctual built (2026-11-14), emissive triangles M7
 
-- **Already done:** `LightStore::uploaded` keeps a CPU mirror of the per-entity `GpuLight` rows (model-space position/direction + `instanceIndex`), and unload rewrites `instanceIndex`. Shaders place them with `loadWorldLight`.
-- **Do:** each frame the CPU transforms the mirror rows by their entity's model matrix into the RTXDI light buffer (F2), normalizing the direction and keeping photometric values. `GpuLight` stays the model-space layout.
-- **Done when:** spinning `LightsPunctualLamp` moves its highlight with the mesh.
+- **Already done:** per-entity `GpuLight` rows in model space, placed by `loadWorldLight`.
+- **Do (M3):** a compute pass transforms the punctual rows by their entity's world matrix into the RTXDI light buffer (F2), normalizing the direction and keeping photometric values. Lights move with their entity with no CPU loop.
+- **Do (M7):** emissive-triangle lights, built on the GPU at load from primitives with a non-zero emissive factor, appended to the local-light range.
+- **Done when:** spinning `LightsPunctualLamp` moves its highlight with the mesh; Bistro emissives light their surroundings (M7).
+- **As built (punctual):**
+  - **Pass:** `passes/light_world.slang` runs one thread per light. It writes `toWorldLight(root, lights[i])` into `GpuFrameRoot.worldLights`, the `WorldLights` buffer of the frame slot (`src/render/vk_world_lights.*`).
+  - **Queue:** it is recorded on the async compute queue before the TLAS build. Readers wait for the compute timeline, as rays do (feature spec §3.5), and the CPU writes nothing per light.
+  - **Buffer:** device-local, one per slot, grown to the next power of two after the slot's fence.
+  - **Order:** `AssetBuffers::uploadLights` keeps the model-space rows point and spot first, then directional, with a stable partition on load and unload only. `GpuFrameRoot.localLightCount` (the former `pad0`) holds the split, which gives RTXDI's local and infinite regions with the identity `RAB_TranslateLightIndex`. The root grows to 184 B.
+  - **Debug view:** `Unshadowed lights` (Lighting) sums `evalBrdf · evalLight · NdotL` over every world light on the guides, the way F2's surface bridge will read them. Unlit surfaces take no light. It is a check of E2 and the guides, not the lighting.
+- **Checked (2026-11-14, RTX 5070):**
+  - **Guide capture:** it adds `LightsPunctualLamp` (5 point lights) and `DirectionalLight` (1 lux sun) with the `Unshadowed lights` view.
+    - The lamp is lit from inside its shade, as in the Khronos screenshot. The shade saturates without exposure or tonemapping.
+    - The sun lights the spheres from the camera side (its node has identity rotation, so the light shines along −Z), and the highlights keep the light's hue, as the asset's README asks.
+  - **Spin:** a temporary run yawed the lamp entity 90° and rotated the camera by the same 90° about the origin.
+    - The `Unshadowed lights` capture matched the unrotated one: 11 of 58,206 lit pixels differ by more than 8/255 (max 24/255), against 402 albedo pixels at most 2/255 from raster noise.
+    - With the entity matrix left out of the light pass, 44,299 pixels differ (max 255). So the highlight moves with the mesh.
+  - Validation clean (core, sync, best practices + NVIDIA) on the guide capture with `ENGINE_RT_CHECK`. Motion test 13 of 13, cull check 16 of 16, ray check every frame, ctest 7 of 7.
+  - Sponza has no lights, so the bench skips the dispatch.
 
-### Phase F — RTXDI
+#### E3 · Engine sun — built (2026-11-14)
 
-SDK: `NVIDIA-RTX/RTXDI-Library` (host C++ + HLSL headers), pinned tag via `ThirdParty/CMakeLists.txt`. Required; a missing SDK is a configure error.
+- **Why:** M3's done-when names "Sponza + sun", and G3 and G6 need a sunlit interior, but the glTF samples in the repo (`models/Sponza`, `gltf/2.0/Sponza`) ship no `KHR_lights_punctual`. The §5 note allowed a debug directional light; no step owned it.
+- **As built:**
+  - `WorldLights::Sun` (enabled, azimuth from +X toward +Z, elevation, illuminance in lux, color) adds one directional row after the asset's rows, so it falls in RTXDI's infinite region with no reordering. `passes/light_world.slang` writes it from `LightWorldPushData` (40 B): thread `assetLightCount` builds the sun row, the others transform their model rows as before.
+  - `WorldLights::lightCount()` and `localLightCount()` are the one source of the world light counts: `GpuFrameRoot.lightCount` and `localLightCount` (through `FrameRootInputs`), RTXDI's light regions (`RtxdiContext` reads `WorldLights`, not `AssetBuffers`), and `Renderer::isDlssPresented()`.
+  - A change of the world light count (load, unload, sun toggle) resets history, since reservoirs hold light indices.
+  - On by default: az 20°, el 65°, 10 lux, white. The courtyard runs along X and is about 11 units tall, so a sun across it is blocked by the opposite wing below ~55°. 10 lux keeps the RGBA16F `noisyColor` far from its limit (C-H2-1); auto exposure makes the scale irrelevant.
+  - The `Sun` panel sets every field and restores the defaults. The guide capture turns the sun off, so the samples keep their own lights.
+- **Checked (RTX 5070, driver 621.01):**
+  - `Shadowed lights` on a courtyard view: the floor, the planters' and columns' shadows and the upper arches are lit, the curtains facing ±Z are not. A sun straight down lights the courtyard and none of the gallery under the arcade roof (a shadow ray tMax of 0.5 lit 32% of the gallery view, 5.0 none: the arcade ceiling is 4–5 units up).
+  - The startup camera sits in the +Z gallery behind the curtains. No sun direction lights more than 0.6% of that view directly (sweep over 18 directions); it waits for M4's indirect light (considerations C-E3-1).
+  - Motion test 13 of 13, cull check 16 of 16, guide capture 2 of 2, ray check every frame; ctest 7 of 7. Validation over the default scene (bench) and the motion test with jitter shows only NGX's messages (C-H1-2).
 
-#### F1 · Host context
+### Phase F — RTXDI ReSTIR DI (M3; emissive + `Power_RIS` in M7)
 
-- `rtxdi::ReSTIRDIContext` with `ReSTIRDIStaticParameters { renderWidth, renderHeight, CheckerboardMode::Off }`. `SetFrameIndex` each frame.
-- Local light sampling `Uniform`, resampling `FusedSpatiotemporal` (§2 #12).
-- Buffers: DI reservoirs (`RTXDI_PackedDIReservoir`, sized by the context), neighbor offsets (`rtxdi::FillNeighborOffsetBuffer` once), one host-visible constants buffer per frame slot (`RTXDI_LightBufferParameters`, `RTXDI_RuntimeParameters`, `ReSTIRDI_Parameters` from the context).
+SDK: `NVIDIA-RTX/RTXDI-Library` (host C++ + HLSL headers), pinned in `ThirdParty/CMakeLists.txt`. Required.
 
-#### F2 · Light buffer + bridge
+#### F1 · Host context — built (2026-11-14)
 
-- **Light buffer** (CPU, per frame slot): local lights (point, spot) first, then infinite (directional), stable order so `RAB_TranslateLightIndex` is the identity.
+- `rtxdi::ReSTIRDIContext` with `ReSTIRDIStaticParameters { renderWidth, renderHeight, CheckerboardMode::Off }`. `SetFrameIndex` each frame; recreate on resize with `RenderTargets::recreate`.
+- Local light sampling `Uniform` until M7; since M7 F1 `ReGIR_RIS` over `Power_RIS` tiles (presample passes + PDF texture), with the host context an `rtxdi::ImportanceSamplingContext`. Resampling `TemporalAndSpatial` (§2 #12) since the RTXDI 3.2 update (2026-11-15, [rtxdi_3_2_update.md](./features/done/rtxdi_3_2_update.md)); F1–F3 below describe the 3.1 build, with `FusedSpatiotemporal`.
+- Buffers: DI reservoirs (`RTXDI_PackedDIReservoir`, sized by the context), neighbor offsets (`rtxdi::FillNeighborOffsetBuffer` once), one host-visible constants block per frame slot reached through `GpuFrameRoot.rtxdiConstants`.
+- **As built:** `RtxdiContext` (`src/render/vk_rtxdi.*`), owned by `Renderer`.
+  - **Context:** created in `recreate(renderExtent)`, which `Renderer::rebuildSwapchainResources` calls after `RenderTargets::recreate` with the device idle. It is configured with `FusedSpatiotemporal` (the library default is `TemporalAndSpatial`) and `Uniform` local light sampling; every other parameter keeps the library default. `prepareFrame(slot, frameNumber)` runs after the slot's fence: `SetFrameIndex`, then the slot's constants.
+  - **Constants:** `GpuRtxdiConstants` (352 B, `vk_rtxdi.hpp`) holds the ten RTXDI parameter blocks in their own field order (runtime, light buffer, reservoir buffer, buffer indices, initial sampling, temporal, boiling filter, spatial, spatiotemporal, shading), then the `reservoirs` (@ 336) and `neighborOffsets` addresses. The blocks are 16-byte multiples of `uint32` and `float`, so the scalar layout matches. Its Slang mirror (`lighting/rtxdi_constants.slang`) and layout-test entry came with F2. RIS segment parameters wait for `Power_RIS` (M7).
+  - **Light regions:** local `{0, localLightCount}`, infinite `{localLightCount, lightCount − localLightCount}`, no environment light. They index `worldLights` (E2) with the identity `RAB_TranslateLightIndex`.
+  - **Reservoirs:** one device-local buffer of `c_NumReSTIRDIReservoirBuffers` (3) × `reservoirArrayPitch` × 24 B, shared by both frame slots. The frames run in queue order, and the fused mode writes buffer `(last + 1) % 3` while reading `last`, so frame N+1 writes the buffer frame N−1 read. F2 needs the reservoir barriers between frames, not a copy per slot. Contents are undefined after a resize; resize arrives as a camera cut (`HistoryReset`).
+  - **Neighbor offsets:** 8192 `float2`, converted once from the library's RG8_SNORM pairs (value / 127) into a host-visible buffer, since the bridge reads them through BDA instead of a typed buffer.
+  - **Log:** each recreate logs the size, for example `ReSTIR DI 1280x720: 3 reservoir buffers of 921600 (63.3 MiB)`.
+- **Checked (2026-11-14, RTX 5070):**
+  - The reservoir pitch matches `ceil(w/16) · 256 · ceil(h/16)` at 1280×720 and 1100×620 (motion test resize).
+  - A temporary log of the first frames showed `SetFrameIndex` rotating the fused indices: initial-sampling output 2, 0, 1, …, with the temporal input always the previous frame's output, and a new `uniformRandomNumber` each frame.
+  - On the guide capture, `LightsPunctualLamp` gives 5 local and 0 infinite lights; `DirectionalLight` gives 0 local and 1 infinite.
+  - Validation clean (core, sync, best practices + NVIDIA) on the guide capture with `ENGINE_RT_CHECK` and on the motion test, which resizes. Motion test 13 of 13, cull check 16 of 16, ray check 130 of 130 frames, guide normal checks 2 of 2, ctest 7 of 7.
+  - No shader reads the constants yet; the per-frame cost is one 352 B write.
+
+#### F2 · Light buffer + bridge — built (2026-11-14)
+
+- **Light buffer** (GPU-written, E2): local lights (point, spot; emissive triangles from M7) first, then infinite (directional), in stable order so `RAB_TranslateLightIndex` is the identity. **As built:** `GpuFrameRoot.worldLights` with `lightCount` rows, of which the first `localLightCount` are local. Emissive triangles will need their own range after these rows, or a recount.
 - **`lighting/rtxdi_bridge.slang`** defines the RTXDI resource macros against heap slots and implements the `RAB_*` set:
 
   | Group | Functions | Backed by |
   |---|---|---|
-  | surface | `RAB_Surface`, `RAB_GetGBufferSurface`, `RAB_IsSurfaceValid`, `RAB_GetSurfaceWorldPos`, `RAB_GetSurfaceNormal`, `RAB_GetSurfaceLinearDepth`, `RAB_GetMaterial`, `RAB_AreMaterialsSimilar` | E1 G-buffer (current/previous set) |
+  | surface | `RAB_Surface`, `RAB_GetGBufferSurface`, `RAB_IsSurfaceValid`, `RAB_GetSurfaceWorldPos`, `RAB_GetSurfaceNormal`, `RAB_GetSurfaceLinearDepth`, `RAB_GetMaterial`, `RAB_AreMaterialsSimilar` | E1 guides + depth, current/previous set; world position reconstructed from depth and `invViewProj` |
   | BRDF | `RAB_SurfaceEvaluateBrdfPdf`, `RAB_SurfaceImportanceSampleBrdf` | `pdfBrdf`, `sampleBrdf` |
-  | lights | `RAB_LightInfo`, `RAB_LoadLightInfo`, `RAB_StoreCompactLightInfo`, `RAB_SamplePolymorphicLight`, `RAB_LightSample`, `RAB_IsAnalyticLightSample`, `RAB_LightSampleSolidAnglePdf`, `RAB_EvaluateLocalLightSourcePdf`, `RAB_TranslateLightIndex` | `evalLight` |
+  | lights | `RAB_LightInfo`, `RAB_LoadLightInfo`, `RAB_StoreCompactLightInfo`, `RAB_SamplePolymorphicLight`, `RAB_LightSample`, `RAB_IsAnalyticLightSample`, `RAB_LightSampleSolidAnglePdf`, `RAB_EvaluateLocalLightSourcePdf`, `RAB_TranslateLightIndex` | `evalLight`; triangle lights from M7 |
   | target pdf | `RAB_GetLightSampleTargetPdfForSurface` | `luminance(evalBrdf · L_i · NdotL)` |
   | visibility | `RAB_GetConservativeVisibility`, `RAB_GetTemporalConservativeVisibility` | `traceVisibility` |
 
   The bridge adds no BRDF or light math of its own. Implement exactly the `RAB_*` set the pinned SDK version requires.
 
-#### F3 · Passes
+- **As built:**
+  - **Previous-frame surfaces.** The plan assumed depth gives last frame's surface, but the engine keeps one depth buffer, and the camera had no previous position. F2 adds three things:
+    - a `Position` guide (RGBA32F: world position, w = view depth) in both guide sets, written by the resolve from its barycentric position;
+    - `Motion.z` = previous view depth − current view depth (clip w), RTXDI's expected-depth offset; `Motion` becomes RGBA16F;
+    - `GpuCameraData.prevCameraPos` in the unused `cameraParams` slot (size unchanged), equal to `cameraPos` on a cut like `prevViewProj`.
+
+    The position guide was chosen over a depth copy plus previous inverse matrices. It gives ray origins the resolve's exact positions, with no reconstruction or jitter terms. It costs 16 B per pixel per set: ≈0.004 ms of resolve time at 1280×720 on the 5070 (0.1455 ms mean with it, 0.1416 ms without, three alternating rounds), and 29.5 MB for both sets.
+  - **`lighting/rtxdi_bridge.slang`** (textual, before any `Rtxdi/DI` header):
+    - `rtxdiBridgeInit(root)` fills a static per-thread state: guide sets, render size, both camera positions, TLAS, world lights, reservoir and neighbor-offset addresses, local light count.
+    - `loadRtxdiConstants(root)` returns the F1 block.
+    - `RTXDI_LIGHT_RESERVOIR_BUFFER` and `RTXDI_NEIGHBOR_OFFSETS_BUFFER` are `bdaPtr` expressions.
+    - `RTXDI_ENABLE_PRESAMPLING` is 0 until M7.
+  - **RAB set:** exactly what RTXDI 3.1's DI headers reference with presampling off.
+    - Relative to the table above, it drops `RAB_StoreCompactLightInfo` (presampling only).
+    - It adds `RAB_EmptySurface`, `RAB_EmptyLightInfo`, `RAB_EmptyLightSample`, `RAB_ClampSamplePositionIntoView`, `RAB_GetLightDirDistance`, `RAB_TraceRayForLocalLight`, `RAB_GetEnvironmentMapRandXYFromDir` and `RAB_EvaluateEnvironmentMapSamplingPdf`.
+    - **Surface:** one guide-set pixel. Shading normal, geometric normal (oct), `cDiff`, `f0`, roughness and the view direction from that frame's camera. `isLit` = specular weight > 0: unlit surfaces have target pdf 0.
+    - **Material similarity:** the RTXDI sample's thresholds (roughness 0.5 relative, `f0` and albedo luminance 0.25).
+    - **Lights:** `RAB_LightInfo` is `GpuLight` (E2's world row). `RAB_LightSample` holds `evalLight`'s direction, distance and radiance for the surface it was sampled for; RTXDI always scores a sample against that same surface. Punctual lights are analytic (`RAB_IsAnalyticLightSample` true, solid-angle pdf 0), so RTXDI skips light/BRDF MIS for them.
+    - **Shading:** `shadeLightSample(surface, sample)` = `evalBrdf · L_i · NdotL`; the target pdf is its luminance, and F3 shades with the same function.
+    - **Visibility:** `traceVisibility` (D4 contract) from `rasterRayOrigin`. That is the spec's `offsetRay` reference along the geometric normal on the ray's side, scaled by `max(|p|, viewDepth) / 65536`. Raster surfaces have no traced triangle, so `safeSpawnPoint` does not apply. The temporal variant traces from last frame's surface through this frame's TLAS.
+  - **Previous-frame light rows (2026-11-15, considerations C-F2-1):** `GpuFrameRoot.prevWorldLights` is the previous frame slot's `WorldLights` buffer, 0 on a history reset; `RAB_LoadLightInfo(i, true)` reads it, or this frame's row when it is 0. A light set change resets history, so both frames share their rows. Sync: the next frame's light pass waits on the ray timeline at the compute stage as well, and growing a slot's buffer waits for the last submitted ray passes. On `LightsPunctualLamp` (static lights) the convergence check reads the same numbers with and without it, while `rtxdi_temporal.spv` differs.
+  - **Not built (listed in the bridge header):**
+    - presampling (M7);
+    - emissive triangles (M7): BRDF rays never name a light, and the local source pdf is uniform;
+    - environment light: `lightPresent` stays 0.
+  - **Constants mirror:** `lighting/rtxdi_constants.slang`, textual because RTXDI's parameter structs come from its C header. `layout_test` loads it as its own module through RTXDI's include path and checks every field against `GpuRtxdiConstants`.
+  - **Warnings:** RTXDI's HLSL converts `uint` to `bool` implicitly (E30081). Units that include the bridge compile with `RTXDI_SLANG_FLAGS` (`-warnings-disable 30081`, a new `FLAGS` argument of `engine_add_slang_pass`). `#pragma warning` cannot scope it: Slang 2026.20 ignores it once a unit imports a module.
+  - **Debug view:** `Shadowed lights` (Lighting) sums `shadeLightSample` × `RAB_GetConservativeVisibility` over every world light through the bridge. It is the noise-free punctual reference that F3's ReSTIR output must converge to. The guide capture writes it for every shot (9 views).
+- **Checked (2026-11-14, RTX 5070):**
+  - **RAB completeness:** a scratch unit included the bridge with `InitialSampling`, `SpatioTemporalResampling` and `ReservoirStorage`, and called `RTXDI_SampleLightsForSurface`, `RTXDI_DISpatioTemporalResampling` and `RTXDI_StoreDIReservoir`. It compiles with the engine's flags and passes `spirv-val`.
+  - **Shading:** with visibility forced on, `Shadowed lights` reproduced E2's `Unshadowed lights`.
+    - Identical on `DirectionalLight`, `UnlitTest` and `TextureTransformMultiTest`.
+    - On the lamp, 20 of 58,206 pixels differ by 1/255, because the bridge's view direction comes from the position guide instead of reconstructed depth.
+  - **Temporal surfaces:** a temporary motion-check counter applied RTXDI's own test (`RTXDI_IsValidNeighbor`, normal 0.5, depth 0.1) to the bridge's previous surface at `round(pixel + motion)`.
+    - Static camera: 0 rejects. Camera and entity motion: 0.26–0.80% rejects per frame, the disocclusion and silhouette level.
+    - Depth off by more than 1%: 0.28–0.63% with `motion.z`. With `motion.z` zeroed, 39% under camera translation and 15% under mirrored entity rotation.
+  - **Ray origins:** a temporary ray check spawned its hemisphere ray from the bridge surface and `rasterRayOrigin` instead of `safeSpawnPoint`.
+    - 0 self-hits over 227.5 M rays (cull check), 212.9 M (motion test) and 13.1 M (guide capture).
+    - Without the offset, about 45% of interior pixels hit their own triangle.
+  - **Shadows:**
+    - On `LightsPunctualLamp`, the shade and bulb geometry shadow the stand and base.
+    - `DirectionalLight` is black, and that is correct. Its spheres are wound inside out: all 10,600 triangles and 5,374 normals face inward, on single-sided materials. The raster therefore shows the inside of each far hemisphere, which the near hemisphere shadows from the sun. It cannot serve as an acne test.
+  - Validation clean (core, sync, best practices + NVIDIA) on the guide capture with `ENGINE_RT_CHECK` and on the motion test.
+  - Regressions: motion test 13 of 13, cull check 16 of 16, ray check every frame (294, 318 and 142 frames), guide normal checks 2 of 2, ctest 7 of 7 (the layout test now includes `GpuRtxdiConstants`).
+
+#### F3 · Passes — built (2026-11-14), split for RTXDI 3.2 (2026-11-15)
+
+Since the RTXDI 3.2 update the fused `rtxdi_shade` below is three passes: `rtxdi_initial`, `rtxdi_temporal` (`RTXDI_DITemporalResampling` + boiling filter) and `rtxdi_shade` (`RTXDI_DISpatialResampling` + final visibility + shading). The configuration, the convergence numbers and the guide capture's permanent convergence check are in [rtxdi_3_2_update.md](./features/done/rtxdi_3_2_update.md); the text below records the 3.1 build.
 
 | Pass | Calls |
 |---|---|
 | `rtxdi_initial` CS | `RTXDI_SampleLocalLights` + `RTXDI_SampleInfiniteLights` + `RTXDI_SampleBrdf` → `RTXDI_CombineDIReservoirs` → `RTXDI_StoreDIReservoir` |
 | `rtxdi_shade` CS | `RTXDI_DISpatioTemporalResampling` → final `traceVisibility` → `evalBrdf · L_i · NdotL · RTXDI_GetDIReservoirInvPdf` → `RTXDI_StoreDIReservoir` |
 
-Output: `directRadiance` (RGBA16F, linear HDR, render res).
+Output: `directRadiance` (RGBA16F, linear HDR, render res), a new `GpuTargets` entry.
 
-- **Done when:** on `LightsPunctualLamp`, resampling mode `None` with high initial sample counts (the SDK's own unbiased configuration, used as ground truth) matches `FusedSpatiotemporal` with default counts within noise, and the latter is temporally stable.
+- **Done when:** on `LightsPunctualLamp`, resampling mode `None` with high initial sample counts (the SDK's unbiased configuration, used as ground truth) matches `FusedSpatiotemporal` with default counts within noise, and the latter is temporally stable.
+- **As built:**
+  - **Passes** (`passes/rtxdi_initial.slang`, `passes/rtxdi_shade.slang`, 8×8 tiles) run first in the ray command buffer, after the TLAS wait and before the debug view (`Renderer::recordDirectLight`). A memory barrier precedes each: the first orders the resolve's guide writes and last frame's reservoir writes, the second the initial reservoirs.
+    - `rtxdi_initial` calls `RTXDI_SampleLightsForSurface`, the library's composition of the local, infinite and BRDF samplers and their combine. It then traces one `RAB_GetConservativeVisibility` ray for the chosen sample (`enableInitialVisibility`): an occluded sample is dropped and its M kept. Every pixel stores its reservoir, empty pixels included.
+    - `rtxdi_shade` loads this pixel's initial reservoir and runs `RTXDI_DISpatioTemporalResampling` against last frame's buffer with `Motion.xyz`, then the boiling filter. The filter synchronizes the group, so no thread returns before it.
+    - It then evaluates the chosen light again at this surface (resampling may have taken a neighbor's), traces one final visibility ray and writes `shadeLightSample · W`. The reservoir is stored for the next frame.
+    - A history reset (cut, resize, load) and the reference configuration shade the initial reservoir instead.
+    - With no light loaded, `rtxdi_initial` is skipped and `rtxdi_shade` only writes zeros (a uniform early-out). A transfer clear drew `BestPractices-AMD-ClearAttachment-ClearImage-color`. Lights arrive only with a load, which resets history, so the skipped reservoirs are never reused.
+  - **`directRadiance`:** RGBA16F in `RenderTargets`, `eGeneral`, reached through `GpuTargets.directRadianceStorage` / `directRadianceSampled` (`GpuTargets` 168 B). It holds no emissive term: that is the combine's (G6).
+  - **Debug view:** `Lighting only` shows `directRadiance` + the emissive guide, the lighting output until G6. The guide capture writes it for every shot (10 views, 120 PNGs).
+  - **Reservoir view (2026-11-15):** `RTXDI reservoirs` (Lighting) shows the reservoir `rtxdi_shade` stored: hue by light index, brightness by M against `maxHistoryLength` (spatial reuse can saturate it), black where no light was sampled. The guide capture writes it as an 11th view (132 PNGs). The extra view shifts the frame index at the convergence shot, so its numbers moved to bias +0.034%, tile p90 2.14%, per-frame 4.80%, frame-to-frame 1.50%.
+  - **Configuration** (`RtxdiContext`). Each change from the library defaults was measured on `LightsPunctualLamp`:
+    - **Pairwise MIS** instead of `Basic` bias correction. RTXDI 3.1's fused `Basic` path skips naive neighbors (`discountNaiveSamples`, M ≤ 2) after it has already marked them for its normalization, the temporal neighbor included. A skipped temporal reservoir is not merged, so its M stays at 1 and it is skipped again the next frame. The result was 35% darker than the reference. `Basic` without the discount is unbiased but flickers twice as much as Pairwise.
+    - **Permutation sampling off.** It raised the frame-to-frame change from 0.8% to 20.5% of the signal on a static camera. It exists to decorrelate frames for denoisers, so H1 revisits it with DLSS-RR. RTXDI 3.1's `SetFrameIndex` rehashes only the temporal pass's `uniformRandomNumber`, so turning it on also needs `SetSpatioTemporalResamplingParameters` every frame.
+    - **`numBrdfSamples` 0** until emissive triangles (M7). No BRDF ray can find a light before then, so each one was a wasted ray per pixel.
+    - **`reuseFinalVisibility` off:** one final visibility ray per pixel (spec §11.2).
+    - Every other parameter keeps the library default: 8 local and 1 infinite candidates, history 20, boiling filter 0.2, 1 spatial sample, 8 on disocclusion.
+    - Superseded on 2026-11-15: the defaults are the RTXDI sample's `Medium` preset, and the measured configuration lives on as `RtxdiContext::convergedSettings`, which the convergence check holds ([rtxdi_3_2_update.md](./features/done/rtxdi_3_2_update.md) §3.3, §6.4; considerations C-R32-1).
+  - **Reference** (ground truth): resampling `None` with 32 local and 8 infinite candidates. Select it with `ENGINE_RTXDI_REFERENCE=1` or the `ReSTIR DI reference` checkbox under `Lighting only`.
+  - **Constants:** `GpuRtxdiConstants` gains `isFusedResampling` and `reservoirCount` (360 B).
+  - **Bounds-checked reads in the bridge.** RTXDI reads its buffers as structured buffers under robust access, where out-of-range reads return zeros.
+    - The fused pairwise path loads the reservoir at the back-projected pixel even when no temporal surface was found there, off screen included.
+    - It also loads the light of an empty result: light 0, even when no lights are loaded.
+    - Through BDA those reads lost the device. The reservoir buffer is now a bounds-checked `__subscript` accessor (zeros out of range, stores dropped), and `RAB_LoadLightInfo` returns the empty light past `lightCount`.
+- **Checked (2026-11-14, RTX 5070):**
+  - **Convergence.** A temporary capture of `LightsPunctualLamp` (1280×720, static camera) took 64 frames after 16 warm-up frames and compared them with `Shadowed lights`, the exact sum over every light with one shadow ray each. Errors are mean absolute luminance differences as a share of the reference signal:
 
-### Phase G — RTXGI NRC
+    | | Bias of the 64-frame mean | 16×16 tiles: median / p90 / max | Per-frame error | Frame-to-frame change |
+    |---|---|---|---|---|
+    | fused (as built) | −0.001% | 0.52% / 1.72% / 4.33% | 4.68% | 0.77% |
+    | reference | +0.005% | 0.13% / 0.55% / 4.32% | 10.72% | 11.41% |
 
-SDK: NVIDIA RTX Neural Radiance Cache (Vulkan host library + HLSL headers), pinned tag via `ThirdParty/CMakeLists.txt`. Required; a missing SDK is a configure error. The host library ships as prebuilt DLLs (NRC and its CUDA runtime dependencies); CMake copies them next to the executable. Verify every SDK name in this phase against the pinned headers when vendoring.
+    The fused and reference tile means agree within 0.42% (median) and 1.76% (p90). The fused pass has less than half the reference's per-frame error, and its frames change 15× less.
+  - **Before the configuration changes** (same capture): `Basic` −35.2% bias; `Basic` without the discount −3.1%, or +0.05% with permutation off as well; Pairwise with permutation −0.5% bias and 20.5% frame-to-frame change.
+  - **Cost.** On the lamp (about 57,000 lit pixels of 921,600): initial 0.05 ms, shade 0.08 ms; in the reference configuration, 0.06 ms each. On Sponza without lights, before the skip, the two passes cost 0.051 and 0.250 ms. That is a floor for a fully lit 1280×720 frame, since it has no light evaluation and no rays. With the skip, the two spans cost 0.011 and 0.013 ms and the frame total returns to 0.30 ms.
+  - Validation clean (core, sync, best practices + NVIDIA) on the guide capture with `ENGINE_RT_CHECK`, on the guide capture in the reference configuration, on the motion test and on the cull check. GPU-assisted validation was clean on the guide capture before the no-light path, which adds only a uniform early write. With AMD best practices and performance warnings on as well, only the older warnings in [considerations.md](./considerations.md) remain.
+  - Regressions: motion test 13 of 13, cull check 16 of 16, ray check every frame (154, 318 and 294 frames), guide normal checks 2 of 2, ctest 7 of 7. The layout test covers `GpuTargets` (168 B) and `GpuRtxdiConstants` (360 B).
+- **Open (spec §11.2):**
+  - ~~an RTXDI reservoir debug view (spec §14)~~: done 2026-11-15 (`RTXDI reservoirs`, above);
+  - the environment light, "when present" in spec §11.2: no task and no source yet (glTF carries none). It needs RTXDI's environment presampling, so it fits M7 with `Power_RIS` (considerations C-F3-5).
 
-#### G1 · Context + resources
+### Phase G — Indirect: bounce, NRC, ReSTIR GI (M4)
 
-- **Device:** merge NRC's required device extensions and features into `Device`, next to H1's NGX set.
-- **Context:** `nrc::vulkan::Context` created once after device init. `Configure` with the context settings (render resolution, `kMaxBounces`, training path budget) at init and on resize. The SDK allocates its own buffers (query path info, training path info and vertices, query/training radiance, counters); the engine fetches them and gives each a heap slot or BDA. Engine code never allocates or resizes them.
-- **Per frame:** `BeginFrame` with the frame settings (scene AABB from §9, training enabled) → the SDK fills `NrcConstants`, uploaded into one host-visible buffer per frame slot. `EndFrame` after the frame's submit.
-- **`gi/nrc_bridge.slang`** declares the SDK buffer types against those slots and exposes `NrcConstants`. The SDK headers assume HLSL buffer packing; match it in the bridge with an explicit Slang layout, never by editing vendor headers.
-- **Done when:** the context configures, its buffers are bound, and validation is clean with NRC enabled.
+Spec §11.1, §11.3–11.7. Started 2026-11-16. Each step has its own spec under [m4/](./m4/), which holds the scope, decisions, done-when and log of that step; this section only indexes them.
 
-#### G2 · Update + query paths
+| Step | Spec | Summary | Status |
+|---|---|---|---|
+| G1 | [g1_ser_rt_pipeline.md](./m4/g1_ser_rt_pipeline.md) | `VkPipeline` + SBT per shaded-ray pass, `HitObject` trace → reorder → minimal closest-hit → shade in raygen; checked against the C3 ray-query path | built 2026-11-16; follow-ups built 2026-11-17 ([g1_ser_followups.md](./m4/g1_ser_followups.md)); **shelved 2026-11-17** (Slang's EXT SER, considerations C-G1-3): shaded rays use ray queries in compute |
+| G2 | [g2_indirect_pass.md](./m4/g2_indirect_pass.md) | 1 ray/px from the primary surface, direct light at X₂, cache query, ReSTIR GI initial samples | built 2026-11-16 (cache term with G3); compute + ray query since 2026-11-17 (C-G1-3); 2060 Super numbers open |
+| G3 | [g3_nrc.md](./m4/g3_nrc.md) | NRC context, compute update paths (SER shelved, C-G1-3), `QueryAndTrain`, custom resolve | built 2026-11-17 (cache 0.62 ms on the 5070); 2060 Super numbers open |
+| G5 | [g5_restir_gi.md](./m4/g5_restir_gi.md) | RTXDI ReSTIR GI → `indirectRadiance` | built 2026-11-18; converges to the §14 ground truth (GI check); after-RR check done in G6 (2026-11-19) |
+| G6 | [g6_combine.md](./m4/g6_combine.md) | `noisyColor = direct + indirect + emissive` | built 2026-11-19; `Lighting only` renamed `Direct lighting`, the full sum is `DLSS input` |
+| G7 | [g7_indirect_modes.md](./m4/g7_indirect_modes.md) | runtime indirect mode toggle: NRC → ReSTIR GI, NRC alone, ReSTIR GI alone (default since 2026-11-20, NRC bias C-G5-3); NRC paused, never destroyed | built 2026-11-19; 2060 Super timings open |
 
-- **`pathtrace.slang`** is one compute source compiled twice (`NRC_UPDATE=1`, `NRC_QUERY=1`). It contains the only path loop in the engine:
-  - per vertex: `traceClosest` → `decodeHit` → `sampleMaterial` → direct light at the hit via `RTXDI_SampleLocalLights` / `RTXDI_SampleInfiniteLights` (no reuse) + one `traceVisibility` → add emissive → `NrcUpdateOnHit` with `NrcSurfaceAttributes` built from `SampledMaterial` (the SDK decides continue, terminate, or write a query) → `sampleBrdf` + `NrcSetBrdfPdf` for the next direction. A miss calls `NrcUpdateOnMiss`.
-  - Russian roulette after bounce 2, only where `NrcCanUseRussianRoulette` allows it. `kMaxBounces` from §9.
-- **`nrc_update`** (`NRC_UPDATE`): training paths on the sparse pixel set the context's training budget gives, starting from the G-buffer surface. Writes training records.
-- **`nrc_query`** (`NRC_QUERY`): every pixel, one path from the G-buffer surface with initial throughput `ao` (AO only on indirect, §2 #10). The SDK terminates the path at a query vertex and records it; radiance gathered before that vertex goes to the per-pixel indirect target via `NrcWriteFinalPathInfo`.
-- **Done when:** the SDK's debug resolve modes show cache radiance, training loss falls after load, and an interior lit only by a sun is not black.
+### Phase H — DLSS Ray Reconstruction + post (M3)
 
-#### G3 · Train, infer, resolve, noisy color
-
-- **Host:** after both passes, `QueryAndTrain` (inference on this frame's query records, then one training step on the update paths), then `Resolve`, which adds `throughput · cachedRadiance` per query into `indirectRadiance` (RGBA16F, render res).
-- **`noisy_color`** CS: `noisyColor = directRadiance + indirectRadiance + emissive` (RGBA16F). This is the only place the three terms meet.
-- **Done when:** `Sponza` with a sun shows bounce light under arches, stable after DLSS-RR.
-- **Must not:** apply AO to direct, add a second path loop, or touch NRC buffers outside `gi/nrc_bridge.slang` and `vk_nrc`.
-
-### Phase H — DLSS Ray Reconstruction
-
-SDK: `NVIDIA/DLSS` (NGX, Vulkan), pinned tag, added to `ThirdParty/CMakeLists.txt` (not fetched today). Required: unsupported RR at init throws `std::runtime_error`.
+SDK: `NVIDIA/DLSS` (NGX, Vulkan), fetched and pinned. Required: unsupported RR at init throws `std::runtime_error`.
 
 #### H1 · NGX
 
-- **Device:** merge NGX's required instance/device extensions (`NVSDK_NGX_VULKAN_RequiredExtensions` or the feature-requirement query of the pinned SDK) into `Device`, together with NRC's set (G1). `NVSDK_NGX_VULKAN_Init` once.
-- **Create:** `NGX_VULKAN_CREATE_DLSSD_EXT1` with HW depth, packed roughness (`NVSDK_NGX_DLSS_Roughness_Mode_Packed`), HDR input. Render resolution from the RR optimal-settings query for the chosen quality mode; recreate on resize.
+- **Device:** merge NGX's required instance/device extensions into `Device`, with NRC's set (G3). `NVSDK_NGX_VULKAN_Init` once.
+- **Create:** `NGX_VULKAN_CREATE_DLSSD_EXT1` with HW depth, packed roughness, HDR input. Render resolution from the RR optimal-settings query for Quality (spec §2.1); the render extent that `Renderer::rebuildSwapchainResources` passes to `RenderTargets::recreate` and `RtxdiContext::recreate` follows it (`ResourceManager` was split, spec AU2), and the display image moves to display resolution. Recreate on resize.
 - **Evaluate** (`NGX_VULKAN_EVALUATE_DLSSD_EXT`):
 
   | Input | Source |
   |---|---|
-  | color | `noisyColor` (G3), linear, pre-exposure |
-  | depth / motion | E1 depth / `motion` (MV scale 1) |
-  | diffuse / specular albedo | E1 `diffuseAo` / `specAlbedo` |
-  | normals + roughness | E1 `normalRoughness` |
-  | jitter | `GpuCameraData.jitterOffset` (same as E1 raster) |
+  | color | `noisyColor` (G6: `directRadiance` + `indirectRadiance` + emissive since 2026-11-19), linear, pre-exposure |
+  | depth / motion | depth / `Motion` guide (render-res pixels, MV scale 1) |
+  | diffuse / specular albedo | `DiffuseAlbedo` / `SpecAlbedo` guides |
+  | normals + roughness | `NormalRoughness` guide |
+  | jitter | `GpuCameraData.jitterOffset` (same as the raster, E1) |
+  | `specHitDistance` | not passed in the baseline (spec §9.3) |
 
   Output: display-res RGBA16F HDR.
-- Verify every name above against the pinned headers (`nvsdk_ngx_helpers_dlssd_vk.h`) when vendoring.
+- Verify every name against the pinned headers (`nvsdk_ngx_helpers_dlssd_vk.h`).
 - **Done when:** 1 spp + RR is stable under camera motion on `Sponza`.
+- **As built (2026-11-14):**
+  - `Dlss` (`src/render/vk_dlss.*`), owned by `Renderer`, is the only NGX user. `Dlss::requiredExtensions()` hands NGX's instance and device extension lists to `Device` through a new `SdkExtensions` constructor argument. A missing one fails device creation. `VK_KHR_push_descriptor`, promoted to 1.4, also sets `Vulkan14Features::pushDescriptor`.
+  - The constructor runs `NVSDK_NGX_VULKAN_Init_with_ProjectID` with a custom project id. It throws when RR is unavailable or the driver needs an update. NGX's log goes to the engine log under `NGX`.
+  - `recreate(display)` runs on every swapchain rebuild. It asks the RR optimal-settings callback for Quality (the D3D-only helper is not used) and creates the feature with `DLUnified`, packed roughness, HW depth and `IsHDR | MVLowRes | DepthInverted | AutoExposure` on a one-time compute submit. It returns the render extent, which `RenderTargets`, `HiZ`, `RtxdiContext` and the camera take. 1280×720 renders at 853×480.
+  - `RenderTargets` gains `noisyColor` (render resolution) and the RR output (display resolution, RGBA16F), both in `eGeneral`, with image views for NGX. The new `combine` pass writes `noisyColor = directRadiance + emissive`. `present` samples `GpuTargets::presentSampled`: the RR output for Lit, the display image for a debug view.
+  - In the ray command buffer, after ReSTIR DI: combine, then (Lit only) a barrier, the evaluation and a heap rebind. The barrier also orders NGX's fills of its own buffers against the previous evaluation. `jitterPixels = jitterOffset · render / 2`, the same sign as the raster offset. Matrices are transposed to row-major. History resets on the frame's reset, a camera cut, a layout change, a resize, or a frame without Lit. The Lit display capture copies the RR output.
+  - With no light loaded, Lit would be black, so `Renderer::isDlssPresented()` is false: the evaluation is skipped and the debug view pass shows the unlit albedo, as before H1. The default `Sponza` has no lights. The stats overlay says so.
+  - Only frames DLSS-RR evaluates are jittered, since a debug view or the unlit fallback below DLAA boiled when scaled up (considerations C-H1-7). `ENGINE_JITTER=1` jitters every frame.
+  - `Dlss::evaluate` binds an empty legacy descriptor set first, so NGX's image view handles index the driver's heap and not the engine's (considerations C-H1-1).
+  - Linking NGX into the mimalloc-wrapped module needed `__imp___wrap_*` slots (C-H1-3).
+  - The Ray tracing panel's DLSS section shows render → display resolution and the jitter phase count. It sets the mode (DLAA, Quality, Balanced, Performance, Ultra Performance; Quality by default) and the RR preset hint (Default, D, E, F), and can reset history. A changed mode or preset makes `Renderer::drawFrame` wait for the device and rebuild the swapchain-sized resources. Every mode was switched at runtime under validation; render sizes at 1280×720 are 1280×720, 853×480, 742×418, 640×360 and 427×240.
+- **Checked (RTX 5070, driver 621.01):**
+  - The motion test passes 13 of 13 and the cull check 16 of 16. The guide capture passes 2 of 2 normal checks. The ray check matches every frame under all three. ctest passes 7 of 7.
+  - Validation (sync, best practices, NVIDIA checks, GPU-AV off) is clean over the bench, and over the motion test's resizes and loads with jitter on, apart from NGX's own messages (C-H1-2).
+  - Jitter sign, measured on `Sponza` with `LightsPunctualLamp`: the chosen sign changes 0.000030 per frame on a still camera, against 0.00064 for the opposite sign and 0.000025 with jitter off. The done-when condition on a lit `Sponza` stays open (C-H1-5).
+  - Bench, 6000 frames at 1280×720 display: DLSS-RR 1.14 ms (best window 1.13 ms), combine 0.005 ms. GPU total 1.38 ms.
 
-#### H2 · Composite
+#### H2 · Post + present
 
-- `composite` CS: `exposure` → tonemap (ACES fitted) → swapchain. Tonemap exactly once.
-- Until H1 lands, `composite` reads `noisyColor` at render res. This is bring-up order, not a shipped path.
+- `post` CS: auto exposure from a luminance histogram → tonemap (ACES fitted or AgX; one curve, applied once) → the display image. The existing `present` pass then draws it into the sRGB swapchain with ImGui (the swapchain has no storage support). `exposure` goes to `GpuFrameRoot` and DLSS pre-exposure.
+- Until H1 lands, `post` reads `noisyColor` at render resolution. This is bring-up order, not a shipped path.
+- `debug_view` keeps writing the display image when a debug view is selected; `Lit` becomes the post output.
+- **As built (2026-11-14):**
+  - `PostProcess` (`src/render/vk_post.*`), owned by `Renderer`, records three compute passes after the DLSS-RR evaluation and its heap rebind, for the Lit view only:
+    - `exposureHistogramMain` (16×16 groups): a 256-bin log2-luminance histogram of the RR output over 2^−16 … 2^16, into a host-visible buffer. Black pixels land in bin 0 and are not metered.
+    - `exposureAdaptMain` (one group): reads and clears the bins, averages log2 luminance between the 40th and 95th percentile, and aims it at 0.18 plus the compensation, clamped to the EV range. It adapts in log space by `1 − e^(−dt·rate)` and writes the 1×1 R32F exposure image and a per-slot readback (`GpuExposureReadback`). Manual exposure, a snap request and a resize jump straight to the target; a frame with no lit pixel keeps the exposure.
+    - `postMain` (8×8): RR output × exposure → ACES (Stephen Hill's fit of the RRT + sRGB ODT) → the display-resolution RGBA16F post target. It is the only tonemap.
+  - Deviations from the plan above: the exposure lives in an image, not `GpuFrameRoot`, so the GPU computes it without a readback. DLSS-RR takes that image as `pInExposureTexture`, created without `AutoExposure`, and pre-exposure stays 1 (C-H2-1). DLSS-RR reads the exposure post wrote in the previous frame (C-H2-2). Post writes its own target, not the display image, which the debug views keep at render resolution.
+  - `GpuTargets` (200 B) gains `upscaledSampled`, `postStorage`, `exposureStorage` and `displaySize`; `presentSampled` points at the post target for Lit. The Lit display capture copies the post target.
+  - The Post panel shows exposure, EV, target and the metered luminance. It sets auto or manual exposure, compensation, adaptation rate and the EV range, and can snap. A `Post` GPU timer scope follows `DLSS-RR`.
+- **Checked (RTX 5070, driver 621.01):**
+  - The motion test passes 13 of 13 and the cull check 16 of 16. The guide capture passes 2 of 2 normal checks. The ray check matches every frame under all three. ctest passes 7 of 7.
+  - Validation (sync, best practices, NVIDIA checks, GPU-AV off) over a 600-frame bench with `LightsPunctualLamp` beside `Sponza` (post running), and over the motion test with jitter on, shows only NGX's messages (C-H1-2).
+  - On `Sponza` + `LightsPunctualLamp`, the exposure falls from 2.64 at frame 20 to 1.39 at frame 200 toward a target near 1.2, with about 70 000 lit pixels metered. The post output tops out at 0.97, so nothing clips.
+  - Bench, 6000 frames at 1280×720 display with the lamp: post 0.030 ms (best window 0.028 ms), DLSS-RR 1.18 ms. GPU total 1.69 ms.
 
 ### Validation assets
 
@@ -653,33 +883,47 @@ SDK: `NVIDIA/DLSS` (NGX, Vulkan), pinned tag, added to `ThirdParty/CMakeLists.tx
 |---|---|
 | `MetalRoughSpheresNoTextures` (+ debug sun) | `cDiff` / `f0` lerp, `α = r²` |
 | `MetalRoughSpheres` | B/G packing, sRGB vs linear |
+| `TextureTransformTest` | `KHR_texture_transform`, gradient transform |
 | `DirectionalLight` | lux, no falloff, `L = −worldDir` |
 | `LightsPunctualLamp` | range window, spot sign, RTXDI convergence |
-| `NormalTangentTest` | OpenGL Y, TBN |
+| `NormalTangentTest`, `NormalTangentMirrorTest` | OpenGL Y, TBN, A4 tangents |
 | `VertexColorTest` | `COLOR_0` |
-| `AlphaBlendModeTest` | raster discard + OMM shadows |
-| `TwoSidedPlane` / `UnlitTest` | flip / unlit |
-| `Sponza` | many materials, OMM stats, NRC bounce, RR stability |
+| `AlphaBlendModeTest` | alpha bin `discard` + OMM shadows |
+| `TwoSidedPlane` / `UnlitTest` | winding flip / unlit (guides checked 2026-11-13, E1) |
+| `Sponza` | many materials, OMM stats, cache bounce, RR stability |
+| `Bistro` | emissive lights, `Power_RIS`, M10 budgets |
 
 With no glTF lights, a debug directional light behind a `DebugViewSettings` flag bit (next to `kFlagEdges`) is allowed (off by default).
 
 ---
 
-## 6. Dependencies
+## 6. Dependencies and milestones
 
 ```
+animation removal (spec §7.3) → A4
 A1 → A2 → A3
-A2 → B1 → B2 → B3
-A4 → B1, A4 → C1, A4 → D1
-A2 → C1 → C2 → C3
-D1 → D2 (with C1)
-B1 + A2 → E1 → E2
-B3 + C3 + E1 → F1 → F2 → F3
-F2 + C3 → G1 → G2 → G3
-E1 + G3 → H1 → H2
+B1 (done), E1 (done)
+A2 → B2 → B3
+A1 + A4 → C1 → C2 → C3 ; C2 → C4
+B2 + B3 + C3 + E1(ao, jitter) → E2 → F1 → F2 → F3 ; E2 → E3
+F3 → H2 (bring-up) ; E1 + F3 → H1 → H2
+F3 + C3 → G1 → G2 → G3 → G5 → G6 → H1 input switch ; G6 → G7
+A4 + C1 → D1 → D2 ; D1 → D3 ; D2 → D4
 ```
 
-PR order: A1–A4, B1–B3, C1–C3, E1–E2, F1–F3 (**first lit pixel**, via H2 bring-up), G1–G3, D1–D2, H1–H2.
+| Milestone (spec §16.2) | Tasks |
+|---|---|
+| [M0 Contracts](./m0/README.md) | A1, A2, A3, A4 (**done**; A4 checked by `ENGINE_GUIDE_CAPTURE`), animation removal (**done**) |
+| [M1 Vis buffer](./m1/README.md) | B1, E1 (**done**; E1 guides vs Khronos screenshots and motion checked 2026-11-13); 32-bit payload kept, V8 deferred; culling lossless under reverse Z (`ENGINE_CULL_CHECK`, 2026-11-13); **M1 done** (spec §16.2) |
+| [M2 Cluster RT bring-up](./m2/README.md) | C1, C2, C3 (**built**; C3's `ENGINE_RT_CHECK` closes C1's trace check), C4 PTLAS (**built** 2026-11-14 after M2 was reopened). Open: the async overlap capture and the 2060 Super |
+| [M3 First lit frame](./m3/README.md) | B1 (**done**), B2 (**done**), B3 (**done**), E1 (**done**: AO, jitter, unlit specular, `lodBias`), E2 (**done**: punctual; emissive triangles M7), F1 (**done**), F2 (**done**), F3 (**done**), H1 (**done**), H2 (**done**), E3 sun (**done**); **M3 done** (2026-11-14) |
+| M4 Indirect | G1 (shelved, C-G1-3), G2 (**built**), G3 NRC (**built**), G5 ReSTIR GI (**built**), G6 combine (**built**), G7 indirect mode toggle (**built**; ReSTIR GI default since 2026-11-20). Open: 2060 Super timings (C-M0-1, C-G3-2); default tuning and NRC bias moved to M8 |
+| M5 | merged into M4 (2026-11-14) |
+| [M6 Alpha](./m6/README.md) | D1, D2, D3, D4 (built 2026-11-20) |
+| [M7 Material binning](./m7/README.md) | E1 material binning, E2 emissive triangles, F1 `Power_RIS` / `ReGIR_RIS` presampling (built 2026-11-20/21) |
+| [M8 Unified RTXPT / RTXDI / RTXGI pipeline](./m8/README.md) | M8.1 pipeline audit vs NVIDIA demos, M8.2 ImGui wiring audit, M8.3 composable pipeline toggles, M8.4 SHaRC toggle beside NRC, M8.5 target stack & Vulkan perf (beat NVIDIA demos FPS), M8.6 verification & floor tier (supersedes [spec/fixesM1-6](./fixesM1-6/README.md), whose landed fixes I1–I10 and I13–I16 remain as baseline) |
+
+PR order follows the milestones. The **first lit pixel** is F3 through the H2 bring-up path.
 
 ---
 
@@ -687,14 +931,20 @@ PR order: A1–A4, B1–B3, C1–C3, E1–E2, F1–F3 (**first lit pixel**, via 
 
 | Unit | Owns |
 |---|---|
-| `vk_acceleration` | BLAS groups per model, per-slot TLAS + instance + `GpuRayInstance` buffers, `getTlasAddress(slot)`, `getRayInstanceAddress(slot)` |
-| `omm_baker` | meshopt bake + disk cache, `VkMicromapEXT` RAII |
-| `vk_pbr` (`PbrPass`) | G-buffer sets, compute pipelines, composite. Frame roots stay in `ResourceManager` |
-| `vk_rtxdi` | `ReSTIRDIContext`, reservoirs, neighbor offsets, light + constants buffers, `rtxdi_initial` / `rtxdi_shade` |
-| `vk_nrc` | NRC context, SDK buffer bindings, `NrcConstants` per slot, `nrc_update` / `nrc_query` / `noisy_color`, `QueryAndTrain` / `Resolve` |
-| `vk_dlss` | NGX init, RR feature, evaluate |
+| `vk_render_targets` (exists) | vis buffer, display image, guide sets, `directRadiance`, `indirectRadiance`, `noisyColor`, `upscaled` (RR output), `post` target, `exposure` image, `GpuTargets` (208 B) per slot |
+| `vk_mega_geometry` (exists, `src/core`) | `MegaGeometry`: CLAS and cluster BLAS groups per model (C1) |
+| `vk_rt_scene` (exists) | `RayTracingScene`: `GpuRayInstance` tables, instance-write pass, async-compute submit (C2); one PTLAS updated in place, its state rows and scratch, per-slot write-instance lists and ops (C4). The compute submit signals `FrameSync::computeTimeline` and waits on `FrameSync::rayTimeline` |
+| `vk_world_lights` (exists) | per-slot world light buffer and the `light_world` pass (E2) |
+| `omm_baker` (M6) | OMM SDK bake + cache, SDK handle and `VkMicromapEXT` RAII |
+| `vk_rt_pipeline` (shelved, C-G1-3) | SER RT pipelines and SBTs, `traceRaysIndirect2` dispatch (kept in tree, out of `CMakeLists.txt`) |
+| `vk_indirect` (exists) | `IndirectPass`: compute ray-query indirect bounce (`passes/indirect.slang`, G2) |
+| `vk_post` (exists) | `PostProcess`: `exposure` histogram/adapt and `post` ACES tonemap (H2); `combine` and `resolve` live in `Renderer` (until M7 moves `resolve` to binned dispatch) |
+| `vk_rtxdi` (exists) | `ReSTIRDIContext` + `ReSTIRGIContext`, reservoirs, neighbor offsets, `GpuRtxdiConstants` (496 B), `rtxdi_initial` / `rtxdi_temporal` / `rtxdi_shade` / `rtxdi_gi_temporal` / `rtxdi_gi_shade` |
+| `vk_nrc` (exists; `nrc_library` stays alongside it for the linkage test) | `NrcCache`: NRC context, VMA-allocated SDK buffers, `GpuNrcConstants` (168 B) per slot, `nrc_update`, `QueryAndTrain` (`nrc_resolve` runs from `Renderer`) |
+| `vk_dlss` (exists) | `Dlss`: NGX init, RR feature, evaluate (H1) |
+| `vk_driver_heap` (exists) | `DriverDescriptorHeap`: empty legacy descriptor set helper for NGX and NRC (C-H1-1) |
 
-Rules: `MaterialStore` / `LightStore` stay on `Scene`. `ResourceManager::flushGpuAssets` remains the only asset upload site. Every AS, micromap and SDK object is owned by a move-only RAII type (destroy the object, then its buffer). Build or SDK failure throws `std::runtime_error` naming the failing call. All other C++ rules: §2 #14.
+Rules: `MaterialStore` / `LightStore` stay on `Scene`. `AssetBuffers::flush` remains the only asset upload site. Every AS, micromap, RT pipeline and SDK object is owned by a move-only RAII type (destroy the object, then its buffer). Build or SDK failure throws `std::runtime_error` naming the failing call. NVIDIA-only SDKs stay inside their module (§2 #0). Every pass gets a `GpuTimerScope` and a Tracy zone with its spec §2.3 budget. All other C++ rules: §2 #14.
 
 ---
 
@@ -702,34 +952,78 @@ Rules: `MaterialStore` / `LightStore` stay on `Scene`. `ResourceManager::flushGp
 
 | Area | Never |
 |---|---|
-| lighting | any light, GI, or denoise path outside RTXDI / NRC / DLSS-RR. A reference loop, homegrown cache or MLP, SVGF, or TAA |
-| hardware | AMD/Intel code paths, vendor checks, or fallbacks (§2 #0) |
+| lighting | any light, GI or denoise path outside RTXDI (Streaming RIS / ReSTIR DI / ReSTIR GI) / raw 1-bounce PT / NRC / SHaRC / DLSS-RR. A second renderer or reference loop (ground truth is RTXDI's `None` mode and the accumulation mode of the same path code, spec §14), a homegrown cache or MLP, SVGF, or TAA. Raster lighting (shadow maps, SSAO, SSR) |
+| hardware | AMD/Intel code paths, vendor checks or fallbacks. NVIDIA SDK calls outside their module (`vk_nrc`, `vk_dlss`, `vk_mega_geometry`) |
 | shading | a second BRDF. Perceptual roughness in `D`. Double or missing `NdotL`. AO on direct. Emissive × `NdotL`. sRGB on metal-rough/normal/AO. Premultiplied alpha before the BRDF |
-| lights | `dot(spotDir, L)`. Node scale on intensity/range/cone. Unattached light defs |
-| rays | RT pipelines, SBTs, any-hit, SER. Candidate loops in ray queries. Camera culling on TLAS instances |
-| OMM | OMM on opaque primitives. Baking in meshlet order instead of index order. Baking before A4 reindexing. A second OMM baker next to meshoptimizer |
-| geometry | Homegrown tangent, normal, meshlet or OMM code where meshoptimizer has the function (§2 #16). Overwriting file-provided tangents or normals |
-| Slang | `Sample` (implicit LOD) outside fragment. Material fetches bypassing `sampleOr` |
-| SDKs | NGX calls from Slang. Unpinned SDK versions. Optional/disabled SDK builds |
+| lights | `dot(spotDir, L)`. Node scale on intensity/range/cone. A CPU loop over lights per frame |
+| visibility | alpha tests or material fetches in the opaque raster bin. Alpha tests in the resolve. A fragment G-buffer |
+| rays | any-hit. Candidate loops in ray queries. KHR triangle BLASes (until post-1.0 V2). CPU-written TLAS instances or PTLAS ops. A per-frame full TLAS rebuild. A ray without the OMM 2-state flag. Camera culling on TLAS instances. Shading hits outside the shared compute ray-query decode path in 1.0 (or outside the SER pipeline shape once post-1.0 V1 returns) |
+| OMM | OMM on opaque primitives. Baking from any triangle order other than the final cluster triangles. Baking before A4. A second baker next to the OMM SDK |
+| geometry | homegrown tangent, normal, cluster or OMM code (§2 #16). Overwriting file-provided tangents or normals. Animation |
+| Slang | implicit-LOD `Sample` outside fragment shaders. Material fetches bypassing `sampleSlot`. Preprocessor variants beyond vendor-mandated defines |
+| SDKs | NGX calls from Slang. Unpinned SDK versions. Optional or disabled SDK builds |
 
 ---
 
 ## 9. Open choices
 
+Open problems, accepted limitations and current workarounds, stamped by milestone and step: [considerations.md](./considerations.md).
+
 | Choice | Default |
 |---|---|
-| RTXDI local light sampling | `Uniform` until a scene has > ~32 local lights, then `Power_RIS` (adds PDF texture + presample pass) |
-| Emissive meshes as RTXDI lights | out of v1. Emissive reaches the image via the G-buffer and NRC path hits |
-| BLAS compaction | off in v1 |
-| Skinned / morphed meshes in BLAS | bind pose in v1. Later: refit from a skinning CS output |
-| `Blend` | treated as mask (cutoff 0.5) in v1 |
-| OMM subdivision level | max 5, clamped to device max; adaptive per triangle via `meshopt_opacityMapMeasure` `targetEdge` (start at 2 texels) |
-| OMM baker | meshoptimizer (D1). The NVIDIA OMM SDK (GPU baker, more modes) is the fallback only if meshopt's CPU bake is too slow on large scenes |
-| NRC scene AABB / `kMaxBounces` | `GeometryStore` world bounds, recomputed on load / 4 |
+| RTXDI local light sampling | `ReGIR_RIS` with 8 candidates (`Medium`, M7 F1); `Power_RIS` and `Uniform` selectable |
+| Indirect resolution | full on the reference tier, half + checkerboard on the floor tier |
+| CLAS `positionTruncateBitCount` | 0; raise only with measured memory gain and the §10.2 origin rule. RTXMG ships 7, which measured −22% CLAS on Sponza (4.72 → 3.66 MiB); not worth the origin bound at this scale (feature spec §9.4, R6) |
+| `Blend` | treated as mask (cutoff 0.5) |
+| OMM subdivision level | max 5, clamped to device max; adaptive via `dynamicSubdivisionScale` (start at 2 texels, the SDK default) |
+| OMM baker | NVIDIA OMM SDK CPU baker (D1), at load and cached: the SDK's choice for pre-baked content, with reuse and spatial-sort steps the GPU baker lacks. Its GPU baker only if load-time baking is too slow on Bistro; it needs the SDK's shaders and a binding adapter for descriptor heaps |
+| Cache scene AABB / `kMaxBounces` | `GeometryStore` world bounds, recomputed on load / 4 |
 | NRC training budget | SDK default for the render resolution |
-| DLSS quality mode | Quality |
+| DLSS quality mode | Quality on every tier (spec §2.1) |
+| Vis buffer payload | 32-bit; 64-bit only if V8 measurements favor it (spec Q3) |
 
 ---
+
+Appendices are history, newest first. The plan body above is the current state. Rows a later revision reversed are marked: in the **Now** column of the two oldest tables, inline elsewhere.
+
+## Appendix — changes on 2026-11-25
+
+| Removed | Replaced by | Why |
+|---|---|---|
+| §2 #1: 1.0 default = ReSTIR DI (`Medium`/Spatial) + ReSTIR GI (or NRC + ReSTIR GI) | Composable runtime toggles covering RTXPT / RTXDI / RTXGI on one base; 1.0 target = DLSS-RR + RTXDI (Streaming RIS *or* Temporal-only `Basic` ReSTIR DI, Max History 4–8, Spatial OFF) + raw uncorrelated 1-bounce PT + NRC (default) with SHaRC toggle | ReSTIR GI and spatial/long-history ReSTIR DI feed correlated blotches to DLSS-RR and burn GPU time; refocus on beating NVIDIA's RTXPT / RTXDI / RTXGI demos in FPS ([spec/m8/README.md](./m8/README.md)) |
+| §2 #11: NRC only (2026-11-14 reversal of SHaRC) | NRC default + runtime SHaRC toggle (M8.4) + `Off` | matches `reference/RTXPT-main` (v1.9.0 SHaRC) alongside `reference/RTXGI` (NRC) in one engine |
+| §6 M8 = `spec/fixesM1-6/` (I1–I16) | M8 = [spec/m8/README.md](./m8/README.md) (M8.1–M8.6); `spec/fixesM1-6/` archived as landed M1–M7 fixes history | audits, composable toggles, SHaRC, and NVIDIA-demo FPS target |
+
+## Appendix — changes on 2026-11-14
+
+| Removed | Replaced by | Why |
+|---|---|---|
+| §2 #0: NVIDIA now, AMD a later target; vendor-neutral choices preferred | NVIDIA RTX only; NVIDIA-only pieces are the target stack | the target is NVIDIA only |
+| C2: PTLAS only if the TLAS build measures over 0.3 ms (M9 trigger) | PTLAS required: C4 reopens M2; OMM 2-state moves from an instance flag to a ray flag (§2 #6) | the full Mega Geometry stack is the target |
+| §2 #11, G3–G4: SHaRC (floor, M4) + NRC (reference, M5) behind `IRadianceCache` | NRC only on every tier (G3, M4); no cache interface; M5 merged into M4 | one cache once AMD is out; NRC handles glossy |
+| — | §2 #11's floor-tier cost moves to spec R4: NRC on the 2060 Super is unmeasured | no cheaper cache remains |
+
+## Appendix — changes vs the 2026-10-25 revision
+
+| Removed | Replaced by | Why |
+|---|---|---|
+| "Superseded in part" banner pointing at spec §17 | the plan rewritten to follow `engine_spec.md`; tasks mapped to M0–M9 | one source per decision |
+| §2 #2, E1: raster G-buffer from the mesh pass, fragment `sampleMaterial` → `discard` → G-buffer writes | vis buffer + compute resolve (done); alpha `discard` only in the M6 alpha-tested bin (D3) | spec §8.3, §9, §17; built in M1 |
+| §2 #3: ray queries only, no RT pipeline, SBT or SER | SER RT pipeline for shaded rays (G1), ray queries for visibility | spec §11.1 |
+| §2 #4, C1: KHR triangle BLAS per primitive from model slices | CLAS per cluster + cluster BLAS per primitive (C1) | spec §10.2 |
+| C2: CPU-written TLAS instances | GPU instance write + TLAS on async compute (C2) | spec §10.3, P2 |
+| C3: hit → primitive → index buffer → vertices | hit → cluster → triangle, positions by position fetch, same `Surface` as the resolve | spec §10.1–10.2 |
+| D1–D2: OMM per primitive in index-buffer order, attached to BLAS | per cluster, from the final cluster triangles, attached to CLAS; new D3 alpha bin, D4 ray contract | spec §7.1, §10.5 |
+| §2 #11, G: NRC only | SHaRC + NRC behind `IRadianceCache`, plus ReSTIR GI and the one-bounce indirect pass (G1–G6) | spec §11.3–11.5. **Cache part reversed 2026-11-14:** NRC only |
+| §2 #12, §9: `Uniform` only, emissive meshes out | `Power_RIS` with emissive-triangle lights in M7 | spec §11.2 |
+| E2: CPU transforms light rows | GPU light-buffer pass | spec P2 |
+| A3: delete RT pipeline, SER, cluster AS and their stubs | keep them; delete only `postprocessing/gbuffer.slang`, `evalLambert` | spec §17 |
+| A4 morph-delta remap | dropped: animation is removed first | spec §7.3 |
+| §4.3 `SampleLevel(…, 0)` outside fragment; B1 "no `KHR_texture_transform`" | `SampleGrad` with analytic or ray-cone gradients, LOD bias; `KHR_texture_transform` and emissive strength in B1 | spec S10, §9.4, §12.2 |
+| §4.4 `sampleOr` | `sampleSlot` (as built), re-probe on Slang v2026.20 | code |
+| §2 #0: NVIDIA only, no AMD | NVIDIA now; NVIDIA-only pieces behind modules for a later AMD port | spec §1.2, P-AMD. **Reversed 2026-11-14:** NVIDIA only |
+| §3 state on `fd67395d1` | re-verified on `a50ebcb46` + vis buffer: 136 B frame root, `GpuTargets`, guides, B1 done | the tree moved on |
+| H2 composite → swapchain | `post` → display image → existing `present` pass (sRGB swapchain has no storage) | code |
 
 ## Appendix — changes vs the 2026-10-23 revision
 
@@ -738,30 +1032,32 @@ Rules: `MaterialStore` / `LightStore` stay on `Scene`. `ResourceManager::flushGp
 | §3 state from `fa2222941` (80 B frame root, 24 B push data, one draw per entity × primitive, model-relative `materialId`, lights dropped after flush) | §3 re-verified on `fd67395d1`: shader objects, shared refcounted models and materials, mesh/node split with `GpuNodeInstance`, 16 B push data + `GpuDrawRecord`, debug views, per-entity lights | the tree moved on; the plan's ids and layouts must match it |
 | `GpuRayInstance { instanceIndex, primitiveIndex }`, TLAS instance per entity × primitive, BLAS group destroyed by `eraseModel` | `{ nodeInstanceIndex, primitiveIndex }`, TLAS instance per node instance × mesh primitive with the node world matrix, BLAS group lives while the model's `refCount` > 0 | meshes are stored once and placed by nodes; models are shared by entities |
 | `GpuFrameRoot` 96 B with `debugFlags` | 120 B: existing `nodeInstances`, `drawRecords`, counts and `debugView` + new `rayInstances`, `frameIndex`, `exposure` | `debugView` already exists and lighting debug modes are `DebugView` entries |
-| NVIDIA OMM SDK baker (D1) | meshoptimizer `meshopt_opacityMap*` | already linked; outputs the Vulkan micromap layout and special indices directly; one dependency fewer. The `omm` fetch joins A3's deletions |
+| meshoptimizer `meshopt_opacityMap*` baker (D1) | NVIDIA OMM SDK CPU baker, one bake per primitive (decided 2026-11-08) | contour-based resampling maximizes known states; reuse passes and spatial sort; cutoff, sampler and unknown-state promotion are bake inputs, so no alpha remap. The `omm` fetch stays |
 | "Normal map only when a tangent exists"; no rule for missing normals | A4: MikkTSpace-compatible `meshopt_generateTangents` where a normal texture is used, flat `meshopt_generateNormals` where `NORMAL` is missing | glTF requires both; normal maps on tangent-less assets would otherwise be ignored |
 | E2 "keep light rows after flush" | done (`LightStore::uploaded`, `loadWorldLight`); E2 is only the per-frame RTXDI light buffer | lights became per-entity rows with the shared-model work |
 | — | C1 keeps `Indices` uploaded (overrides data-layout finding 5) | the index slice is the BLAS input |
 
 ## Appendix — changes vs the 2026-10-04 revision
 
-| Removed | Replaced by | Why |
-|---|---|---|
-| RTXGI SHaRC (hash grid, `sharc_update` / `sharc_resolve` / `sharc_query`, 64-bit atomics) | RTXGI NRC (G1–G3): `nrc_update` / `nrc_query`, host `QueryAndTrain` + `Resolve`, `noisy_color` CS | NRC chosen as the GI cache. Accepts the costs the previous revision avoided: prebuilt NRC + CUDA runtime DLLs and HLSL buffer-layout matching in the bridge |
-| Implicit NVIDIA-only targeting | §2 #0: NVIDIA RTX only, AMD/Intel out of scope for now | stated explicitly so no one adds vendor fallbacks |
-| §3 state from `44055d48b`; draft `FrameRoot` with global vertex/index pointers; `GpuPrimitive` with flags; `instanceCustomIndex` = primitive | re-verified §3; §4.2 extends the existing `GpuFrameRoot`; `GpuRayInstance` table (§2 #5); BLAS from model slices, grouped per model (C1) | the code now has model slices, model-relative indices and unload compaction, so no GPU row may store an absolute entity/primitive id |
-| `GpuLight.entityId` | CPU-kept light rows (E2) | entity ids shift on unload; GPU light rows are byte-compacted |
-| "engine error type"; short C++ style row | `std::runtime_error`; §2 #14–15 from the `cpp-guidelines` / `main-guidelines` skills | no engine exception type exists |
+| Removed | Replaced by | Why | Now |
+|---|---|---|---|
+| RTXGI SHaRC (hash grid, `sharc_update` / `sharc_resolve` / `sharc_query`, 64-bit atomics) | RTXGI NRC (G1–G3): `nrc_update` / `nrc_query`, host `QueryAndTrain` + `Resolve`, `noisy_color` CS | NRC chosen as the GI cache. Accepts the costs the previous revision avoided: prebuilt NRC + CUDA runtime DLLs and HLSL buffer-layout matching in the bridge | holds: SHaRC was added back beside NRC on 2026-10-25 and dropped again on 2026-11-14 (§2 #11) |
+| Implicit NVIDIA-only targeting | §2 #0: NVIDIA RTX only, AMD/Intel out of scope for now | stated explicitly so no one adds vendor fallbacks | holds: NVIDIA only (§2 #0) |
+| §3 state from `44055d48b`; draft `FrameRoot` with global vertex/index pointers; `GpuPrimitive` with flags; `instanceCustomIndex` = primitive | re-verified §3; §4.2 extends the existing `GpuFrameRoot`; `GpuRayInstance` table (§2 #5); BLAS from model slices, grouped per model (C1) | the code now has model slices, model-relative indices and unload compaction, so no GPU row may store an absolute entity/primitive id | BLAS from model slices reversed: cluster BLAS from CLAS (C1, built) |
+| `GpuLight.entityId` | CPU-kept light rows (E2) | entity ids shift on unload; GPU light rows are byte-compacted | holds |
+| "engine error type"; short C++ style row | `std::runtime_error`; §2 #14–15 from the `cpp-guidelines` / `main-guidelines` skills | no engine exception type exists | holds |
 
 ## Appendix — changes vs the 2026-09-29 revision
 
-| Removed | Replaced by | Why |
-|---|---|---|
-| RTX Mega Geometry (CLAS, cluster-BLAS, PTLAS, `cluster_prepare`, C5) | KHR BLAS per primitive + per-frame TLAS (C1–C2) | not part of the required stack; standard AS reuses existing buffers with no gather pass |
-| RT pipeline primary pass, SBT, any-hit, SER | raster G-buffer (E1) + ray queries (D3) | primary visibility already exists in raster; no shader tables or payloads |
-| Primary-ray alpha test + `RAY_FLAG_FORCE_OMM_2_STATE` workaround | raster `discard` + per-instance 2-state OMM | no any-hit and no Slang capability patch |
-| `DirectMode::Reference` light loop (E3) | RTXDI resampling mode `None` as ground truth (F3) | no custom lighting code |
-| NRC, `IRadianceCache`, `GI_CACHE` switch | SHaRC only (G) | one cache, no CUDA DLLs, no DX-layout constraints |
-| GPU scene prep, DGC rewrite, PTLAS args, GPU culling (F1–F3) | CPU-written TLAS instances and lights (C2, E2) | unrelated to lighting; counts are small |
-| RTXDI presample pass + light PDF texture | `Uniform` local light sampling (§9) | glTF scenes carry few punctual lights |
-| Raw-HDR fallback when RR is unavailable | hard requirement | single path |
+Most of these removals were reversed by the 2026-10-25 revision. Mega Geometry, the SER pipeline and NRC are core targets.
+
+| Removed | Replaced by | Why | Now |
+|---|---|---|---|
+| RTX Mega Geometry (CLAS, cluster-BLAS, PTLAS, `cluster_prepare`, C5) | KHR BLAS per primitive + per-frame TLAS (C1–C2) | not part of the required stack; standard AS reuses existing buffers with no gather pass | **reversed:** CLAS per cluster + cluster BLAS (C1, built in M2); PTLAS required since 2026-11-14 (C4) |
+| RT pipeline primary pass, SBT, any-hit, SER | raster G-buffer (E1) + ray queries (D3) | primary visibility already exists in raster; no shader tables or payloads | **reversed:** SER RT pipeline for shaded rays (G1). Primary visibility stays raster (vis buffer); no any-hit |
+| Primary-ray alpha test + `RAY_FLAG_FORCE_OMM_2_STATE` workaround | raster `discard` + per-instance 2-state OMM | no any-hit and no Slang capability patch | holds, with OMM per cluster (D1–D4) |
+| `DirectMode::Reference` light loop (E3) | RTXDI resampling mode `None` as ground truth (F3) | no custom lighting code | holds (F3, built) |
+| NRC, `IRadianceCache`, `GI_CACHE` switch | SHaRC only (G) | one cache, no CUDA DLLs, no DX-layout constraints | **reversed:** NRC is the only cache (G3, M4) |
+| GPU scene prep, DGC rewrite, PTLAS args, GPU culling (F1–F3) | CPU-written TLAS instances and lights (C2, E2) | unrelated to lighting; counts are small | **reversed:** GPU culling and DGC built; GPU-written TLAS instances (C2, built); GPU light pass (E2) |
+| RTXDI presample pass + light PDF texture | `Uniform` local light sampling (§9) | glTF scenes carry few punctual lights | **reversed:** `Power_RIS` with emissive triangles in M7 |
+| Raw-HDR fallback when RR is unavailable | hard requirement | single path | holds |

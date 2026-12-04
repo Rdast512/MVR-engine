@@ -20,10 +20,11 @@ vcpkg_installed/
 /ThirdParty/_deps/
 /gltf/
 renderDoc.cap
-/docs/
-/docs
 /.reasonix
 /.codegraph
 reasonix.toml
 rendering_engine_idef0.md
-/reference
+/reference/*
+!/reference/update-repos.ps1
+/.openidea
+/ThirdParty/Aftermath-sdk
