@@ -29,17 +29,11 @@ if (ENGINE_ENABLE_COVERAGE AND WIN32)
     add_link_options("$<$<CONFIG:Debug>:-fprofile-instr-generate>")
 endif ()
 
-set(_engineAftermathEnabled OFF)
-if (WIN32 AND CMAKE_BUILD_TYPE STREQUAL "Debug" AND TARGET ThirdParty::aftermath)
-    set(_engineAftermathEnabled ON)
-endif ()
-
 add_library(engine_build_config INTERFACE)
 target_include_directories(engine_build_config INTERFACE ${CMAKE_SOURCE_DIR}/src)
 target_include_directories(engine_build_config INTERFACE ${CMAKE_SOURCE_DIR}/src/static_headers)
 target_compile_definitions(engine_build_config INTERFACE
     $<$<NOT:$<CONFIG:Release>>:TRACY_ENABLE>
-    ENGINE_ENABLE_AFTERMATH=$<BOOL:${_engineAftermathEnabled}>
     ENGINE_USE_MIMALLOC=$<BOOL:${ENGINE_USE_MIMALLOC}>
     ENGINE_SHADER_DIR="${ENGINE_SHADER_DIR_PATH}"
     ENGINE_MODELS_DIR="${ENGINE_MODELS_DIR_PATH}"
@@ -74,9 +68,8 @@ add_subdirectory(core)
 add_subdirectory(render)
 add_subdirectory(scene)
 
-add_library(engine_runtime SHARED core/vk_engine.cpp core/vk_engine.hpp)
+add_library(engine_runtime SHARED core/vk_engine.cpp core/vk_engine.hpp ui/engine_ui.cpp ui/engine_ui.hpp)
 target_compile_definitions(engine_runtime PRIVATE ENGINE_LOG_DLL=\"runtime\")
-target_compile_definitions(engine_runtime PUBLIC ENGINE_ENABLE_CHECKS=$<BOOL:${ENGINE_BUILD_CHECKS}>)
 target_link_libraries(engine_runtime
     PUBLIC
         engine_build_config

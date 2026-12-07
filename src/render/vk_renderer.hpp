@@ -1,8 +1,12 @@
 #pragma once
+#include "core/vk_allocator.hpp"
+#include "core/vk_asset_buffers.hpp"
 #include "core/vk_descriptors.hpp"
-#include "core/vk_resource_manager.hpp"
+#include "core/vk_frame_data.hpp"
+#include "core/vk_frame_sync.hpp"
 #include "core/vk_swapchain.hpp"
 #include "scene/vk_camera.hpp"
+#include "scene/vk_scene.hpp"
 #include "vk_dgc.hpp"
 #include "vk_shader_objects.hpp"
 
@@ -11,25 +15,58 @@ class VkTracyContext;
 class Renderer
 {
 public:
-    Renderer(Device& device, SwapChain& swapChain, ResourceManager& resourceManager,
+    Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allocator, FrameSync& frameSync,
+             const Scene& scene, const AssetBuffers& assetBuffers, FrameData& frameData,
              DescriptorManager& descriptorManager, ShaderObjects& shaderObjects, Camera& camera,
              VkTracyContext* tracyContext = nullptr, bool imguiEnabled = false);
+    ~Renderer();
+
+    Renderer(const Renderer&) = delete;
+    Renderer& operator=(const Renderer&) = delete;
+    Renderer(Renderer&&) = delete;
+    Renderer& operator=(Renderer&&) = delete;
 
     void setTracyContext(VkTracyContext* tracyContextIn);
-    void rebuildSwapchainResources() const;
+    void rebuildSwapchainResources();
     void drawFrame();
     void waitIdle() const;
+    [[nodiscard]] vk::Format getDepthFormat() const noexcept { return depthFormat; }
 
     uint32_t currentFrame = 0;
     // read once per recorded frame; the UI changes it between frames
     DebugViewSettings debugView;
 
 private:
+    struct AttachmentImage {
+        vk::raii::Image image = nullptr;
+        VmaAllocation memory = nullptr;
+        vk::raii::ImageView view = nullptr;
+    };
+
+    struct AttachmentDesc {
+        vk::Format format;
+        vk::ImageUsageFlags usage;
+        vk::ImageAspectFlags viewAspect;
+        // packed depth/stencil barriers need both aspects (VUID-VkImageMemoryBarrier2-image-03320)
+        vk::ImageAspectFlags barrierAspect;
+        vk::ImageLayout layout;
+        const char* debugName;
+    };
+
     void recordCommandBuffer(uint32_t imageIndex);
+    void createColorResources();
+    void createDepthResources();
+    void createAttachment(AttachmentImage& target, const AttachmentDesc& desc);
+    void destroyAttachment(AttachmentImage& target);
+    [[nodiscard]] vk::Format findDepthFormat() const;
+    [[nodiscard]] static bool hasStencilComponent(vk::Format format) noexcept;
 
     Device& device;
     SwapChain& swapChain;
-    ResourceManager& resourceManager;
+    const VkAllocator& allocator;
+    FrameSync& frameSync;
+    const AssetBuffers& assetBuffers;
+    FrameData& frameData;
     DescriptorManager& descriptorManager;
     ShaderObjects& shaderObjects;
     Camera& camera;
@@ -37,4 +74,9 @@ private:
     VkTracyContext* tracyContext = nullptr;
     // unused when imgui is compiled out
     [[maybe_unused]] bool imguiEnabled = false;
+
+    uint32_t frameNumber = 0;
+    vk::Format depthFormat = vk::Format::eUndefined;
+    AttachmentImage colorAttachment;
+    AttachmentImage depthAttachment;
 };

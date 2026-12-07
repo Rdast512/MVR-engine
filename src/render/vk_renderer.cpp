@@ -1,5 +1,7 @@
 #include "vk_renderer.hpp"
 #include "../Constants.h"
+#include "../static_headers/logger.hpp"
+#include "../util/debug.hpp"
 #include "../util/vk_tracy.hpp"
 #include "../util/vk_utils.hpp"
 #if ENGINE_ENABLE_IMGUI
@@ -7,27 +9,110 @@
     #include "imgui_impl_vulkan.h"
 #endif
 
+#include <array>
+#include <format>
 #include <stdexcept>
 
-Renderer::Renderer(Device& device, SwapChain& swapChain, ResourceManager& resourceManager,
+Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allocator, FrameSync& frameSync,
+                   const Scene& scene, const AssetBuffers& assetBuffers, FrameData& frameData,
                    DescriptorManager& descriptorManager, ShaderObjects& shaderObjects, Camera& camera,
                    VkTracyContext* tracyContext, bool imguiEnabled) :
-    device(device), swapChain(swapChain), resourceManager(resourceManager), descriptorManager(descriptorManager),
-    shaderObjects(shaderObjects), camera(camera), dgc(device, resourceManager, descriptorManager, shaderObjects),
+    device(device), swapChain(swapChain), allocator(allocator), frameSync(frameSync), assetBuffers(assetBuffers),
+    frameData(frameData), descriptorManager(descriptorManager), shaderObjects(shaderObjects), camera(camera),
+    dgc(device, allocator, scene, assetBuffers, frameData, descriptorManager, shaderObjects),
     tracyContext(tracyContext), imguiEnabled(imguiEnabled)
 {
     dgc.init();
 }
 
+Renderer::~Renderer()
+{
+    destroyAttachment(colorAttachment);
+    destroyAttachment(depthAttachment);
+}
+
 void Renderer::setTracyContext(VkTracyContext* tracyContextIn) { tracyContext = tracyContextIn; }
 
-void Renderer::rebuildSwapchainResources() const
+bool Renderer::hasStencilComponent(vk::Format format) noexcept
 {
-    resourceManager.updateSwapChainExtent(swapChain.swapChainExtent);
-    resourceManager.updateSwapChainImageFormat(swapChain.swapChainImageFormat);
-    resourceManager.setSwapChainImageCount(static_cast<uint32_t>(swapChain.swapChainImages.size()));
-    resourceManager.createColorResources();
-    resourceManager.createDepthResources();
+    return format == vk::Format::eD32SfloatS8Uint || format == vk::Format::eD24UnormS8Uint ||
+           format == vk::Format::eD16UnormS8Uint;
+}
+
+vk::Format Renderer::findDepthFormat() const
+{
+    // D32 last (BestPractices-NVIDIA-CreateImage-Depth32Format)
+    constexpr std::array kCandidates = {vk::Format::eD24UnormS8Uint, vk::Format::eD16Unorm, vk::Format::eD32Sfloat,
+                                        vk::Format::eD32SfloatS8Uint};
+    return findSupportedFormat(device.physicalDevice, kCandidates, vk::ImageTiling::eOptimal,
+                               vk::FormatFeatureFlagBits::eDepthStencilAttachment);
+}
+
+void Renderer::destroyAttachment(AttachmentImage& target)
+{
+    // view references the image, release it first
+    target.view = nullptr;
+    destroyVmaImage(allocator.allocator, target.image, target.memory);
+}
+
+void Renderer::createAttachment(AttachmentImage& target, const AttachmentDesc& desc)
+{
+    destroyAttachment(target);
+    allocator.createImage2D(swapChain.swapChainExtent.width, swapChain.swapChainExtent.height, 1, device.msaaSamples,
+                            desc.format, desc.usage, target.image, target.memory,
+                            std::format("{}Memory", desc.debugName));
+    setDebugName(device.vkdevice, target.image, desc.debugName);
+
+    vk::raii::CommandBuffer& cmd = frameSync.commandBuffers[0];
+    cmd.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+    transitionImageLayout(&cmd, target.image, vk::ImageLayout::eUndefined, desc.layout,
+                          {.aspectMask = desc.barrierAspect,
+                           .baseMipLevel = 0,
+                           .levelCount = 1,
+                           .baseArrayLayer = 0,
+                           .layerCount = 1});
+    submitAndWait(cmd, device.graphicsQueue);
+    target.view = createImageView(device.vkdevice, *target.image, desc.format, desc.viewAspect, 1);
+}
+
+void Renderer::createColorResources()
+{
+    if (swapChain.swapChainImageFormat == vk::Format::eUndefined) {
+        return;
+    }
+    createAttachment(colorAttachment,
+                     {.format = swapChain.swapChainImageFormat,
+                      .usage = vk::ImageUsageFlagBits::eTransientAttachment | vk::ImageUsageFlagBits::eColorAttachment,
+                      .viewAspect = vk::ImageAspectFlagBits::eColor,
+                      .barrierAspect = vk::ImageAspectFlagBits::eColor,
+                      .layout = vk::ImageLayout::eColorAttachmentOptimal,
+                      .debugName = "ColorImage"});
+}
+
+void Renderer::createDepthResources()
+{
+    depthFormat = findDepthFormat();
+    logInfo(std::format("Depth format selected: {}", vk::to_string(depthFormat)), "Renderer");
+
+    // view stays depth-only; barriers cover stencil too when separateDepthStencilLayouts is off
+    vk::ImageAspectFlags barrierAspect = vk::ImageAspectFlagBits::eDepth;
+    if (hasStencilComponent(depthFormat)) {
+        barrierAspect |= vk::ImageAspectFlagBits::eStencil;
+    }
+    createAttachment(depthAttachment,
+                     {.format = depthFormat,
+                      .usage = vk::ImageUsageFlagBits::eDepthStencilAttachment,
+                      .viewAspect = vk::ImageAspectFlagBits::eDepth,
+                      .barrierAspect = barrierAspect,
+                      .layout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                      .debugName = "DepthImage"});
+}
+
+void Renderer::rebuildSwapchainResources()
+{
+    frameSync.recreate(static_cast<uint32_t>(swapChain.swapChainImages.size()));
+    createColorResources();
+    createDepthResources();
     // aspect ratio follows the new extent
     camera.setFov(camera.getFovDegrees());
 }
@@ -35,15 +120,18 @@ void Renderer::rebuildSwapchainResources() const
 void Renderer::drawFrame()
 {
     ZoneScopedN("Renderer::drawFrame");
+    vmaSetCurrentFrameIndex(allocator.allocator, frameNumber++);
+    allocator.tracyPlotMemoryBudget();
+    assetBuffers.tracyPlotResources();
+    frameData.tracyPlotResources();
+
     auto& deviceRef = device.vkdevice;
     auto& graphicsQueue = device.graphicsQueue;
     auto& presentQueue = device.presentQueue;
     auto& swapChainKHR = swapChain.swapChain;
-    auto& fence = *resourceManager.inFlightFences[currentFrame];
-    auto& presentSemaphore = *resourceManager.presentCompleteSemaphore[currentFrame];
-    auto& commandBuffer = resourceManager.commandBuffers[currentFrame];
-
-    resourceManager.tracyPlotResources();
+    auto& fence = *frameSync.inFlightFences[currentFrame];
+    auto& presentSemaphore = *frameSync.presentCompleteSemaphore[currentFrame];
+    auto& commandBuffer = frameSync.commandBuffers[currentFrame];
 
     {
         ZoneScopedN("FenceWait");
@@ -85,13 +173,13 @@ void Renderer::drawFrame()
 
     const vk::CommandBufferSubmitInfo commandBufferInfo = {.commandBuffer = *commandBuffer};
 
-    auto& renderSemaphore = *resourceManager.renderFinishedSemaphore[imageIndex];
+    auto& renderSemaphore = *frameSync.renderFinishedSemaphore[imageIndex];
     const vk::SemaphoreSubmitInfo signalSemaphoreInfo = {.semaphore = renderSemaphore,
                                                          .stageMask = vk::PipelineStageFlagBits2::eBottomOfPipe};
 
     {
         ZoneScopedN("UpdateUBO");
-        resourceManager.updateUniformBuffers(currentFrame, debugView.packed());
+        frameData.updateFrame(currentFrame, debugView.packed());
     }
 
     const vk::SubmitInfo2 submitInfo{.waitSemaphoreInfoCount = 1,
@@ -128,8 +216,7 @@ void Renderer::drawFrame()
 void Renderer::recordCommandBuffer(uint32_t imageIndex)
 {
     ZoneScoped;
-    auto& commandBuffers = resourceManager.commandBuffers;
-    auto& cmd = commandBuffers[currentFrame];
+    auto& cmd = frameSync.commandBuffers[currentFrame];
 
 #ifdef TRACY_ENABLE
     const bool gpuTrace = tracyContext != nullptr && tracyContext->isActive();
@@ -155,7 +242,7 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
     const vk::ClearValue clearColor = vk::ClearColorValue(0.0f, 0.0f, 0.0f, 0.0f);
     const vk::ClearValue clearDepth = vk::ClearDepthStencilValue(1.0f, 0);
     const vk::RenderingAttachmentInfo colorAttachmentInfo = {
-        .imageView = resourceManager.colorAttachment.view,
+        .imageView = colorAttachment.view,
         .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
         .resolveMode = vk::ResolveModeFlagBits::eAverage,
         .resolveImageView = swapChain.swapChainImageViews[imageIndex],
@@ -163,7 +250,7 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
         .loadOp = vk::AttachmentLoadOp::eClear,
         .storeOp = vk::AttachmentStoreOp::eStore,
         .clearValue = clearColor};
-    const vk::RenderingAttachmentInfo depthAttachmentInfo = {.imageView = resourceManager.depthAttachment.view,
+    const vk::RenderingAttachmentInfo depthAttachmentInfo = {.imageView = depthAttachment.view,
                                                              .imageLayout =
                                                                  vk::ImageLayout::eDepthStencilAttachmentOptimal,
                                                              .loadOp = vk::AttachmentLoadOp::eClear,
@@ -193,7 +280,11 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
         cmd.bindSamplerHeapEXT(descriptorManager.samplerHeapInfo);
 
         // bind once: preprocess snapshots this state; it persists into the render pass
-        dgc.recordPreprocess(cmd, rasterVariant);
+        if (shaderObjects.isDgcEnabled) {
+            dgc.recordPreprocess(cmd, rasterVariant);
+        } else {
+            dgc.recordIndirectBarrier(cmd);
+        }
     }
 
     cmd.beginRendering(renderingInfo);
@@ -202,7 +293,11 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
 #ifdef TRACY_ENABLE
         TracyVkNamedZone(gpuCtx, gpuZoneDrawCalls, *cmd, "GPU_DrawCalls", gpuTrace);
 #endif
-        dgc.recordExecute(cmd, rasterVariant);
+        if (shaderObjects.isDgcEnabled) {
+            dgc.recordExecute(cmd, rasterVariant);
+        } else {
+            dgc.recordIndirectDraw(cmd);
+        }
     }
 
 #if ENGINE_ENABLE_IMGUI

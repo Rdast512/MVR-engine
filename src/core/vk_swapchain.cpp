@@ -2,14 +2,15 @@
 
 #include "../util/debug.hpp"
 #include "../static_headers/logger.hpp"
+#include "../util/vk_tracy.hpp"
+
+#include <algorithm>
 
 namespace
 {
 // triple buffering unless the surface demands more
 constexpr uint32_t kPreferredImageCount = 3;
 } // namespace
-
-// TODO use swapchain maintenance1 special fence so i can remove other present fences
 
 SwapChain::SwapChain(SDL_Window *window, const Device &device)
     : window(window),
@@ -26,18 +27,21 @@ void SwapChain::init() {
 }
 
 vk::SurfaceFormatKHR SwapChain::chooseSwapSurfaceFormat(
-    const std::vector<vk::SurfaceFormatKHR> &availableFormats) {
+    const std::vector<vk::SurfaceFormat2KHR> &availableFormats) {
     for (const auto &availableFormat : availableFormats) {
-        if (availableFormat.format == vk::Format::eB8G8R8A8Srgb &&
-            availableFormat.colorSpace == vk::ColorSpaceKHR::eSrgbNonlinear) {
-            return availableFormat;
+        if (availableFormat.surfaceFormat.format == vk::Format::eB8G8R8A8Srgb &&
+            availableFormat.surfaceFormat.colorSpace == vk::ColorSpaceKHR::eSrgbNonlinear) {
+            return availableFormat.surfaceFormat;
         }
     }
-    return availableFormats[0];
+    return availableFormats[0].surfaceFormat;
 }
 
 vk::PresentModeKHR SwapChain::chooseSwapPresentMode(
-    const std::vector<vk::PresentModeKHR> &availablePresentModes) {
+    const std::vector<vk::PresentModeKHR> &availablePresentModes) const {
+    if (isUncapped && std::ranges::contains(availablePresentModes, vk::PresentModeKHR::eImmediate)) {
+        return vk::PresentModeKHR::eImmediate;
+    }
     for (const auto &availablePresentMode : availablePresentModes) {
         if (availablePresentMode == vk::PresentModeKHR::eFifoLatestReady) {
             return availablePresentMode;
@@ -64,14 +68,14 @@ vk::Extent2D SwapChain::chooseSwapExtent(
 }
 
 
-void SwapChain::createSwapChain() {
+void SwapChain::createSwapChain(vk::SwapchainKHR oldSwapChain) {
 
-    // caps2 avoids the legacy-gpdsc2 validation warning
+    // caps2 / formats2 avoid the legacy-gpdsc2 validation warning
     const vk::PhysicalDeviceSurfaceInfo2KHR surfaceInfo{.surface = *surface};
     const vk::SurfaceCapabilitiesKHR surfaceCapabilities =
         physicalDevice.getSurfaceCapabilities2KHR(surfaceInfo).surfaceCapabilities;
     swapChainSurfaceFormat =
-        chooseSwapSurfaceFormat(physicalDevice.getSurfaceFormatsKHR(surface));
+        chooseSwapSurfaceFormat(physicalDevice.getSurfaceFormats2KHR(surfaceInfo));
     swapChainImageFormat = swapChainSurfaceFormat.format;
     swapChainExtent = chooseSwapExtent(surfaceCapabilities);
     uint32_t minImageCount = std::max(kPreferredImageCount, surfaceCapabilities.minImageCount);
@@ -130,7 +134,8 @@ void SwapChain::createSwapChain() {
         .preTransform = surfaceCapabilities.currentTransform,
         .compositeAlpha = vk::CompositeAlphaFlagBitsKHR::eOpaque,
         .presentMode = chosenPresentMode,
-        .clipped = true};
+        .clipped = true,
+        .oldSwapchain = oldSwapChain};
 
     swapChain = vk::raii::SwapchainKHR(vkDevice, swapChainCreateInfo);
     swapChainImages = swapChain.getImages();
@@ -152,14 +157,13 @@ void SwapChain::createImageViews() {
     }
 }
 
-void SwapChain::cleanupSwapChain() {
-    swapChainImageViews.clear();
-    swapChain = nullptr;
-}
-
 void SwapChain::recreateSwapChain() {
+    ZoneScopedN("SwapChain::recreateSwapChain");
+    TracyMessageL("Swapchain recreated");
     vkDevice.waitIdle();
-    cleanupSwapChain();
-    createSwapChain();
+    // destroyed after the new swapchain is created from it
+    const vk::raii::SwapchainKHR oldSwapChain = std::move(swapChain);
+    swapChainImageViews.clear();
+    createSwapChain(*oldSwapChain);
     createImageViews();
 }

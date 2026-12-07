@@ -10,6 +10,8 @@ struct TextureAsset {
     vk::raii::ImageView textureImageView = nullptr;
     VmaAllocation textureImageMemory = nullptr;
     uint32_t descriptorHeapIndex = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
 };
 
 
@@ -60,10 +62,6 @@ struct PrimitiveDraw
     uint32_t vertexCount = 0;
     uint32_t firstIndex = 0;
     uint32_t indexCount = 0;
-    uint32_t morphFirst = 0;
-    uint32_t morphCount = 0;
-    // kNoneIndex: the mesh has no default weights (all zero)
-    uint32_t morphWeightFirst = kNoneIndex;
 };
 
 namespace NodeFlag
@@ -84,22 +82,6 @@ struct NodeDraw
     uint32_t flags = 0;
 };
 
-struct MorphTarget
-{
-    uint32_t posOffset = kNoneIndex;
-    uint32_t nrmOffset = kNoneIndex;
-    uint32_t tanOffset = kNoneIndex;
-};
-
-// GPU mirror of MorphTarget: delta offsets relative to the model's morph slices, kNoneIndex = absent
-struct GpuMorphTarget
-{
-    uint32_t posOffset = kNoneIndex;
-    uint32_t nrmOffset = kNoneIndex;
-    uint32_t tanOffset = kNoneIndex;
-};
-static_assert(sizeof(GpuMorphTarget) == 12);
-
 namespace GpuMaterialFlag
 {
     inline constexpr uint32_t AlphaOpaque = 0;
@@ -108,6 +90,8 @@ namespace GpuMaterialFlag
     inline constexpr uint32_t AlphaModeMask = 3u;
     inline constexpr uint32_t DoubleSided = 1u << 2;
     inline constexpr uint32_t Unlit = 1u << 3;
+    // KHR_materials_pbrSpecularGlossiness: base-color slot holds diffuse, metal-rough slot specular-glossiness
+    inline constexpr uint32_t SpecularGlossiness = 1u << 4;
 } // namespace GpuMaterialFlag
 
 struct alignas(16) GpuMaterial
@@ -139,13 +123,22 @@ struct alignas(16) GpuMaterial
     uint8_t occlusionUv = 0;
     uint8_t emissiveUv = 0;
 
+    uint8_t pad0 = 0;
+    uint8_t pad1 = 0;
+    uint8_t pad2 = 0;
+    // read only under GpuMaterialFlag::SpecularGlossiness
+    glm::vec3 specularFactor{1.0f};
+    float glossinessFactor = 1.0f;
+    std::array<uint32_t, 3> pad3{};
+
     bool operator==(const GpuMaterial&) const = default;
 };
-// types.slang pads the 97 B of fields to this stride
-static_assert(sizeof(GpuMaterial) == 112);
+static_assert(sizeof(GpuMaterial) == 128);
 static_assert(offsetof(GpuMaterial, baseColorTex) == 52);
 static_assert(offsetof(GpuMaterial, baseColorSamp) == 72);
 static_assert(offsetof(GpuMaterial, emissiveUv) == 96);
+static_assert(offsetof(GpuMaterial, specularFactor) == 100);
+static_assert(offsetof(GpuMaterial, glossinessFactor) == 112);
 
 // GPU mirror of one primitive. Values are relative to the owning model's slices (GpuModel)
 struct GpuPrimitive
@@ -158,14 +151,8 @@ struct GpuPrimitive
     uint32_t vertexCount = 0;
     uint32_t firstIndex = 0;
     uint32_t indexCount = 0;
-    // rows of the model's morph target slice; deltas are indexed by vertex - firstVertex
-    uint32_t morphFirst = 0;
-    uint32_t morphCount = 0;
-    // row of the model's morph weight slice, kNoneIndex = no default weights
-    uint32_t morphWeightFirst = kNoneIndex;
 };
-static_assert(sizeof(GpuPrimitive) == 40);
-static_assert(offsetof(GpuPrimitive, morphFirst) == 28);
+static_assert(sizeof(GpuPrimitive) == 28);
 
 // GPU mirror of NodeDraw, model-relative; read by culling and ray tracing, the raster path uses GpuNodeInstance
 struct GpuNode
@@ -440,13 +427,6 @@ struct AuxBlob
     std::vector<std::pair<std::string, std::string>> extensions;
 };
 
-struct GpuUniformBufferObject
-{
-    alignas(16) glm::mat4 model;
-    alignas(16) glm::mat4 view;
-    alignas(16) glm::mat4 proj;
-};
-
 
 struct alignas(16) GpuCameraData {
     // Primary Matrices
@@ -502,10 +482,7 @@ namespace GpuModelAttribute
     inline constexpr uint32_t Normals = 1u << 0;
     inline constexpr uint32_t Tangents = 1u << 1;
     inline constexpr uint32_t Uv1 = 1u << 2;
-    inline constexpr uint32_t Joints = 1u << 3;
-    inline constexpr uint32_t Weights = 1u << 4;
-    inline constexpr uint32_t Indices = 1u << 5;
-    inline constexpr uint32_t Morphs = 1u << 6;
+    inline constexpr uint32_t Indices = 1u << 3;
 } // namespace GpuModelAttribute
 
 // slice addresses of one loaded model; data inside a slice is model-relative. 0 = stream absent
@@ -518,20 +495,13 @@ struct GpuModel
     vk::DeviceAddress normals = 0;
     vk::DeviceAddress tangents = 0;
     vk::DeviceAddress uv1 = 0;
-    vk::DeviceAddress joints = 0;
-    vk::DeviceAddress weights = 0;
     vk::DeviceAddress indices = 0;
-    vk::DeviceAddress morphPos = 0;
-    vk::DeviceAddress morphNrm = 0;
-    vk::DeviceAddress morphTan = 0;
-    vk::DeviceAddress morphTargets = 0;
-    vk::DeviceAddress morphWeights = 0;
     vk::DeviceAddress nodes = 0;
     uint32_t attributeMask = 0;
     uint32_t nodeCount = 0;
 };
-static_assert(sizeof(GpuModel) == 136);
-static_assert(offsetof(GpuModel, attributeMask) == 128);
+static_assert(sizeof(GpuModel) == 80);
+static_assert(offsetof(GpuModel, attributeMask) == 72);
 
 // per-frame entry point for every shader: the only address the push data carries
 struct GpuFrameRoot
@@ -565,24 +535,6 @@ struct GpuFrameRoot
 static_assert(sizeof(GpuFrameRoot) == 104);
 static_assert(offsetof(GpuFrameRoot, lightCount) == 80);
 
-
-struct EngineSettings
-{
-    uint8_t xResolution;
-    uint8_t yResolution;
-    uint8_t mipmapLevel;
-    bool hdr;
-    bool fullscreen;
-    bool vsync;
-    bool debug;
-    bool windowed;
-};
-
-enum class DescriptorBindingMode : uint8_t
-{
-    LegacySets = 0,
-    DescriptorHeaps = 1,
-};
 
 struct HardwareCapabilities
 {
@@ -625,10 +577,4 @@ struct HardwareCapabilities
     // optional NV extensions: enabled only when supported; property structs above stay zeroed otherwise
     bool hasClusterAccelerationStructure = false;
     bool hasPartitionedAccelerationStructure = false;
-};
-
-struct EngineContext
-{
-    EngineSettings settings;
-    HardwareCapabilities hardwareCapabilities;
 };

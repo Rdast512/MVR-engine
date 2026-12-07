@@ -14,15 +14,20 @@ struct DrawContext
     GpuPrimitive primitive;
 };
 
-DrawContext loadDrawContext(MeshPushData push)
+DrawContext loadDrawContext(uint64_t frameRoot, uint drawIndex)
 {
     DrawContext draw;
-    draw.root = bdaPtr<GpuFrameRoot>(push.frameRoot)[0];
-    draw.record = bdaPtr<GpuDrawRecord>(draw.root.drawRecords)[push.drawIndex];
+    draw.root = bdaPtr<GpuFrameRoot>(frameRoot)[0];
+    draw.record = bdaPtr<GpuDrawRecord>(draw.root.drawRecords)[drawIndex];
     draw.nodeInstance = bdaPtr<GpuNodeInstance>(draw.root.nodeInstances)[draw.record.nodeInstanceIndex];
     draw.model = bdaPtr<GpuModel>(draw.root.models)[draw.nodeInstance.modelIndex];
     draw.primitive = bdaPtr<GpuPrimitive>(draw.root.primitives)[draw.record.primitiveIndex];
     return draw;
+}
+
+DrawContext loadDrawContext(MeshPushData push)
+{
+    return loadDrawContext(push.frameRoot, push.drawIndex);
 }
 
 GpuCameraData loadCamera(GpuFrameRoot root)

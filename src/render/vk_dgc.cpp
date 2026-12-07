@@ -32,7 +32,7 @@ namespace
         vk::ShaderStageFlagBits::eMeshEXT | vk::ShaderStageFlagBits::eFragment;
 
     // NVIDIA 616.92: one execute with > 96 sequences drops/garbles sequences nondeterministically
-    // (and faults with a non-4 KiB preprocess offset); split into chunks of at most 96
+    // (and faults with a non-4 KiB preprocess offset); split into chunks of at most 95
     constexpr uint32_t kMaxSequencesPerExecute = 95;
     // each chunk's preprocess region starts page-aligned; reported 256 B alignment is not enough
     constexpr vk::DeviceSize kPreprocessChunkAlignment = 4096;
@@ -62,10 +62,11 @@ namespace
     }
 } // namespace
 
-DeviceGeneratedCommands::DeviceGeneratedCommands(Device& device, ResourceManager& resourceManager,
+DeviceGeneratedCommands::DeviceGeneratedCommands(Device& device, const VkAllocator& allocator, const Scene& scene,
+                                                 const AssetBuffers& assetBuffers, FrameData& frameData,
                                                  DescriptorManager& descriptorManager, ShaderObjects& shaderObjects) :
-    device(device), resourceManager(resourceManager), descriptorManager(descriptorManager),
-    shaderObjects(shaderObjects)
+    device(device), allocator(allocator), scene(scene), assetBuffers(assetBuffers), frameData(frameData),
+    descriptorManager(descriptorManager), shaderObjects(shaderObjects)
 {
 }
 
@@ -78,9 +79,16 @@ DeviceGeneratedCommands::~DeviceGeneratedCommands()
 
 void DeviceGeneratedCommands::init()
 {
-
-    if (descriptorManager.descriptorBindingMode != DescriptorBindingMode::DescriptorHeaps) {
-        throw std::runtime_error("DGC requires descriptor heaps for PUSH_DATA tokens");
+    if (!shaderObjects.isDgcEnabled) {
+        const uint32_t maxIndirect =
+            std::max(1u, device.capabilities.properties2.properties.limits.maxDrawIndirectCount);
+        const uint32_t initialCapacity = std::min(std::max(scene.objectStorage.size(), 1u), maxIndirect);
+        for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
+            ensureFrameCapacity(frame, initialCapacity);
+        }
+        logInfo(std::format("DGC off (ENGINE_DGC=1 enables it): sequence buffers only (initial={})", initialCapacity),
+                "DGC");
+        return;
     }
 
     const auto& props = device.capabilities.deviceGeneratedCommands;
@@ -110,7 +118,7 @@ void DeviceGeneratedCommands::init()
     createStateCommandBuffers();
 
     const uint32_t initialCapacity =
-        std::min(std::max(resourceManager.objectStorage.size(), 1u), props.maxIndirectSequenceCount);
+        std::min(std::max(scene.objectStorage.size(), 1u), props.maxIndirectSequenceCount);
     for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
         ensureFrameCapacity(frame, initialCapacity);
     }
@@ -209,14 +217,19 @@ void DeviceGeneratedCommands::ensureFrameCapacity(uint32_t frameSlot, uint32_t m
     // zone only on growth: reallocation stalls the frame
     ZoneScopedN("DeviceGeneratedCommands::ensureFrameCapacity");
 
-    const auto& props = device.capabilities.deviceGeneratedCommands;
+    const uint32_t maxSequences = shaderObjects.isDgcEnabled
+        ? device.capabilities.deviceGeneratedCommands.maxIndirectSequenceCount
+        : std::max(1u, device.capabilities.properties2.properties.limits.maxDrawIndirectCount);
+
     uint32_t newCapacity = sequenceCapacity[frameSlot] == 0 ? minSequences : sequenceCapacity[frameSlot];
     while (newCapacity < minSequences) {
         newCapacity *= 2;
     }
-    newCapacity = std::min(newCapacity, props.maxIndirectSequenceCount);
-    if (newCapacity < minSequences) {
-        throw std::runtime_error("DGC sequence count exceeds maxIndirectSequenceCount");
+    if (shaderObjects.isDgcEnabled) {
+        newCapacity = std::min(newCapacity, maxSequences);
+        if (newCapacity < minSequences) {
+            throw std::runtime_error("DGC sequence count exceeds maxIndirectSequenceCount");
+        }
     }
 
     logInfo(std::format("DGC frame {} capacity {} -> {} (need {}, stride={})", frameSlot,
@@ -224,7 +237,9 @@ void DeviceGeneratedCommands::ensureFrameCapacity(uint32_t frameSlot, uint32_t m
              "DGC");
     destroyFrameResources(frameSlot);
     allocateSequenceBuffer(frameSlot, newCapacity);
-    allocatePreprocessBuffer(frameSlot, newCapacity);
+    if (shaderObjects.isDgcEnabled) {
+        allocatePreprocessBuffer(frameSlot, newCapacity);
+    }
 }
 
 void DeviceGeneratedCommands::allocateSequenceBuffer(uint32_t frameSlot, uint32_t capacity)
@@ -235,13 +250,13 @@ void DeviceGeneratedCommands::allocateSequenceBuffer(uint32_t frameSlot, uint32_
     VmaAllocation memory = nullptr;
     createBuffer(bufferSize, vk::BufferUsageFlagBits2::eIndirectBuffer | vk::BufferUsageFlagBits2::eShaderDeviceAddress,
                  vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent, buffer, memory,
-                 resourceManager.allocator.allocator, device.vkdevice, device.queueFamilyIndices,
+                 allocator.allocator, device.vkdevice, device.queueFamilyIndices,
                  std::format("DgcSequences_{}", frameSlot));
 
     sequenceBuffers[frameSlot] = std::move(buffer);
     sequenceMemory[frameSlot] = memory;
     void* mapped = nullptr;
-    vmaMapMemory(resourceManager.allocator.allocator, memory, &mapped);
+    vmaMapMemory(allocator.allocator, memory, &mapped);
     sequenceMapped[frameSlot] = mapped;
     sequenceAddresses[frameSlot] = device.vkdevice.getBufferAddress({.buffer = *sequenceBuffers[frameSlot]});
     sequenceCapacity[frameSlot] = capacity;
@@ -260,15 +275,15 @@ void DeviceGeneratedCommands::allocatePreprocessBuffer(uint32_t frameSlot, uint3
         return;
     }
     const vk::DeviceSize chunkStride = alignUp(chunkSize, kPreprocessChunkAlignment);
-    const uint32_t chunkCount = (capacity + kMaxSequencesPerExecute - 1) / kMaxSequencesPerExecute;
-    const vk::DeviceSize preprocessSize = chunkStride * chunkCount;
+    const uint32_t chunks = (capacity + kMaxSequencesPerExecute - 1) / kMaxSequencesPerExecute;
+    const vk::DeviceSize preprocessSize = chunkStride * chunks;
 
     vk::raii::Buffer buffer({});
     VmaAllocation memory = nullptr;
     // own block puts the buffer at offset 0, so every chunk region is 4 KiB aligned
     createBuffer(preprocessSize,
                  vk::BufferUsageFlagBits2::ePreprocessBufferEXT | vk::BufferUsageFlagBits2::eShaderDeviceAddress,
-                 vk::MemoryPropertyFlagBits::eDeviceLocal, buffer, memory, resourceManager.allocator.allocator,
+                 vk::MemoryPropertyFlagBits::eDeviceLocal, buffer, memory, allocator.allocator,
                  device.vkdevice, device.queueFamilyIndices, std::format("DgcPreprocess_{}", frameSlot),
                  VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT);
 
@@ -285,15 +300,14 @@ void DeviceGeneratedCommands::destroyFrameResources(uint32_t frameSlot)
 {
     ZoneScopedN("DeviceGeneratedCommands::destroyFrameResources");
     if (sequenceMapped[frameSlot] != nullptr && sequenceMemory[frameSlot] != nullptr) {
-        vmaUnmapMemory(resourceManager.allocator.allocator, sequenceMemory[frameSlot]);
+        vmaUnmapMemory(allocator.allocator, sequenceMemory[frameSlot]);
         sequenceMapped[frameSlot] = nullptr;
     }
-    destroyVmaBuffer(resourceManager.allocator.allocator, sequenceBuffers[frameSlot], sequenceMemory[frameSlot],
-                     "GPU/DgcSequences");
+    destroyVmaBuffer(allocator.allocator, sequenceBuffers[frameSlot], sequenceMemory[frameSlot], "GPU/DgcSequences");
     sequenceAddresses[frameSlot] = 0;
     sequenceCapacity[frameSlot] = 0;
 
-    destroyVmaBuffer(resourceManager.allocator.allocator, preprocessBuffers[frameSlot], preprocessMemory[frameSlot],
+    destroyVmaBuffer(allocator.allocator, preprocessBuffers[frameSlot], preprocessMemory[frameSlot],
                      "GPU/DgcPreprocess");
     preprocessAddresses[frameSlot] = 0;
     preprocessSizes[frameSlot] = 0;
@@ -305,17 +319,17 @@ void DeviceGeneratedCommands::updateSequences(uint32_t frameSlot)
     ZoneScopedN("DeviceGeneratedCommands::updateSequences");
     sequenceCount = 0;
     recordedFrame = frameSlot;
-    if (resourceManager.asset(AssetBuffer::Primitives).address == 0) {
+    if (assetBuffers.asset(AssetBuffer::Primitives).address == 0) {
         return;
     }
 
-    const auto& storage = resourceManager.objectStorage;
+    const auto& storage = scene.objectStorage;
     const uint32_t entityCount = storage.size();
     if (entityCount == 0) {
         return;
     }
 
-    const auto& geometry = resourceManager.geometryStore;
+    const auto& geometry = scene.geometryStore;
     const uint32_t maxGroupsX = maxMeshGroupsX(device.capabilities);
 
     // visits every (node instance, primitive) with meshlets; a mesh placed by n nodes is visited n times
@@ -325,10 +339,10 @@ void DeviceGeneratedCommands::updateSequences(uint32_t frameSlot)
             if ((storage.flags[id] & EntityFlag::Active) == 0 || storage.modelIds[id] == kInvalidModelId) {
                 continue;
             }
-            const ElementRange nodes = resourceManager.modelAllocations[storage.modelIds[id]].nodes;
+            const ElementRange nodes = assetBuffers.modelAllocations[storage.modelIds[id]].nodes;
             for (uint32_t k = 0; k < nodes.count; ++k) {
                 const NodeDraw& node = geometry.nodeDraws[nodes.first + k];
-                const uint32_t nodeInstance = resourceManager.entityNodeInstanceFirst[id] + k;
+                const uint32_t nodeInstance = frameData.entityNodeInstanceFirst[id] + k;
                 for (uint32_t p = node.firstPrimitive; p < node.firstPrimitive + node.primitiveCount; ++p) {
                     const uint32_t meshletCount = geometry.primitiveDraws[p].meshlets.meshletCount;
                     if (meshletCount > 0) {
@@ -347,7 +361,7 @@ void DeviceGeneratedCommands::updateSequences(uint32_t frameSlot)
         });
     }
     // the frame root reports 0 records when nothing draws
-    GpuDrawRecord* records = resourceManager.mapDrawRecords(frameSlot, needed);
+    GpuDrawRecord* records = frameData.mapDrawRecords(frameSlot, needed);
     if (needed == 0) {
         return;
     }
@@ -355,7 +369,7 @@ void DeviceGeneratedCommands::updateSequences(uint32_t frameSlot)
     ensureFrameCapacity(frameSlot, needed);
     auto* sequences = static_cast<MeshDgcSequence*>(sequenceMapped[frameSlot]);
 
-    const vk::DeviceAddress frameRoot = resourceManager.frameRootAddress(frameSlot);
+    const vk::DeviceAddress frameRoot = frameData.frameRootAddress(frameSlot);
     // one draw record per sequence, same index
     auto fillSequences = [&](uint32_t nodeInstance, uint32_t primitive, uint32_t meshletCount) {
         // meshlet batches past maxMeshWorkGroupCount split into more sequences
@@ -408,9 +422,17 @@ uint32_t DeviceGeneratedCommands::chunkCount() const
     return (sequenceCount + kMaxSequencesPerExecute - 1) / kMaxSequencesPerExecute;
 }
 
+void DeviceGeneratedCommands::requireEnabled(std::string_view caller) const
+{
+    if (!shaderObjects.isDgcEnabled) {
+        throw std::logic_error(std::format("DeviceGeneratedCommands::{} without ENGINE_DGC=1", caller));
+    }
+}
+
 void DeviceGeneratedCommands::recordPreprocess(vk::raii::CommandBuffer& cmd, RasterVariant variant) const
 {
     ZoneScopedN("DeviceGeneratedCommands::recordPreprocess");
+    requireEnabled("recordPreprocess");
     if (sequenceCount == 0 || !explicitPreprocess) {
         return;
     }
@@ -442,6 +464,7 @@ void DeviceGeneratedCommands::recordPreprocess(vk::raii::CommandBuffer& cmd, Ras
 void DeviceGeneratedCommands::recordExecute(vk::raii::CommandBuffer& cmd, RasterVariant variant) const
 {
     ZoneScopedN("DeviceGeneratedCommands::recordExecute");
+    requireEnabled("recordExecute");
     if (sequenceCount == 0) {
         return;
     }
@@ -450,5 +473,39 @@ void DeviceGeneratedCommands::recordExecute(vk::raii::CommandBuffer& cmd, Raster
         vk::GeneratedCommandsInfoEXT info{};
         fillGeneratedCommandsInfo(info, recordedFrame, chunk, variant);
         cmd.executeGeneratedCommandsEXT(explicitPreprocess ? vk::True : vk::False, info);
+    }
+}
+
+void DeviceGeneratedCommands::recordIndirectBarrier(const vk::raii::CommandBuffer& cmd) const
+{
+    if (sequenceCount == 0) {
+        return;
+    }
+    const vk::MemoryBarrier2 hostBarrier{
+        .srcStageMask = vk::PipelineStageFlagBits2::eHost,
+        .srcAccessMask = vk::AccessFlagBits2::eHostWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect,
+        .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead,
+    };
+    cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &hostBarrier});
+}
+
+void DeviceGeneratedCommands::recordIndirectDraw(const vk::raii::CommandBuffer& cmd) const
+{
+    ZoneScopedN("DeviceGeneratedCommands::recordIndirectDraw");
+    if (sequenceCount == 0) {
+        return;
+    }
+
+    const uint32_t maxDraws =
+        std::max(1u, device.capabilities.properties2.properties.limits.maxDrawIndirectCount);
+    const vk::DeviceAddress frameRoot = frameData.frameRootAddress(recordedFrame);
+    for (uint32_t first = 0; first < sequenceCount; first += maxDraws) {
+        const uint32_t count = std::min(sequenceCount - first, maxDraws);
+        const MeshPushData push{.frameRoot = frameRoot, .drawIndex = first, .meshletCount = 0};
+        cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &push, .size = sizeof(push)}});
+        const vk::DeviceSize drawOffset =
+            vk::DeviceSize{first} * sizeof(MeshDgcSequence) + offsetof(MeshDgcSequence, draw);
+        cmd.drawMeshTasksIndirectEXT(*sequenceBuffers[recordedFrame], drawOffset, count, sizeof(MeshDgcSequence));
     }
 }

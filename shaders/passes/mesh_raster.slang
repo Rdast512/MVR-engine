@@ -6,18 +6,17 @@
 
 [[vk::push_constant]] ConstantBuffer<MeshPushData> push;
 
-[shader("mesh")]
-[numthreads(kGroupSize, 1, 1)]
-[outputtopology("triangle")]
-void meshMain(
-    uint gtid : SV_GroupThreadID,
-    uint gid  : SV_GroupID,
+void rasterMeshlet(
+    uint gtid,
+    uint gid,
+    MeshPushData drawPush,
     out vertices MeshVertexOut verts[kMaxMeshletVertices],
-    out indices uint3 tris[kMaxMeshletTriangles])
+    out indices uint3 tris[kMaxMeshletTriangles],
+    out primitives MeshPrimitiveOut prims[kMaxMeshletTriangles])
 {
-    DrawContext draw = loadDrawContext(push);
+    DrawContext draw = loadDrawContext(drawPush);
     const uint meshletIndex = draw.record.meshletOffset + gid;
-    if (gid >= push.meshletCount || meshletIndex >= draw.primitive.meshletCount)
+    if (gid >= drawPush.meshletCount || meshletIndex >= draw.primitive.meshletCount)
     {
         SetMeshOutputCounts(0, 0);
         return;
@@ -46,5 +45,37 @@ void meshMain(
     for (uint ti = gtid; ti < primCount; ti += kGroupSize)
     {
         tris[ti] = loadFrontFacingTriangle(draw, meshlet, ti);
+        prims[ti].drawIndex = drawPush.drawIndex;
     }
+}
+
+[shader("mesh")]
+[numthreads(kGroupSize, 1, 1)]
+[outputtopology("triangle")]
+void meshMain(
+    uint gtid : SV_GroupThreadID,
+    uint gid  : SV_GroupID,
+    out vertices MeshVertexOut verts[kMaxMeshletVertices],
+    out indices uint3 tris[kMaxMeshletTriangles],
+    out primitives MeshPrimitiveOut prims[kMaxMeshletTriangles])
+{
+    rasterMeshlet(gtid, gid, push, verts, tris, prims);
+}
+
+[shader("mesh")]
+[numthreads(kGroupSize, 1, 1)]
+[outputtopology("triangle")]
+void meshIndirectMain(
+    uint gtid      : SV_GroupThreadID,
+    uint gid       : SV_GroupID,
+    uint drawIndex : SV_DrawIndex,
+    out vertices MeshVertexOut verts[kMaxMeshletVertices],
+    out indices uint3 tris[kMaxMeshletTriangles],
+    out primitives MeshPrimitiveOut prims[kMaxMeshletTriangles])
+{
+    MeshPushData indirectPush;
+    indirectPush.frameRoot = push.frameRoot;
+    indirectPush.drawIndex = push.drawIndex + drawIndex;
+    indirectPush.meshletCount = 0xffffffffu;
+    rasterMeshlet(gtid, gid, indirectPush, verts, tris, prims);
 }

@@ -212,7 +212,7 @@ namespace
         return result;
     }
 
-    // unsigned data (indices, JOINTS_n): UINT32, UINT16, UINT8
+    // unsigned data (indices): UINT32, UINT16, UINT8
     static std::vector<uint32_t> readAccessorU32(const tg3_model& model, int32_t accessorIdx)
     {
         const std::optional<AccessorView> view = viewAccessor(model, accessorIdx);
@@ -353,6 +353,9 @@ namespace
         bool collectImageUses = false;
         // every heap index the model got from a texture load (may repeat)
         std::vector<uint32_t> textureRefs{};
+        // primitives that lacked the stream and got it generated
+        uint32_t generatedNormalPrimitives = 0;
+        uint32_t generatedTangentPrimitives = 0;
     };
 
     static std::string extrasJsonOf(const tg3_extras_ext& ext)
@@ -735,10 +738,22 @@ namespace
         parseTextureTransform(findExtensionValue(ext, "KHR_texture_transform"), uv, xform);
     }
 
-    static MaterialTextureRef parseExtensionTexture(GltfLoadCtx& ctx, const tg3_value* textureInfo,
-                                                    TextureColorSpace colorSpace, std::string_view slot)
+    static glm::vec4 valueAsVec4(const tg3_value* value, glm::vec4 fallback)
+    {
+        if (value == nullptr || value->type != TG3_VALUE_ARRAY || value->array_data == nullptr || value->array_count < 4) {
+            return fallback;
+        }
+        return {valueAsFloat(&value->array_data[0], fallback.x), valueAsFloat(&value->array_data[1], fallback.y),
+                valueAsFloat(&value->array_data[2], fallback.z), valueAsFloat(&value->array_data[3], fallback.w)};
+    }
+
+    constexpr std::string_view kSpecularGlossinessExtension = "KHR_materials_pbrSpecularGlossiness";
+
+    static MaterialTextureRef parseExtensionTexture(GltfLoadCtx& ctx, const tg3_value* extension, std::string_view slot,
+                                                    std::string_view owner)
     {
         MaterialTextureRef ref{};
+        const tg3_value* textureInfo = objectField(extension, slot);
         if (textureInfo == nullptr || textureInfo->type != TG3_VALUE_OBJECT) {
             return ref;
         }
@@ -748,20 +763,18 @@ namespace
         ref.normalScale = valueAsFloat(objectField(textureInfo, "scale"), 1.0f);
         parseTextureTransform(nestedExtension(textureInfo, "KHR_texture_transform"), ref.uv, ref.uvXform);
         if (index >= 0) {
-            ref.tex = resolveTextureImage(ctx, index, colorSpace);
+            ref.tex = resolveTextureImage(ctx, index, gltfTextureSlotColorSpace(slot));
             ref.samp = resolveTextureSampler(ctx, index);
         }
-        logDebug(
-            std::format("glTF {} index={} texCoord={} heap={} sampler={}", slot, index, ref.uv, ref.tex, ref.samp),
-            "AssetLoader");
+        logDebug(std::format("glTF {}.{} index={} texCoord={} heap={} sampler={}", owner, slot, index, ref.uv, ref.tex,
+                             ref.samp),
+                 "AssetLoader");
         return ref;
     }
 
     static void parseGltfMaterialPbrExtensions(GltfLoadCtx& ctx, const tg3_material& material, GpuMaterial& gpu,
                                                MaterialPbrExtension& ext, std::string_view owner)
     {
-        const auto slot = [owner](std::string_view name) { return std::format("{}.{}", owner, name); };
-
         parseCoreTextureTransform(material.pbr_metallic_roughness.base_color_texture.ext, gpu.baseColorUv, ext.baseColorUv);
         parseCoreTextureTransform(material.pbr_metallic_roughness.metallic_roughness_texture.ext, gpu.metalRoughUv,
                                   ext.metalRoughUv);
@@ -777,6 +790,29 @@ namespace
                 ext.flags |= MaterialExtFlag::Unlit;
                 gpu.flags |= GpuMaterialFlag::Unlit;
                 logDebug(std::format("glTF {} KHR_materials_unlit", owner), "AssetLoader");
+            } else if (name == kSpecularGlossinessExtension) {
+                // replaces metal-rough (the spec's precedence): diffuse takes the base-color slot, specular-glossiness
+                // takes the metal-rough slot
+                gpu.flags |= GpuMaterialFlag::SpecularGlossiness;
+                gpu.baseColorFactor = valueAsVec4(objectField(value, "diffuseFactor"), glm::vec4{1.0f});
+                gpu.specularFactor = valueAsVec3(objectField(value, "specularFactor"), glm::vec3{1.0f});
+                gpu.glossinessFactor = valueAsFloat(objectField(value, "glossinessFactor"), 1.0f);
+                const MaterialTextureRef diffuse = parseExtensionTexture(ctx, value, "diffuseTexture", owner);
+                gpu.baseColorTex = diffuse.tex;
+                gpu.baseColorSamp = diffuse.samp;
+                gpu.baseColorUv = diffuse.uv;
+                ext.baseColorUv = diffuse.uvXform;
+                const MaterialTextureRef specularGlossiness =
+                    parseExtensionTexture(ctx, value, "specularGlossinessTexture", owner);
+                gpu.metalRoughTex = specularGlossiness.tex;
+                gpu.metalRoughSamp = specularGlossiness.samp;
+                gpu.metalRoughUv = specularGlossiness.uv;
+                ext.metalRoughUv = specularGlossiness.uvXform;
+                logDebug(std::format("glTF {} {} diffuse=({}, {}, {}, {}) specular=({}, {}, {}) glossiness={}", owner,
+                                      name, gpu.baseColorFactor.r, gpu.baseColorFactor.g, gpu.baseColorFactor.b,
+                                      gpu.baseColorFactor.a, gpu.specularFactor.r, gpu.specularFactor.g,
+                                      gpu.specularFactor.b, gpu.glossinessFactor),
+                          "AssetLoader");
             } else if (name == "KHR_materials_emissive_strength") {
                 ext.flags |= MaterialExtFlag::EmissiveStrength;
                 ext.emissiveStrength = valueAsFloat(objectField(value, "emissiveStrength"), 1.0f);
@@ -794,10 +830,8 @@ namespace
                 ext.flags |= MaterialExtFlag::Specular;
                 ext.specularFactor = valueAsFloat(objectField(value, "specularFactor"), 1.0f);
                 ext.specularColorFactor = valueAsVec3(objectField(value, "specularColorFactor"), glm::vec3{1.0f});
-                ext.specular = parseExtensionTexture(ctx, objectField(value, "specularTexture"), TextureColorSpace::Linear,
-                                                     slot("specularTexture"));
-                ext.specularColor = parseExtensionTexture(ctx, objectField(value, "specularColorTexture"),
-                                                          TextureColorSpace::Srgb, slot("specularColorTexture"));
+                ext.specular = parseExtensionTexture(ctx, value, "specularTexture", owner);
+                ext.specularColor = parseExtensionTexture(ctx, value, "specularColorTexture", owner);
                 logDebug(std::format("glTF {} KHR_materials_specular factor={} color=({}, {}, {})", owner,
                                       ext.specularFactor, ext.specularColorFactor.x, ext.specularColorFactor.y,
                                       ext.specularColorFactor.z),
@@ -806,13 +840,9 @@ namespace
                 ext.flags |= MaterialExtFlag::Clearcoat;
                 ext.clearcoatFactor = valueAsFloat(objectField(value, "clearcoatFactor"), 0.0f);
                 ext.clearcoatRoughnessFactor = valueAsFloat(objectField(value, "clearcoatRoughnessFactor"), 0.0f);
-                ext.clearcoat = parseExtensionTexture(ctx, objectField(value, "clearcoatTexture"),
-                                                      TextureColorSpace::Linear, slot("clearcoatTexture"));
-                ext.clearcoatRoughness =
-                    parseExtensionTexture(ctx, objectField(value, "clearcoatRoughnessTexture"), TextureColorSpace::Linear,
-                                          slot("clearcoatRoughnessTexture"));
-                ext.clearcoatNormal = parseExtensionTexture(ctx, objectField(value, "clearcoatNormalTexture"),
-                                                            TextureColorSpace::Linear, slot("clearcoatNormalTexture"));
+                ext.clearcoat = parseExtensionTexture(ctx, value, "clearcoatTexture", owner);
+                ext.clearcoatRoughness = parseExtensionTexture(ctx, value, "clearcoatRoughnessTexture", owner);
+                ext.clearcoatNormal = parseExtensionTexture(ctx, value, "clearcoatNormalTexture", owner);
                 logDebug(std::format("glTF {} KHR_materials_clearcoat factor={} roughness={}", owner,
                                       ext.clearcoatFactor, ext.clearcoatRoughnessFactor),
                           "AssetLoader");
@@ -820,10 +850,8 @@ namespace
                 ext.flags |= MaterialExtFlag::Sheen;
                 ext.sheenColorFactor = valueAsVec3(objectField(value, "sheenColorFactor"), glm::vec3{0.0f});
                 ext.sheenRoughnessFactor = valueAsFloat(objectField(value, "sheenRoughnessFactor"), 0.0f);
-                ext.sheenColor = parseExtensionTexture(ctx, objectField(value, "sheenColorTexture"), TextureColorSpace::Srgb,
-                                                       slot("sheenColorTexture"));
-                ext.sheenRoughness = parseExtensionTexture(ctx, objectField(value, "sheenRoughnessTexture"),
-                                                           TextureColorSpace::Linear, slot("sheenRoughnessTexture"));
+                ext.sheenColor = parseExtensionTexture(ctx, value, "sheenColorTexture", owner);
+                ext.sheenRoughness = parseExtensionTexture(ctx, value, "sheenRoughnessTexture", owner);
                 logDebug(std::format("glTF {} KHR_materials_sheen color=({}, {}, {}) roughness={}", owner,
                                       ext.sheenColorFactor.x, ext.sheenColorFactor.y, ext.sheenColorFactor.z,
                                       ext.sheenRoughnessFactor),
@@ -831,8 +859,7 @@ namespace
             } else if (name == "KHR_materials_transmission") {
                 ext.flags |= MaterialExtFlag::Transmission;
                 ext.transmissionFactor = valueAsFloat(objectField(value, "transmissionFactor"), 0.0f);
-                ext.transmission = parseExtensionTexture(ctx, objectField(value, "transmissionTexture"),
-                                                         TextureColorSpace::Linear, slot("transmissionTexture"));
+                ext.transmission = parseExtensionTexture(ctx, value, "transmissionTexture", owner);
                 logDebug(std::format("glTF {} KHR_materials_transmission={}", owner, ext.transmissionFactor),
                           "AssetLoader");
             } else if (name == "KHR_materials_volume") {
@@ -840,8 +867,7 @@ namespace
                 ext.thicknessFactor = valueAsFloat(objectField(value, "thicknessFactor"), 0.0f);
                 ext.attenuationDistance = valueAsFloat(objectField(value, "attenuationDistance"), 0.0f);
                 ext.attenuationColor = valueAsVec3(objectField(value, "attenuationColor"), glm::vec3{1.0f});
-                ext.thickness = parseExtensionTexture(ctx, objectField(value, "thicknessTexture"), TextureColorSpace::Linear,
-                                                      slot("thicknessTexture"));
+                ext.thickness = parseExtensionTexture(ctx, value, "thicknessTexture", owner);
                 logDebug(std::format("glTF {} KHR_materials_volume thickness={} attenDist={} color=({}, {}, {})",
                                       owner, ext.thicknessFactor, ext.attenuationDistance, ext.attenuationColor.x,
                                       ext.attenuationColor.y, ext.attenuationColor.z),
@@ -852,11 +878,8 @@ namespace
                 ext.iridescenceIor = valueAsFloat(objectField(value, "iridescenceIor"), 1.3f);
                 ext.iridescenceThicknessMin = valueAsFloat(objectField(value, "iridescenceThicknessMinimum"), 100.0f);
                 ext.iridescenceThicknessMax = valueAsFloat(objectField(value, "iridescenceThicknessMaximum"), 400.0f);
-                ext.iridescence = parseExtensionTexture(ctx, objectField(value, "iridescenceTexture"),
-                                                        TextureColorSpace::Linear, slot("iridescenceTexture"));
-                ext.iridescenceThickness =
-                    parseExtensionTexture(ctx, objectField(value, "iridescenceThicknessTexture"), TextureColorSpace::Linear,
-                                          slot("iridescenceThicknessTexture"));
+                ext.iridescence = parseExtensionTexture(ctx, value, "iridescenceTexture", owner);
+                ext.iridescenceThickness = parseExtensionTexture(ctx, value, "iridescenceThicknessTexture", owner);
                 logDebug(std::format("glTF {} KHR_materials_iridescence factor={} ior={} thickness=[{}, {}]", owner,
                                       ext.iridescenceFactor, ext.iridescenceIor, ext.iridescenceThicknessMin,
                                       ext.iridescenceThicknessMax),
@@ -865,8 +888,7 @@ namespace
                 ext.flags |= MaterialExtFlag::Anisotropy;
                 ext.anisotropyStrength = valueAsFloat(objectField(value, "anisotropyStrength"), 0.0f);
                 ext.anisotropyRotation = valueAsFloat(objectField(value, "anisotropyRotation"), 0.0f);
-                ext.anisotropy = parseExtensionTexture(ctx, objectField(value, "anisotropyTexture"),
-                                                       TextureColorSpace::Linear, slot("anisotropyTexture"));
+                ext.anisotropy = parseExtensionTexture(ctx, value, "anisotropyTexture", owner);
                 logDebug(std::format("glTF {} KHR_materials_anisotropy strength={} rotation={}", owner,
                                       ext.anisotropyStrength, ext.anisotropyRotation),
                           "AssetLoader");
@@ -875,12 +897,9 @@ namespace
                 ext.diffuseTransmissionFactor = valueAsFloat(objectField(value, "diffuseTransmissionFactor"), 0.0f);
                 ext.diffuseTransmissionColorFactor =
                     valueAsVec3(objectField(value, "diffuseTransmissionColorFactor"), glm::vec3{1.0f});
-                ext.diffuseTransmission =
-                    parseExtensionTexture(ctx, objectField(value, "diffuseTransmissionTexture"), TextureColorSpace::Linear,
-                                          slot("diffuseTransmissionTexture"));
+                ext.diffuseTransmission = parseExtensionTexture(ctx, value, "diffuseTransmissionTexture", owner);
                 ext.diffuseTransmissionColor =
-                    parseExtensionTexture(ctx, objectField(value, "diffuseTransmissionColorTexture"), TextureColorSpace::Srgb,
-                                          slot("diffuseTransmissionColorTexture"));
+                    parseExtensionTexture(ctx, value, "diffuseTransmissionColorTexture", owner);
                 logDebug(std::format("glTF {} KHR_materials_diffuse_transmission factor={} color=({}, {}, {})", owner,
                                       ext.diffuseTransmissionFactor, ext.diffuseTransmissionColorFactor.x,
                                       ext.diffuseTransmissionColorFactor.y, ext.diffuseTransmissionColorFactor.z),
@@ -937,24 +956,28 @@ namespace
             gpu.occlusionStrength = static_cast<float>(material.occlusion_texture.strength);
             gpu.flags = alphaModeFlags(strView(material.alpha_mode), material.double_sided);
 
-            gpu.baseColorTex = resolveTextureImage(ctx, pbr.base_color_texture.index, TextureColorSpace::Srgb);
+            gpu.baseColorTex =
+                resolveTextureImage(ctx, pbr.base_color_texture.index, gltfTextureSlotColorSpace("baseColorTexture"));
             gpu.baseColorSamp = resolveTextureSampler(ctx, pbr.base_color_texture.index);
             gpu.baseColorUv = static_cast<uint8_t>(std::max(pbr.base_color_texture.tex_coord, 0));
 
-            gpu.metalRoughTex =
-                resolveTextureImage(ctx, pbr.metallic_roughness_texture.index, TextureColorSpace::Linear);
+            gpu.metalRoughTex = resolveTextureImage(ctx, pbr.metallic_roughness_texture.index,
+                                                    gltfTextureSlotColorSpace("metallicRoughnessTexture"));
             gpu.metalRoughSamp = resolveTextureSampler(ctx, pbr.metallic_roughness_texture.index);
             gpu.metalRoughUv = static_cast<uint8_t>(std::max(pbr.metallic_roughness_texture.tex_coord, 0));
 
-            gpu.normalTex = resolveTextureImage(ctx, material.normal_texture.index, TextureColorSpace::Linear);
+            gpu.normalTex =
+                resolveTextureImage(ctx, material.normal_texture.index, gltfTextureSlotColorSpace("normalTexture"));
             gpu.normalSamp = resolveTextureSampler(ctx, material.normal_texture.index);
             gpu.normalUv = static_cast<uint8_t>(std::max(material.normal_texture.tex_coord, 0));
 
-            gpu.occlusionTex = resolveTextureImage(ctx, material.occlusion_texture.index, TextureColorSpace::Linear);
+            gpu.occlusionTex = resolveTextureImage(ctx, material.occlusion_texture.index,
+                                                   gltfTextureSlotColorSpace("occlusionTexture"));
             gpu.occlusionSamp = resolveTextureSampler(ctx, material.occlusion_texture.index);
             gpu.occlusionUv = static_cast<uint8_t>(std::max(material.occlusion_texture.tex_coord, 0));
 
-            gpu.emissiveTex = resolveTextureImage(ctx, material.emissive_texture.index, TextureColorSpace::Srgb);
+            gpu.emissiveTex =
+                resolveTextureImage(ctx, material.emissive_texture.index, gltfTextureSlotColorSpace("emissiveTexture"));
             gpu.emissiveSamp = resolveTextureSampler(ctx, material.emissive_texture.index);
             gpu.emissiveUv = static_cast<uint8_t>(std::max(material.emissive_texture.tex_coord, 0));
 
@@ -1095,8 +1118,11 @@ namespace
         }
     }
 
-    static void parseGltfImages(GltfLoadCtx& ctx, const tg3_model& model, const std::filesystem::path& modelDir)
+    // modelPath is the resolved model file: embedded images are keyed by it, so two .glb files in one folder
+    // never share textures
+    static void parseGltfImages(GltfLoadCtx& ctx, const tg3_model& model, const std::filesystem::path& modelPath)
     {
+        const std::filesystem::path modelDir = modelPath.parent_path();
         logDebug(std::format("glTF images: {}", model.images_count), "AssetLoader");
         ctx.images.resize(model.images_count);
 
@@ -1107,7 +1133,7 @@ namespace
             uint64_t embeddedBytes = 0;
             const char* source = "none";
             GltfImageSrc src{};
-            src.cacheKey = std::format("gltf-image-{}-{}", modelDir.string(), i);
+            src.cacheKey = std::format("gltf-image-{}-{}", modelPath.string(), i);
             src.mime = std::string(mime);
 
             if (image.buffer_view >= 0) {
@@ -1170,11 +1196,15 @@ namespace
         for (uint32_t i = 0; i < model.materials_count; ++i) {
             const tg3_material& material = model.materials[i];
             const tg3_pbr_metallic_roughness& pbr = material.pbr_metallic_roughness;
-            (void)resolveTextureImage(ctx, pbr.base_color_texture.index, TextureColorSpace::Srgb);
-            (void)resolveTextureImage(ctx, pbr.metallic_roughness_texture.index, TextureColorSpace::Linear);
-            (void)resolveTextureImage(ctx, material.normal_texture.index, TextureColorSpace::Linear);
-            (void)resolveTextureImage(ctx, material.occlusion_texture.index, TextureColorSpace::Linear);
-            (void)resolveTextureImage(ctx, material.emissive_texture.index, TextureColorSpace::Srgb);
+            (void)resolveTextureImage(ctx, pbr.base_color_texture.index,
+                                      gltfTextureSlotColorSpace("baseColorTexture"));
+            (void)resolveTextureImage(ctx, pbr.metallic_roughness_texture.index,
+                                      gltfTextureSlotColorSpace("metallicRoughnessTexture"));
+            (void)resolveTextureImage(ctx, material.normal_texture.index, gltfTextureSlotColorSpace("normalTexture"));
+            (void)resolveTextureImage(ctx, material.occlusion_texture.index,
+                                      gltfTextureSlotColorSpace("occlusionTexture"));
+            (void)resolveTextureImage(ctx, material.emissive_texture.index,
+                                      gltfTextureSlotColorSpace("emissiveTexture"));
             GpuMaterial gpu{};
             MaterialPbrExtension ext{};
             parseGltfMaterialPbrExtensions(ctx, material, gpu, ext, std::format("material[{}]", i));
@@ -1312,7 +1342,7 @@ namespace
     }
 
     void fillUvRange(std::vector<glm::vec2>& dst, uint32_t first, uint32_t count, const std::vector<float>& src,
-                            uint32_t comps, bool flipV)
+                            uint32_t comps)
     {
         if (src.empty() || comps < 2) {
             return;
@@ -1322,7 +1352,7 @@ namespace
             if (base + 1 >= src.size()) {
                 break;
             }
-            dst[first + i] = {src[base], flipV ? 1.0f - src[base + 1] : src[base + 1]};
+            dst[first + i] = {src[base], src[base + 1]};
         }
     }
 
@@ -1375,49 +1405,6 @@ namespace
         return {};
     }
 
-    // mesh-local deltas: nodes place the mesh at draw time, so nothing is transformed here
-    static void storeMorphTargets(GeometryStore& geometry, const tg3_model& model, const tg3_primitive& prim,
-                                  uint32_t vertexCount)
-    {
-        if (prim.targets_count == 0) {
-            return;
-        }
-        logDebug(std::format("glTF morph targets: {}", prim.targets_count), "AssetLoader");
-        for (uint32_t t = 0; t < prim.targets_count; ++t) {
-            if (prim.targets == nullptr || prim.target_attribute_counts == nullptr) {
-                break;
-            }
-            const tg3_str_int_pair* attrs = prim.targets[t];
-            const uint32_t attrCount = prim.target_attribute_counts[t];
-            if (attrs == nullptr) {
-                continue;
-            }
-            MorphTarget target{};
-            for (uint32_t a = 0; a < attrCount; ++a) {
-                const std::string_view key = strView(attrs[a].key);
-                const std::vector<float> delta = readAccessorFloats(model, attrs[a].value);
-                const uint32_t comps = accessorCompCount(model, attrs[a].value);
-                logDebug(std::format("glTF morph[{}] attr='{}' accessor={} floats={}", t, key, attrs[a].value,
-                                      delta.size()),
-                          "AssetLoader");
-                if (key == "POSITION") {
-                    target.posOffset = static_cast<uint32_t>(geometry.morphPos.size());
-                    geometry.morphPos.resize(target.posOffset + vertexCount, glm::vec3{0.0f});
-                    fillVec3Range(geometry.morphPos, target.posOffset, vertexCount, delta, comps);
-                } else if (key == "NORMAL") {
-                    target.nrmOffset = static_cast<uint32_t>(geometry.morphNrm.size());
-                    geometry.morphNrm.resize(target.nrmOffset + vertexCount, glm::vec3{0.0f});
-                    fillVec3Range(geometry.morphNrm, target.nrmOffset, vertexCount, delta, comps);
-                } else if (key == "TANGENT") {
-                    target.tanOffset = static_cast<uint32_t>(geometry.morphTan.size());
-                    geometry.morphTan.resize(target.tanOffset + vertexCount, glm::vec4{0.0f});
-                    fillVec4Range(geometry.morphTan, target.tanOffset, vertexCount, delta, comps, glm::vec4{0.0f});
-                }
-            }
-            geometry.morphTargets.push_back(target);
-        }
-    }
-
     static void storeVertexAttribute(GeometryStore& geometry, uint32_t firstVertex, uint32_t vertexCount,
                                      const tg3_model& model, std::string_view name, int32_t accessorIdx)
     {
@@ -1450,7 +1437,7 @@ namespace
             const std::vector<float> uvs = readAccessorFloats(model, accessorIdx);
             logDebug(std::format("glTF attr '{}' accessor={} floats={}", name, accessorIdx, uvs.size()),
                       "AssetLoader");
-            fillUvRange(geometry.uv1, firstVertex, vertexCount, uvs, accessorCompCount(model, accessorIdx), true);
+            fillUvRange(geometry.uv1, firstVertex, vertexCount, uvs, accessorCompCount(model, accessorIdx));
             geometry.presentStreams |= GpuModelAttribute::Uv1;
             return;
         }
@@ -1462,36 +1449,23 @@ namespace
             logDebug(std::format("glTF attr '{}' accessor={} skipped (COLOR_n>0)", name, accessorIdx), "AssetLoader");
             return;
         }
-        if (name == "JOINTS_0") {
-            const std::vector<uint32_t> joints = readAccessorU32(model, accessorIdx);
-            logDebug(std::format("glTF attr '{}' accessor={} u32={}", name, accessorIdx, joints.size()),
-                      "AssetLoader");
-            const uint32_t comps = accessorCompCount(model, accessorIdx);
-            for (uint32_t i = 0; i < vertexCount && comps > 0; ++i) {
-                const uint32_t base = i * comps;
-                std::array<uint16_t, 4> packed{0, 0, 0, 0};
-                for (uint32_t c = 0; c < comps && c < 4 && base + c < joints.size(); ++c) {
-                    packed[c] = static_cast<uint16_t>(std::min(joints[base + c], 65535u));
-                }
-                geometry.joints0[firstVertex + i] = packed;
-            }
-            geometry.presentStreams |= GpuModelAttribute::Joints;
-            return;
-        }
-        if (name == "WEIGHTS_0") {
-            const std::vector<float> weights = readAccessorFloats(model, accessorIdx);
-            logDebug(std::format("glTF attr '{}' accessor={} floats={}", name, accessorIdx, weights.size()),
-                      "AssetLoader");
-            fillVec4Range(geometry.weights0, firstVertex, vertexCount, weights, accessorCompCount(model, accessorIdx),
-                          glm::vec4{0.0f});
-            geometry.presentStreams |= GpuModelAttribute::Weights;
-            return;
-        }
-        if (name.starts_with("JOINTS_") || name.starts_with("WEIGHTS_")) {
-            logDebug(std::format("glTF attr '{}' accessor={} skipped (set > 0)", name, accessorIdx), "AssetLoader");
-            return;
-        }
         logDebug(std::format("glTF attr '{}' accessor={} skipped", name, accessorIdx), "AssetLoader");
+    }
+
+    // glTF: no NORMAL gets flat normals, no TANGENT on a normal-mapped primitive gets MikkTSpace; never replaces a stream
+    static ShadingAttributeRequest missingShadingAttributes(
+        const std::vector<std::pair<std::string_view, int32_t>>& attributes, const GpuMaterial& material, bool hasUv0)
+    {
+        const auto hasAttribute = [&attributes](std::string_view name) {
+            return std::ranges::any_of(attributes, [name](const auto& attribute) { return attribute.first == name; });
+        };
+        const bool isUv0 = material.normalUv == 0;
+        const bool hasNormalUv = isUv0 ? hasUv0 : hasAttribute("TEXCOORD_1");
+        return {
+            .needsNormals = !hasAttribute("NORMAL"),
+            .needsTangents = material.normalTex != kNoneIndex && !hasAttribute("TANGENT") && hasNormalUv,
+            .tangentUvSet = isUv0 ? 0u : 1u,
+        };
     }
 
     struct GltfMeshInstance
@@ -1606,17 +1580,11 @@ namespace
         const tg3_mesh& mesh = model.meshes[mi];
         uint32_t storedPrimitives = 0;
 
-        const uint32_t morphWeightFirst = static_cast<uint32_t>(geometry.morphWeights.size());
-        for (uint32_t wi = 0; wi < mesh.weights_count; ++wi) {
-            geometry.morphWeights.push_back(static_cast<float>(mesh.weights[wi]));
-        }
-
         for (uint32_t pi = 0; pi < mesh.primitives_count; ++pi) {
             const tg3_primitive& prim = mesh.primitives[pi];
             const int32_t mode = prim.mode < 0 ? TG3_MODE_TRIANGLES : prim.mode;
-            logDebug(std::format("glTF mesh[{}].prim[{}] mode={} material={} attrs={} morphTargets={} indicesAcc={}",
-                                  mi, pi, primitiveModeName(mode), prim.material, prim.attributes_count,
-                                  prim.targets_count, prim.indices),
+            logDebug(std::format("glTF mesh[{}].prim[{}] mode={} material={} attrs={} indicesAcc={}", mi, pi,
+                                  primitiveModeName(mode), prim.material, prim.attributes_count, prim.indices),
                       "AssetLoader");
 
             if (mode != TG3_MODE_TRIANGLES && mode != TG3_MODE_TRIANGLE_STRIP && mode != TG3_MODE_TRIANGLE_FAN) {
@@ -1678,8 +1646,8 @@ namespace
                 }
             }
             std::vector<uint32_t> triIndices = toTriangleIndices(mode, srcIndices);
-            // a morph target can open a triangle that is degenerate in the base pose
-            if (posComps == 3 && prim.targets_count == 0) {
+            // static geometry: base-pose degenerates never open up
+            if (posComps == 3) {
                 filterRedundantTriangles(triIndices, positions.data(), vertexCount, sizeof(glm::vec3));
             }
             if (triIndices.empty()) {
@@ -1692,13 +1660,28 @@ namespace
             fillVec3Range(geometry.positions, firstVertex, vertexCount, positions, posComps);
 
             const std::vector<float> texcoords = readAccessorFloats(model, tc0Acc);
-            fillUvRange(geometry.uv0, firstVertex, vertexCount, texcoords, accessorCompCount(model, tc0Acc), true);
+            fillUvRange(geometry.uv0, firstVertex, vertexCount, texcoords, accessorCompCount(model, tc0Acc));
 
             for (const auto& [name, acc] : extraAttrs) {
                 storeVertexAttribute(geometry, firstVertex, vertexCount, model, name, acc);
             }
 
-            for (uint32_t v = 0; v < vertexCount; ++v) {
+            uint32_t materialId = ctx.materials.defaultMaterialId();
+            if (prim.material >= 0 && static_cast<uint32_t>(prim.material) < ctx.materialIds.size()) {
+                materialId = ctx.materialIds[static_cast<uint32_t>(prim.material)];
+            }
+
+            // before packing and clustering: meshlets must see the final vertex set
+            const ShadingAttributeRequest missing =
+                missingShadingAttributes(extraAttrs, ctx.materials.infos[materialId].material, tc0Acc >= 0);
+            uint32_t storedVertexCount = vertexCount;
+            if (missing.needsNormals || missing.needsTangents) {
+                storedVertexCount = geometry.generateShadingAttributes(firstVertex, triIndices, missing);
+                ctx.generatedNormalPrimitives += missing.needsNormals ? 1u : 0u;
+                ctx.generatedTangentPrimitives += missing.needsTangents ? 1u : 0u;
+            }
+
+            for (uint32_t v = 0; v < storedVertexCount; ++v) {
                 geometry.packVertex(firstVertex + v);
             }
 
@@ -1708,25 +1691,12 @@ namespace
             }
             const uint32_t indexCount = static_cast<uint32_t>(triIndices.size());
 
-            const uint32_t morphFirst = static_cast<uint32_t>(geometry.morphTargets.size());
-            storeMorphTargets(geometry, model, prim, vertexCount);
-            const uint32_t morphCount = static_cast<uint32_t>(geometry.morphTargets.size()) - morphFirst;
-
-            uint32_t materialId = ctx.materials.defaultMaterialId();
-            if (prim.material >= 0 && static_cast<uint32_t>(prim.material) < ctx.materialIds.size()) {
-                materialId = ctx.materialIds[static_cast<uint32_t>(prim.material)];
-            }
-
             PrimitiveDraw draw{};
             draw.materialId = materialId;
             draw.firstVertex = firstVertex;
-            draw.vertexCount = vertexCount;
+            draw.vertexCount = storedVertexCount;
             draw.firstIndex = firstIndex;
             draw.indexCount = indexCount;
-            draw.morphFirst = morphCount > 0 ? morphFirst : 0;
-            draw.morphCount = morphCount;
-            // a short weight list would let the shader read past the mesh's weights
-            draw.morphWeightFirst = morphCount > 0 && mesh.weights_count >= morphCount ? morphWeightFirst : kNoneIndex;
             // draw.meshlets is filled by buildGltfMeshlets once every primitive is appended
             parseGltfExtras(geometry, AuxOwnerKind::Primitive, static_cast<uint32_t>(geometry.primitiveDraws.size()),
                             prim.ext, std::format("mesh[{}].prim[{}]", mi, pi));
@@ -1734,7 +1704,7 @@ namespace
             ++storedPrimitives;
 
             logDebug(std::format("glTF mesh[{}].prim[{}] POSITION verts={} TEXCOORD_0 floats={} indices={} stored={}",
-                                  mi, pi, vertexCount, texcoords.size(), indexCount, indexCount),
+                                  mi, pi, storedVertexCount, texcoords.size(), indexCount, indexCount),
                       "AssetLoader");
         }
         return storedPrimitives;
@@ -1748,7 +1718,7 @@ namespace
         return model.accessors[accessorIdx].count;
     }
 
-    // Upper bound from accessor counts, so the per-vertex arrays and indices allocate once per model.
+    // From accessor counts, so the per-vertex arrays and indices allocate once per model; generated streams may grow them.
     static void reserveGltfGeometry(GeometryStore& geometry, const tg3_model& model,
                                     const std::vector<uint32_t>& meshes)
     {
@@ -1801,8 +1771,8 @@ namespace
         GeometryStore& geometry = ctx.geometry;
         for (uint32_t mi = 0; mi < model.meshes_count; ++mi) {
             const tg3_mesh& mesh = model.meshes[mi];
-            logDebug(std::format("glTF mesh[{}] name='{}' primitives={} morphWeights={}", mi, strView(mesh.name),
-                                  mesh.primitives_count, mesh.weights_count),
+            logDebug(std::format("glTF mesh[{}] name='{}' primitives={}", mi, strView(mesh.name),
+                                  mesh.primitives_count),
                       "AssetLoader");
             parseGltfExtras(geometry, AuxOwnerKind::Mesh, mi, mesh.ext, std::format("mesh[{}]", mi));
         }
@@ -1833,7 +1803,11 @@ namespace
             meshPrimitives[mi].count = appendGltfMesh(ctx, model, mi);
         }
         const uint32_t storedPrimitives = static_cast<uint32_t>(geometry.primitiveDraws.size()) - firstPrimitive;
+        logInfo(std::format("glTF generated normals for {} and tangents for {} of {} primitives",
+                             ctx.generatedNormalPrimitives, ctx.generatedTangentPrimitives, storedPrimitives),
+                 "AssetLoader");
         buildGltfMeshlets(geometry, firstPrimitive);
+        geometry.optimizeVertexFetch(firstPrimitive);
 
         // a mesh's primitives append their vertices back to back
         for (const uint32_t mi : uniqueMeshes) {
@@ -1923,7 +1897,7 @@ AssetsLoader::AssetsLoader(ObjectStorage& objectStorageIn, TextureManager& textu
 
 std::optional<std::filesystem::path> AssetsLoader::resolveModelPath(const std::filesystem::path& modelPath)
 {
-    // Folder packs (models/<name>/*) or a direct file. Prefer .gltf, then .glb, then .obj.
+    // Folder packs (models/<name>/*) or a direct file. Prefer .gltf, then .glb.
     std::error_code errorCode;
     // one spelling per file, so the model cache key matches however the path was written
     std::filesystem::path path = std::filesystem::weakly_canonical(modelPath, errorCode);
@@ -1934,7 +1908,6 @@ std::optional<std::filesystem::path> AssetsLoader::resolveModelPath(const std::f
     if (std::filesystem::is_directory(path, errorCode)) {
         std::filesystem::path gltf;
         std::filesystem::path glb;
-        std::filesystem::path obj;
         for (const auto& entry : std::filesystem::directory_iterator(
                  path, std::filesystem::directory_options::skip_permission_denied, errorCode)) {
             if (errorCode || !entry.is_regular_file(errorCode)) {
@@ -1947,18 +1920,14 @@ std::optional<std::filesystem::path> AssetsLoader::resolveModelPath(const std::f
                 gltf = entry.path();
             } else if (extension == ".glb" && glb.empty()) {
                 glb = entry.path();
-            } else if (extension == ".obj" && obj.empty()) {
-                obj = entry.path();
             }
         }
         if (!gltf.empty()) {
             path = std::move(gltf);
         } else if (!glb.empty()) {
             path = std::move(glb);
-        } else if (!obj.empty()) {
-            path = std::move(obj);
         } else {
-            logError(std::format("Model folder has no .gltf/.glb/.obj: {}", path.string()), "AssetLoader");
+            logError(std::format("Model folder has no .gltf/.glb: {}", path.string()), "AssetLoader");
             return std::nullopt;
         }
         path.make_preferred();
@@ -1976,15 +1945,10 @@ std::optional<EntityId> AssetsLoader::loadModel(std::string modelPath, glm::vec3
 
     const std::string pathString = path->string();
     const bool isGltf = pathString.ends_with(".gltf") || pathString.ends_with(".glb");
-    const bool isObj = pathString.ends_with(".obj");
 
     materialStore.beginModel();
     if (isGltf) {
         return loadGltfModel(pathString, xyz);
-    }
-
-    if (isObj) {
-        return loadObjModel(pathString, xyz);
     }
 
     logError(std::format("Unsupported model format: {}", pathString), "AssetLoader");
@@ -2047,7 +2011,7 @@ std::optional<EntityId> AssetsLoader::loadGltfModel(const std::string& modelPath
     const uint32_t firstPrimitive = static_cast<uint32_t>(geometryStore.primitiveDraws.size());
     parseGltfRootExtensions(ctx, model);
     const std::vector<uint32_t> samplerHeaps = parseGltfSamplers(ctx, model);
-    parseGltfImages(ctx, model, std::filesystem::path(modelPath).parent_path());
+    parseGltfImages(ctx, model, std::filesystem::path(modelPath));
     parseGltfTextures(ctx, model, samplerHeaps);
     {
         const TextureUploadBatch uploadBatch(textureManager);
@@ -2076,99 +2040,6 @@ std::optional<EntityId> AssetsLoader::loadGltfModel(const std::string& modelPath
              "AssetLoader");
 
     logInfo(std::format("Model loaded (glTF): {} | vertices: {} | indices: {} | total meshlets: {}", modelPath,
-                         geometryStore.vertices.size(), geometryStore.indices.size(), geometryStore.meshlets.size()),
-             "AssetLoader");
-    return id;
-}
-
-std::optional<EntityId> AssetsLoader::loadObjModel(const std::string& modelPath, glm::vec3 xyz)
-{
-    ZoneScopedN("AssetsLoader::loadObjModel");
-    logInfo(std::format("Loading OBJ: {}", modelPath), "AssetLoader");
-    tinyobj::attrib_t attrib;
-    std::vector<tinyobj::shape_t> shapes;
-    std::vector<tinyobj::material_t> materials;
-    std::string err;
-
-    // tinyobj wraps standard C file I/O — native separators are correct.
-    if (!tinyobj::LoadObj(&attrib, &shapes, &materials, &err, modelPath.c_str())) {
-        logError(std::format("Failed to load OBJ: {}", err), "AssetLoader");
-        return std::nullopt;
-    }
-
-    const uint32_t firstVertex = static_cast<uint32_t>(geometryStore.positions.size());
-    const uint32_t firstIndex = static_cast<uint32_t>(geometryStore.indices.size());
-    const uint32_t firstPrimitive = static_cast<uint32_t>(geometryStore.primitiveDraws.size());
-
-    // one vertex per face corner; meshopt welds bitwise-identical corners in first-use order
-    std::vector<GpuVertex> corners;
-    for (const auto& [name, mesh] : shapes) {
-        for (const auto& index : mesh.indices) {
-            corners.push_back(GpuVertex{
-                .pos = {attrib.vertices[3 * index.vertex_index + 0], attrib.vertices[3 * index.vertex_index + 1],
-                        attrib.vertices[3 * index.vertex_index + 2]},
-                .color = {1.0f, 1.0f, 1.0f},
-                .texCoord = {attrib.texcoords[2 * index.texcoord_index + 0],
-                             1.0f - attrib.texcoords[2 * index.texcoord_index + 1]},
-            });
-        }
-    }
-
-    std::vector<uint32_t> triIndices(corners.size());
-    const size_t uniqueCount = meshopt_generateVertexRemap(triIndices.data(), nullptr, corners.size(), corners.data(),
-                                                           corners.size(), sizeof(GpuVertex));
-    std::vector<GpuVertex> unique(uniqueCount);
-    meshopt_remapVertexBuffer(unique.data(), corners.data(), corners.size(), sizeof(GpuVertex), triIndices.data());
-    // unindexed input: the remap table is the welded index buffer
-    // pos is the first GpuVertex member
-    filterRedundantTriangles(triIndices, reinterpret_cast<const float*>(unique.data()), unique.size(),
-                             sizeof(GpuVertex));
-
-    geometryStore.resizeVertices(firstVertex + static_cast<uint32_t>(uniqueCount));
-    for (uint32_t v = 0; v < uniqueCount; ++v) {
-        const uint32_t id = firstVertex + v;
-        geometryStore.positions[id] = unique[v].pos;
-        geometryStore.uv0[id] = unique[v].texCoord;
-        geometryStore.colors[id] = glm::vec4{1.0f};
-        geometryStore.packVertex(id);
-    }
-    for (const uint32_t local : triIndices) {
-        geometryStore.indices.push_back(firstVertex + local);
-    }
-    const auto indexCount = static_cast<uint32_t>(triIndices.size());
-
-    GpuMaterial gpu{};
-    const auto objTexture = (std::filesystem::path(modelPath).parent_path() / TEXTURE_PATH.filename()).string();
-    std::vector<uint32_t> heapIndices;
-    ModelTextureRefs textureRefs(textureManager, heapIndices);
-    gpu.baseColorTex = textureManager.loadTexture(objTexture);
-    heapIndices.push_back(gpu.baseColorTex);
-    gpu.baseColorSamp = textureManager.getOrCreateSampler(-1, -1, TG3_TEXTURE_WRAP_REPEAT, TG3_TEXTURE_WRAP_REPEAT);
-    const uint32_t materialId = materialStore.add(gpu, {}, std::filesystem::path(modelPath).stem().string());
-
-    PrimitiveDraw draw{};
-    draw.materialId = materialId;
-    draw.firstVertex = firstVertex;
-    draw.vertexCount = static_cast<uint32_t>(geometryStore.positions.size()) - firstVertex;
-    draw.firstIndex = firstIndex;
-    draw.indexCount = indexCount;
-    draw.meshlets = geometryStore.buildMeshletsForRange(firstIndex, indexCount, firstVertex, draw.vertexCount);
-    geometryStore.primitiveDraws.push_back(draw);
-    geometryStore.nodeDraws.push_back(NodeDraw{
-        .localToModel = glm::mat4{1.0f},
-        .boundingSphere = geometryStore.boundingSphere(firstVertex, draw.vertexCount),
-        .firstPrimitive = firstPrimitive,
-        .primitiveCount = 1,
-        .flags = 0,
-    });
-
-    const Transform transform{.position = xyz};
-    const EntityId id = objectStorage.create(transform, draw.meshlets, firstPrimitive, 1, modelPath);
-    geometryStore.textureRefs = textureRefs.commit();
-    logInfo(std::format("Loaded model entity {} | primitives=[{}, {}) | meshlets: {} (first {})", id, firstPrimitive,
-                         firstPrimitive + 1, draw.meshlets.meshletCount, draw.meshlets.firstMeshlet),
-             "AssetLoader");
-    logInfo(std::format("Model loaded (OBJ): {} | vertices: {} | indices: {} | total meshlets: {}", modelPath,
                          geometryStore.vertices.size(), geometryStore.indices.size(), geometryStore.meshlets.size()),
              "AssetLoader");
     return id;

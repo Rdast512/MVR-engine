@@ -1,8 +1,9 @@
 #include "vk_shader_objects.hpp"
-#include "../core/vk_descriptors.hpp"
+#include "../static_headers/logger.hpp"
 #include "../util/debug.hpp"
 
 #include <array>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -27,32 +28,43 @@ namespace
         file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
         return buffer;
     }
+
+    // ENGINE_DGC unset or 0 -> plain indirect (default); 1 -> DGC
+    [[nodiscard]] bool isDgcRequested()
+    {
+        const char* text = std::getenv("ENGINE_DGC");
+        if (text == nullptr || *text == '\0') {
+            return false;
+        }
+        const std::string_view value(text);
+        if (value != "0" && value != "1") {
+            logError(std::format("ENGINE_DGC='{}' is unknown (0 or 1); DGC stays off", value), "ShaderObjects");
+        }
+        return value == "1";
+    }
 } // namespace
 
-ShaderObjects::ShaderObjects(ResourceManager& resourceManager, DescriptorManager& descriptorManager,
-                             const vk::raii::Device& device) :
-    device(device), resourceManager(resourceManager), descriptorManager(descriptorManager)
+ShaderObjects::ShaderObjects(const vk::raii::Device& device, vk::SampleCountFlagBits msaaSamples) :
+    device(device), msaaSamples(msaaSamples), isDgcEnabled(isDgcRequested())
 {
+    logInfo(isDgcEnabled ? "Command path: DGC (ENGINE_DGC=1)" : "Command path: plain indirect", "ShaderObjects");
 }
 
-void ShaderObjects::init()
-{
-    createMeshShaders();
-}
+void ShaderObjects::init() { createMeshShaders(); }
 
 void ShaderObjects::createMeshShaders()
 {
     meshShaders[std::to_underlying(RasterVariant::Lit)] = createMeshShaderPair({
         .meshFile = "mesh_raster.spv",
         .fragmentFile = "mesh_fragment.spv",
-        .meshEntry = "meshMain",
+        .meshEntry = isDgcEnabled ? "meshMain" : "meshIndirectMain",
         .fragmentEntry = "fragMain",
         .debugName = "MeshRaster",
     });
     meshShaders[std::to_underlying(RasterVariant::GeometryDebug)] = createMeshShaderPair({
         .meshFile = "mesh_debug.spv",
         .fragmentFile = "mesh_debug.spv",
-        .meshEntry = "meshDebugMain",
+        .meshEntry = isDgcEnabled ? "meshDebugMain" : "meshDebugIndirectMain",
         .fragmentEntry = "fragDebugMain",
         .debugName = "MeshDebug",
     });
@@ -64,16 +76,11 @@ ShaderObjects::MeshShaderPair ShaderObjects::createMeshShaderPair(const MeshShad
     const auto meshSpirv = readFile((passDir / source.meshFile).string());
     const auto fragSpirv =
         source.fragmentFile == source.meshFile ? meshSpirv : readFile((passDir / source.fragmentFile).string());
-    const bool useDescriptorHeaps = descriptorManager.descriptorBindingMode == DescriptorBindingMode::DescriptorHeaps;
 
-    // link stage lets the driver optimize the mesh->fragment interface like a monolithic pipeline
-    vk::ShaderCreateFlagsEXT linkFlags = vk::ShaderCreateFlagBitsEXT::eLinkStage;
-    if (useDescriptorHeaps) {
-        // heap mode runs without set layouts or push constant ranges
-        linkFlags |= vk::ShaderCreateFlagBitsEXT::eDescriptorHeap;
-    }
-    const uint32_t setLayoutCount = useDescriptorHeaps ? 0u : 1u;
-    const vk::DescriptorSetLayout* setLayouts = useDescriptorHeaps ? nullptr : &*descriptorManager.descriptorSetLayout;
+    // link stage lets the driver optimize the mesh->fragment interface like a monolithic pipeline;
+    // descriptor heap mode runs without set layouts or push constant ranges
+    const vk::ShaderCreateFlagsEXT linkFlags =
+        vk::ShaderCreateFlagBitsEXT::eLinkStage | vk::ShaderCreateFlagBitsEXT::eDescriptorHeap;
 
     const std::array createInfos = {
         // mesh-only: no task stage, no vertex input
@@ -85,8 +92,6 @@ ShaderObjects::MeshShaderPair ShaderObjects::createMeshShaderPair(const MeshShad
             .codeSize = meshSpirv.size(),
             .pCode = meshSpirv.data(),
             .pName = source.meshEntry,
-            .setLayoutCount = setLayoutCount,
-            .pSetLayouts = setLayouts,
         },
         vk::ShaderCreateInfoEXT{
             .flags = linkFlags,
@@ -95,8 +100,6 @@ ShaderObjects::MeshShaderPair ShaderObjects::createMeshShaderPair(const MeshShad
             .codeSize = fragSpirv.size(),
             .pCode = fragSpirv.data(),
             .pName = source.fragmentEntry,
-            .setLayoutCount = setLayoutCount,
-            .pSetLayouts = setLayouts,
         },
     };
 
@@ -131,10 +134,9 @@ void ShaderObjects::bindMeshState(const vk::raii::CommandBuffer& cmd, RasterVari
                                            vk::FragmentShadingRateCombinerOpKHR::eKeep});
 
     // multisample
-    const vk::SampleCountFlagBits samples = resourceManager.msaaSamples;
     constexpr vk::SampleMask allSamples = ~0u;
-    cmd.setRasterizationSamplesEXT(samples);
-    cmd.setSampleMaskEXT(samples, allSamples);
+    cmd.setRasterizationSamplesEXT(msaaSamples);
+    cmd.setSampleMaskEXT(msaaSamples, allSamples);
     cmd.setAlphaToCoverageEnableEXT(vk::False);
 
     // depth / stencil

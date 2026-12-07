@@ -1,10 +1,13 @@
 #include "vk_camera.hpp"
+#include "Constants.h"
+#include "static_headers/logger.hpp"
 #include "util/vk_tracy.hpp"
 #include "util/vk_utils.hpp"
 
 #include <glm/gtc/constants.hpp>
 
 #include <cstring>
+#include <format>
 
 Camera::Camera(SwapChain& swapChain) : swapChain(swapChain)
 {
@@ -17,9 +20,14 @@ void Camera::focusOn(const glm::vec3& target, float distance)
 {
     // above and behind so the model stays clear of nearPlane
     const float safeDistance = glm::max(distance, nearPlane * 4.0f);
-    cameraData.cameraPos = target + glm::vec3(safeDistance * 0.55f, safeDistance * 0.4f, safeDistance * 0.85f);
+    lookAt(target + glm::vec3(safeDistance * 0.55f, safeDistance * 0.4f, safeDistance * 0.85f), target);
+}
 
-    const glm::vec3 toTarget = target - cameraData.cameraPos;
+void Camera::lookAt(const glm::vec3& position, const glm::vec3& target)
+{
+    cameraData.cameraPos = position;
+
+    const glm::vec3 toTarget = target - position;
     const float len = glm::length(toTarget);
     if (len < 1e-5f) {
         return;
@@ -34,6 +42,8 @@ void Camera::focusOn(const glm::vec3& target, float distance)
     yaw = glm::atan(dir.x, dir.z);
 }
 
+void Camera::teleportTo(const glm::vec3& position) { cameraData.cameraPos = position; }
+
 Camera::~Camera()
 {
     for (size_t i = 0; i < cameraBuffersMemory.size(); ++i) {
@@ -45,7 +55,30 @@ Camera::~Camera()
             vmaUnmapMemory(allocator, cameraBuffersMemory[i]);
             cameraBuffersMapped[i] = nullptr;
         }
-        destroyVmaBuffer(allocator, cameraBuffers[i], cameraBuffersMemory[i], "GPU/CameraUBO");
+        destroyVmaBuffer(allocator, cameraBuffers[i], cameraBuffersMemory[i]);
+    }
+}
+
+void Camera::createBuffers(const Device& device, const VkAllocator& vkAllocator)
+{
+    logInfo("createBuffers() started", "Camera");
+    allocator = vkAllocator.allocator;
+    for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+        constexpr vk::DeviceSize bufferSize = sizeof(GpuCameraData);
+        vk::raii::Buffer buffer({});
+        VmaAllocation bufferMem = nullptr;
+        createBuffer(bufferSize,
+                     vk::BufferUsageFlagBits2::eUniformBuffer | vk::BufferUsageFlagBits2::eStorageBuffer |
+                         vk::BufferUsageFlagBits2::eShaderDeviceAddress,
+                     vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent, buffer,
+                     bufferMem, allocator, device.vkdevice, device.queueFamilyIndices,
+                     std::format("CameraUniformBuffer_{}", i));
+        cameraBuffers[i] = std::move(buffer);
+        cameraBuffersMemory[i] = bufferMem;
+        void* data = nullptr;
+        vmaMapMemory(allocator, bufferMem, &data);
+        cameraBuffersMapped[i] = data;
+        cameraBufferAddresses[i] = device.vkdevice.getBufferAddress({.buffer = *cameraBuffers[i]});
     }
 }
 

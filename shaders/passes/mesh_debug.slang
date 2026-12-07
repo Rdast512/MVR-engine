@@ -20,22 +20,21 @@ struct MeshDebugVertexOut
 struct MeshDebugPrimitiveOut
 {
     // (model-relative meshlet << kTriangleIdBits) | triangle
-    uint primitiveId : SV_PrimitiveID;
+    uint primitiveId               : SV_PrimitiveID;
+    nointerpolation uint drawIndex : DRAW_INDEX;
 };
 
-[shader("mesh")]
-[numthreads(kGroupSize, 1, 1)]
-[outputtopology("triangle")]
-void meshDebugMain(
-    uint gtid : SV_GroupThreadID,
-    uint gid  : SV_GroupID,
+void rasterDebugMeshlet(
+    uint gtid,
+    uint gid,
+    MeshPushData drawPush,
     out vertices MeshDebugVertexOut verts[kMaxMeshletVertices],
     out indices uint3 tris[kMaxMeshletTriangles],
     out primitives MeshDebugPrimitiveOut prims[kMaxMeshletTriangles])
 {
-    DrawContext draw = loadDrawContext(push);
+    DrawContext draw = loadDrawContext(drawPush);
     const uint meshletIndex = draw.record.meshletOffset + gid;
-    if (gid >= push.meshletCount || meshletIndex >= draw.primitive.meshletCount)
+    if (gid >= drawPush.meshletCount || meshletIndex >= draw.primitive.meshletCount)
     {
         SetMeshOutputCounts(0, 0);
         return;
@@ -67,7 +66,39 @@ void meshDebugMain(
     {
         tris[ti] = loadFrontFacingTriangle(draw, meshlet, ti);
         prims[ti].primitiveId = (meshletId << kTriangleIdBits) | ti;
+        prims[ti].drawIndex = drawPush.drawIndex;
     }
+}
+
+[shader("mesh")]
+[numthreads(kGroupSize, 1, 1)]
+[outputtopology("triangle")]
+void meshDebugMain(
+    uint gtid : SV_GroupThreadID,
+    uint gid  : SV_GroupID,
+    out vertices MeshDebugVertexOut verts[kMaxMeshletVertices],
+    out indices uint3 tris[kMaxMeshletTriangles],
+    out primitives MeshDebugPrimitiveOut prims[kMaxMeshletTriangles])
+{
+    rasterDebugMeshlet(gtid, gid, push, verts, tris, prims);
+}
+
+[shader("mesh")]
+[numthreads(kGroupSize, 1, 1)]
+[outputtopology("triangle")]
+void meshDebugIndirectMain(
+    uint gtid      : SV_GroupThreadID,
+    uint gid       : SV_GroupID,
+    uint drawIndex : SV_DrawIndex,
+    out vertices MeshDebugVertexOut verts[kMaxMeshletVertices],
+    out indices uint3 tris[kMaxMeshletTriangles],
+    out primitives MeshDebugPrimitiveOut prims[kMaxMeshletTriangles])
+{
+    MeshPushData indirectPush;
+    indirectPush.frameRoot = push.frameRoot;
+    indirectPush.drawIndex = push.drawIndex + drawIndex;
+    indirectPush.meshletCount = 0xffffffffu;
+    rasterDebugMeshlet(gtid, gid, indirectPush, verts, tris, prims);
 }
 
 // pcg: neighbouring ids map to unrelated colors
@@ -87,27 +118,27 @@ float3 idColor(uint id)
     return lerp(float3(1.0, 1.0, 1.0), rgb, saturation);
 }
 
-uint debugId(uint mode, uint primitiveId)
+uint debugId(uint mode, uint primitiveId, uint drawIndex)
 {
     switch (mode)
     {
     case kDebugViewMeshlets:
         return primitiveId >> kTriangleIdBits;
     case kDebugViewPrimitives:
-        return loadDrawContext(push).record.primitiveIndex;
+        return loadDrawContext(push.frameRoot, drawIndex).record.primitiveIndex;
     case kDebugViewNodeInstances:
-        return loadDrawContext(push).record.nodeInstanceIndex;
+        return loadDrawContext(push.frameRoot, drawIndex).record.nodeInstanceIndex;
     default:
         return primitiveId;
     }
 }
 
 [shader("fragment")]
-float4 fragDebugMain(MeshDebugVertexOut vertIn, uint primitiveId : SV_PrimitiveID,
+float4 fragDebugMain(MeshDebugVertexOut vertIn, MeshDebugPrimitiveOut primIn,
                      float3 barycentrics : SV_Barycentrics) : SV_TARGET
 {
     const uint debugView = bdaPtr<GpuFrameRoot>(push.frameRoot)[0].debugView;
-    float3 color = idColor(debugId(debugView & kDebugViewModeMask, primitiveId));
+    float3 color = idColor(debugId(debugView & kDebugViewModeMask, primIn.primitiveId, primIn.drawIndex));
 
     // flat headlight from the face normal keeps the shape readable under flat colors
     const float3 faceNormal = normalize(cross(ddx(vertIn.viewPos), ddy(vertIn.viewPos)));

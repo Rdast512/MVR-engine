@@ -56,14 +56,7 @@ struct GpuModel
     uint64_t normals;
     uint64_t tangents;
     uint64_t uv1;
-    uint64_t joints;
-    uint64_t weights;
     uint64_t indices;
-    uint64_t morphPos;     // float3 deltas
-    uint64_t morphNrm;     // float3 deltas
-    uint64_t morphTan;     // float4 deltas
-    uint64_t morphTargets; // GpuMorphTarget[]
-    uint64_t morphWeights; // float[], glTF default weights
     uint64_t nodes;        // GpuNode[nodeCount]
     uint attributeMask;
     uint nodeCount;
@@ -111,14 +104,6 @@ struct GpuDrawRecord
     uint pad0;
 };
 
-// delta offsets relative to the model's morph slices, kNoneIndex = absent
-struct GpuMorphTarget
-{
-    uint posOffset;
-    uint nrmOffset;
-    uint tanOffset;
-};
-
 // values are relative to the owning model's slices
 struct GpuPrimitive
 {
@@ -129,9 +114,6 @@ struct GpuPrimitive
     uint vertexCount;
     uint firstIndex;
     uint indexCount;
-    uint morphFirst;       // rows of model.morphTargets
-    uint morphCount;
-    uint morphWeightFirst; // row of model.morphWeights, kNoneIndex = no default weights
 };
 
 struct GpuVertex
@@ -179,10 +161,12 @@ struct GpuMaterial
     uint8_t occlusionUv;
     uint8_t emissiveUv;
 
-    // C++ alignas(16) stride is 112 B
+    // C++ alignas(16) stride is 128 B
     uint8_t pad0;
     uint8_t pad1;
     uint8_t pad2;
+    float3 specularFactor;
+    float glossinessFactor;
     uint3 pad3;
 };
 
@@ -286,6 +270,11 @@ struct MeshVertexOut
     float4 pos          : SV_Position;
     float3 fragColor    : COLOR;
     float2 fragTexCoord : TEXCOORD;
+};
+
+struct MeshPrimitiveOut
+{
+    nointerpolation uint drawIndex : DRAW_INDEX;
 };
 
 // per-frame root, matches GpuFrameRoot in src/core/types.hpp

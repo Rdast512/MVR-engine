@@ -1,22 +1,28 @@
 #pragma once
 
 #include "../Constants.h"
+#include "core/vk_allocator.hpp"
+#include "core/vk_asset_buffers.hpp"
 #include "core/vk_device.hpp"
-#include "core/vk_resource_manager.hpp"
+#include "core/vk_frame_data.hpp"
+#include "scene/vk_scene.hpp"
 #include "vk_shader_objects.hpp"
 
 #include <array>
+#include <string_view>
 #include <vulkan/vulkan_raii.hpp>
 
 class DescriptorManager;
 
-// GPU-driven mesh draws: PUSH_DATA + DRAW_MESH_TASKS via VK_EXT_device_generated_commands.
-// Sequences are CPU-filled until a cull compute pass exists.
+// GPU-driven mesh draws: owns the per-frame sequence buffers used by both modes:
+// - ENGINE_DGC=1: PUSH_DATA + DRAW_MESH_TASKS via VK_EXT_device_generated_commands
+// - default (off): plain vkCmdDrawMeshTasksIndirectEXT with SV_DrawIndex (no DGC layout, state buffer, or preprocess)
 class DeviceGeneratedCommands
 {
 public:
-    DeviceGeneratedCommands(Device& device, ResourceManager& resourceManager, DescriptorManager& descriptorManager,
-                            ShaderObjects& shaderObjects);
+    DeviceGeneratedCommands(Device& device, const VkAllocator& allocator, const Scene& scene,
+                            const AssetBuffers& assetBuffers, FrameData& frameData,
+                            DescriptorManager& descriptorManager, ShaderObjects& shaderObjects);
     ~DeviceGeneratedCommands();
 
     DeviceGeneratedCommands(const DeviceGeneratedCommands&) = delete;
@@ -28,9 +34,13 @@ public:
 
     void updateSequences(uint32_t frameSlot);
 
-    // both get the same variant within a frame: preprocess snapshots its shaders and state
+    // DGC mode (ENGINE_DGC=1): both get the same variant within a frame: preprocess snapshots its shaders and state
     void recordPreprocess(vk::raii::CommandBuffer& cmd, RasterVariant variant) const;
     void recordExecute(vk::raii::CommandBuffer& cmd, RasterVariant variant) const;
+
+    // plain indirect mode (default): host->indirect barrier outside rendering, then indirect mesh draw inside rendering
+    void recordIndirectBarrier(const vk::raii::CommandBuffer& cmd) const;
+    void recordIndirectDraw(const vk::raii::CommandBuffer& cmd) const;
 
 private:
     void createLayout();
@@ -43,9 +53,14 @@ private:
     void fillGeneratedCommandsInfo(vk::GeneratedCommandsInfoEXT& info, uint32_t frameSlot, uint32_t chunk,
                                    RasterVariant variant) const;
     [[nodiscard]] uint32_t chunkCount() const;
+    // a DGC record call without ENGINE_DGC=1 is a renderer bug
+    void requireEnabled(std::string_view caller) const;
 
     Device& device;
-    ResourceManager& resourceManager;
+    const VkAllocator& allocator;
+    const Scene& scene;
+    const AssetBuffers& assetBuffers;
+    FrameData& frameData;
     DescriptorManager& descriptorManager;
     ShaderObjects& shaderObjects;
 

@@ -2,7 +2,7 @@
 
 #include "types.hpp"
 
-#include <array>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -15,6 +15,15 @@ struct MeshletBuild
     std::vector<uint8_t> triangles;
 };
 
+// streams one primitive lacks and must get generated
+struct ShadingAttributeRequest
+{
+    bool needsNormals = false;
+    bool needsTangents = false;
+    // UV set of the normal texture, 0 or 1
+    uint32_t tangentUvSet = 0;
+};
+
 class GeometryStore
 {
 public:
@@ -24,8 +33,6 @@ public:
     std::vector<glm::vec2> uv0;
     std::vector<glm::vec2> uv1;
     std::vector<glm::vec4> colors;
-    std::vector<std::array<uint16_t, 4>> joints0;
-    std::vector<glm::vec4> weights0;
     std::vector<uint32_t> indices;
 
     // packed {pos, color.rgb, uv0} for the current mesh shader
@@ -38,12 +45,6 @@ public:
     // mesh placements; a mesh's primitives appear once in primitiveDraws however many nodes place it
     std::vector<NodeDraw> nodeDraws;
 
-    std::vector<MorphTarget> morphTargets;
-    std::vector<glm::vec3> morphPos;
-    std::vector<glm::vec3> morphNrm;
-    std::vector<glm::vec4> morphTan;
-    std::vector<float> morphWeights;
-
     std::vector<AuxBlob> auxBlobs;
     std::vector<std::string> extensionsUsed;
     std::vector<std::string> extensionsRequired;
@@ -54,16 +55,14 @@ public:
     // absent streams stay zero-filled in scratch and are not uploaded
     uint32_t presentStreams = 0;
 
-    // catalog watermarks: primitiveDraws/morphTargets below these are GPU-absolute
+    // catalog watermarks: entries below these are GPU-absolute
     uint32_t flushedPrimitiveCount = 0;
-    uint32_t flushedMorphTargetCount = 0;
-    uint32_t flushedMorphWeightCount = 0;
     uint32_t flushedAuxBlobCount = 0;
     uint32_t flushedNodeCount = 0;
 
     // grow SoA + packed GpuVertex to newCount; new verts get default attrs
     void resizeVertices(uint32_t newCount);
-    // capacity for extraVertices more in all nine per-vertex arrays, and extraIndices more indices
+    // capacity for extraVertices more in all per-vertex arrays, and extraIndices more indices
     void reserveGeometry(size_t extraVertices, size_t extraIndices);
 
     // enclosing sphere of positions [firstVertex, +vertexCount); zero when empty
@@ -74,6 +73,15 @@ public:
     // pack vertices[v] from positions/colors/uv0
     void packVertex(uint32_t v);
 
+    // generates the requested streams for the last primitive's vertices [firstVertex, end). Vertices split on seams
+    // and unused ones drop, so localIndices are rewritten; returns the new vertex count. Call before packVertex
+    [[nodiscard]] uint32_t generateShadingAttributes(uint32_t firstVertex, std::vector<uint32_t>& localIndices,
+                                                     const ShadingAttributeRequest& request);
+
+    // Reorder each primitive's vertices in final meshlet order (meshopt_optimizeVertexFetchRemap), compacting
+    // unreferenced vertices within each primitive and remapping meshletVertices, indices, and all CPU vertex streams.
+    void optimizeVertexFetch(uint32_t firstPrimitive);
+
     // Pure: only reads indices/vertices, so ranges may be built concurrently.
     // indices in [firstIndex, +indexCount) must reference vertices in [firstVertex, +vertexCount)
     [[nodiscard]] MeshletBuild buildMeshlets(uint32_t firstIndex, uint32_t indexCount, uint32_t firstVertex,
@@ -83,7 +91,7 @@ public:
     [[nodiscard]] MeshletDraw buildMeshletsForRange(uint32_t firstIndex, uint32_t indexCount, uint32_t firstVertex,
                                                     uint32_t vertexCount);
 
-    // drop load scratch after GPU append; catalog (primitiveDraws, nodeDraws, morphTargets, weights, aux) stays
+    // drop load scratch after GPU append; catalog (primitiveDraws, nodeDraws, aux) stays
     void clearScratch();
     // failed load: catalog entries past the watermarks go too
     void discardScratch();

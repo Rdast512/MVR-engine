@@ -2,20 +2,16 @@
 
 #include <vulkan/vulkan_raii.hpp>
 #include "../core/types.hpp"
-#include "../core/vk_resource_manager.hpp"
 #include "debug_view.hpp"
 
 #include <array>
 #include <string_view>
 
-class DescriptorManager;
-
 // linked mesh + fragment VK_EXT_shader_object pairs, one per RasterVariant; all raster state is dynamic
 class ShaderObjects
 {
 public:
-    ShaderObjects(ResourceManager& resourceManager, DescriptorManager& descriptorManager,
-                  const vk::raii::Device& device);
+    ShaderObjects(const vk::raii::Device& device, vk::SampleCountFlagBits msaaSamples);
     ~ShaderObjects() = default;
 
     void init();
@@ -26,8 +22,10 @@ public:
     void bindMeshState(const vk::raii::CommandBuffer& cmd, RasterVariant variant) const;
 
     const vk::raii::Device& device;
-    ResourceManager& resourceManager;
-    DescriptorManager& descriptorManager;
+    vk::SampleCountFlagBits msaaSamples;
+    // startup switch (ENGINE_DGC=1 enables DGC; default off = plain indirect)
+    bool isDgcEnabled = false;
+
     struct MeshShaderPair
     {
         vk::raii::ShaderEXT mesh = nullptr;

@@ -130,6 +130,27 @@ vk::ImageLayout stbHostCopyDstLayout(const vk::raii::PhysicalDevice& physicalDev
     return vk::ImageLayout::eGeneral;
 }
 
+using KtxTexturePtr = std::unique_ptr<ktxTexture2, decltype(&ktxTexture2_Destroy)>;
+
+// typed ktxTexture2 API: the generic ktxTexture_* vtable calls trip UBSan function-type checks
+// zstd levels are inflated on load
+KtxTexturePtr openKtx2(const std::string& path)
+{
+    ktxTexture2* rawTexture = nullptr;
+    if (ktxTexture2_CreateFromNamedFile(path.c_str(), KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT, &rawTexture) !=
+            KTX_SUCCESS ||
+        !rawTexture) {
+        throw std::runtime_error("Failed to load KTX2 texture: " + path);
+    }
+    KtxTexturePtr texture(rawTexture, &ktxTexture2_Destroy);
+
+    if (texture->numDimensions != 2 || texture->numLayers != 1 || texture->numFaces != 1 ||
+        ktxTexture2_NeedsTranscoding(texture.get())) {
+        throw std::runtime_error("Unsupported KTX2 texture (expected 2D, single layer, not Basis): " + path);
+    }
+    return texture;
+}
+
 vk::Format rgbaFormat(TextureColorSpace colorSpace)
 {
     return colorSpace == TextureColorSpace::Srgb ? vk::Format::eR8G8B8A8Srgb : vk::Format::eR8G8B8A8Unorm;
@@ -223,8 +244,15 @@ void TextureManager::init()
                                      TG3_TEXTURE_WRAP_REPEAT, TG3_TEXTURE_WRAP_REPEAT)] =
         descriptorManager.getSamplerDescriptorIndex();
 
+    // checks both formats; one layout member serves both color spaces, so they must agree
     for (const TextureColorSpace colorSpace : {TextureColorSpace::Srgb, TextureColorSpace::Linear}) {
-        hostCopyDstLayout = stbHostCopyDstLayout(physicalDevice, deviceWrapper.capabilities, rgbaFormat(colorSpace));
+        const vk::ImageLayout layout =
+            stbHostCopyDstLayout(physicalDevice, deviceWrapper.capabilities, rgbaFormat(colorSpace));
+        if (hostCopyDstLayout != vk::ImageLayout::eUndefined && layout != hostCopyDstLayout) {
+            throw std::runtime_error(std::format("host image copy layouts differ between color spaces: {} vs {}",
+                                                 vk::to_string(hostCopyDstLayout), vk::to_string(layout)));
+        }
+        hostCopyDstLayout = layout;
     }
 
     if (!containsImageLayout(deviceWrapper.capabilities.hostImageCopyDstLayouts, kKtxSampledLayout)) {
@@ -264,6 +292,19 @@ std::optional<TextureManager::TextureInfo> TextureManager::textureInfo(uint32_t 
     // KTX keys carry no color space suffix; npos keeps the whole key
     const std::string_view path = std::string_view(cacheKey).substr(0, cacheKey.rfind('|'));
     return TextureInfo{.name = std::filesystem::path(path).filename().string(), .bytes = allocationInfo.size};
+}
+
+glm::uvec2 TextureManager::textureExtent(uint32_t heapIndex) const
+{
+    const auto entry = heapEntries.find(heapIndex);
+    if (entry == heapEntries.end()) {
+        return {0u, 0u};
+    }
+    const auto asset = loadedTextures.find(entry->second.cacheKey);
+    if (asset == loadedTextures.end()) {
+        return {0u, 0u};
+    }
+    return {asset->second.width, asset->second.height};
 }
 
 bool TextureManager::isCached(std::string cacheKey, TextureColorSpace colorSpace) const
@@ -411,18 +452,7 @@ uint32_t TextureManager::uploadKtx(const std::string& path)
     ZoneScopedN("TextureManager::uploadKtx");
     // typed ktxTexture2 API: the generic ktxTexture_* vtable calls trip UBSan function-type checks
     // zstd levels are inflated on load
-    ktxTexture2* rawTexture = nullptr;
-    if (ktxTexture2_CreateFromNamedFile(path.c_str(), KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT, &rawTexture) !=
-            KTX_SUCCESS ||
-        !rawTexture) {
-        throw std::runtime_error("Failed to load KTX2 texture: " + path);
-    }
-    const std::unique_ptr<ktxTexture2, decltype(&ktxTexture2_Destroy)> kTexture(rawTexture, &ktxTexture2_Destroy);
-
-    if (kTexture->numDimensions != 2 || kTexture->numLayers != 1 || kTexture->numFaces != 1 ||
-        ktxTexture2_NeedsTranscoding(kTexture.get())) {
-        throw std::runtime_error("Unsupported KTX2 texture (expected 2D, single layer, not Basis): " + path);
-    }
+    const KtxTexturePtr kTexture = openKtx2(path);
     const auto format = static_cast<vk::Format>(kTexture->vkFormat);
     const auto formatChain = physicalDevice.getFormatProperties2<vk::FormatProperties2, vk::FormatProperties3>(format);
     if (!(formatChain.get<vk::FormatProperties3>().optimalTilingFeatures &
@@ -434,6 +464,8 @@ uint32_t TextureManager::uploadKtx(const std::string& path)
     const uint32_t height = kTexture->baseHeight;
     const uint32_t mipLevels = kTexture->numLevels;
     TextureAsset asset{};
+    asset.width = width;
+    asset.height = height;
     allocator.createImage2D(width, height, mipLevels, vk::SampleCountFlagBits::e1, format,
                             vk::ImageUsageFlagBits::eHostTransfer | vk::ImageUsageFlagBits::eSampled,
                             asset.textureImage, asset.textureImageMemory, "KtxTextureImageMemory");
@@ -568,6 +600,8 @@ uint32_t TextureManager::uploadRgba8(const std::string& cacheKey, const void* pi
         .format = format,
         .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, mipLevels, 0, 1}};
     asset.textureImageView = vk::raii::ImageView(device, viewInfo);
+    asset.width = static_cast<uint32_t>(texWidth);
+    asset.height = static_cast<uint32_t>(texHeight);
 
     descriptorManager.writeImageDescriptor(asset, viewInfo);
 
@@ -598,11 +632,16 @@ void TextureManager::destroyTexture(uint32_t heapIndex)
     if (entry == heapEntries.end()) {
         return;
     }
-    const auto asset = loadedTextures.find(entry->second.cacheKey);
-    destroyImage(asset->second);
+    // a heap entry without its image is a bookkeeping bug; the slot is still freed
+    if (const auto asset = loadedTextures.find(entry->second.cacheKey); asset != loadedTextures.end()) {
+        destroyImage(asset->second);
+        loadedTextures.erase(asset);
+    } else {
+        logError(std::format("Texture heap={} has no image for key {}", heapIndex, entry->second.cacheKey),
+                 "TextureManager");
+    }
     descriptorManager.freeImageDescriptor(heapIndex);
     logDebug(std::format("Texture freed: heap={} key={}", heapIndex, entry->second.cacheKey), "TextureManager");
-    loadedTextures.erase(asset);
     heapEntries.erase(entry);
 }
 

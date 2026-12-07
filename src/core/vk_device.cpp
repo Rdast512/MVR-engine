@@ -538,10 +538,13 @@ void Device::createLogicalDevice()
                                  .shaderInt64 = true,
                              }},
                         // vk::PhysicalDeviceVulkan11Features
-                        {},
+                        // raster without DGC: SV_DrawIndex in indirect mesh shader entries
+                        {.shaderDrawParameters = true},
                         // vk::PhysicalDeviceVulkan12Features
                         // Designators must follow the struct field order (ISO C++).
                         {
+                            // raster without DGC: vkCmdDrawMeshTasksIndirectCountEXT
+                            .drawIndirectCount = true,
                             // mesh.slang: uint8_t* meshletTriangles via PhysicalStorageBuffer
                             .storageBuffer8BitAccess = true,
                             .shaderInt8 = true,

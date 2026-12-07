@@ -1,6 +1,8 @@
 #pragma once
 #include <array>
-#include <core/types.hpp>
+#include "core/types.hpp"
+#include "core/vk_allocator.hpp"
+#include "core/vk_device.hpp"
 #include "core/vk_swapchain.hpp"
 
 class Camera
@@ -18,6 +20,11 @@ public:
 
     // look at target from a fixed offset
     void focusOn(const glm::vec3& target, float distance = 5.0f);
+    void lookAt(const glm::vec3& position, const glm::vec3& target);
+    void teleportTo(const glm::vec3& position);
+
+    // allocates the per-frame camera UBOs
+    void createBuffers(const Device& device, const VkAllocator& vkAllocator);
 
     // clamped to [10, 150] degrees
     void setFov(float fovVerticalDegrees);

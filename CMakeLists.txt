@@ -27,7 +27,6 @@ option(ENABLE_SANITIZERS "ASan+UBSan in Debug (engine and third-party)" OFF)
 option(ENGINE_ENABLE_COVERAGE "Clang source-based coverage in Debug (engine targets)" OFF)
 option(ENGINE_UNITY_BUILD "UNITY_BUILD on engine libraries" OFF)
 option(ENGINE_USE_MIMALLOC "Use mimalloc for engine and third-party allocations" ON)
-option(ENGINE_BUILD_CHECKS "engine checks, bench and settings lab (engine_checks.dll)" OFF)
 
 if (NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU")
   message(FATAL_ERROR "Unsupported compiler: ${CMAKE_CXX_COMPILER_ID}. This project targets Clang toolchains.")
@@ -141,9 +140,6 @@ endforeach ()
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/shaders)
 set(ENGINE_SLANG_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/shaders")
 set(ENGINE_SLANG_INCLUDE_ARGS -I ${ENGINE_SLANG_INCLUDE_DIR})
-foreach (_dir IN LISTS ENGINE_SLANG_THIRDPARTY_INCLUDE_DIRS)
-  list(APPEND ENGINE_SLANG_INCLUDE_ARGS -I ${_dir})
-endforeach ()
 
 if (WIN32)
   set(SLANGC_EXECUTABLE "${CMAKE_SOURCE_DIR}/ThirdParty/Slang-win/bin/slangc.exe")
@@ -240,11 +236,8 @@ set(ENGINE_SLANG_FLAGS
 
 set(COMPILED_SHADERS)
 
-# compile units that include lighting/rtxdi_bridge.slang: RTXDI's HLSL converts uint to bool implicitly
-set(RTXDI_SLANG_FLAGS -warnings-disable 30081)
-
 function(engine_add_slang_pass rel_path)
-  cmake_parse_arguments(PARSE_ARGV 1 ARG "" "" "ENTRIES;FLAGS;DEPENDS")
+  cmake_parse_arguments(PARSE_ARGV 1 ARG "" "" "ENTRIES;FLAGS")
   set(_src "${ENGINE_SLANG_INCLUDE_DIR}/${rel_path}")
   get_filename_component(_rel_dir ${rel_path} DIRECTORY)
   get_filename_component(_name_we ${_src} NAME_WE)
@@ -278,15 +271,9 @@ function(engine_add_slang_pass rel_path)
   set(COMPILED_SHADERS ${_spv} ${COMPILED_SHADERS} PARENT_SCOPE)
 endfunction()
 
-engine_add_slang_pass(passes/mesh_raster.slang
-    ENTRIES meshMain
-    DEPENDS types.slang core/binding.slang core/frame.slang core/math.slang geometry/mesh.slang)
-engine_add_slang_pass(passes/mesh_fragment.slang
-    ENTRIES fragMain
-    DEPENDS types.slang core/binding.slang core/frame.slang material/pbr.slang)
-engine_add_slang_pass(passes/mesh_debug.slang
-    ENTRIES meshDebugMain fragDebugMain
-    DEPENDS types.slang core/binding.slang core/frame.slang core/math.slang geometry/mesh.slang)
+engine_add_slang_pass(passes/mesh_raster.slang ENTRIES meshMain meshIndirectMain)
+engine_add_slang_pass(passes/mesh_fragment.slang ENTRIES fragMain)
+engine_add_slang_pass(passes/mesh_debug.slang ENTRIES meshDebugMain meshDebugIndirectMain fragDebugMain)
 
 add_custom_target(Shaders ALL DEPENDS ${COMPILED_SHADERS})
 

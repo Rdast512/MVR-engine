@@ -20,4 +20,3 @@ constexpr uint32_t HEIGHT = 600;
 #define ENGINE_ENABLE_IMGUI 1
 
 inline const std::filesystem::path MODEL_PATH = std::filesystem::path(ENGINE_MODELS_DIR) / "Sponza";
-inline const std::filesystem::path TEXTURE_PATH = std::filesystem::path(ENGINE_MODELS_DIR) / "room" / "viking_room.png";

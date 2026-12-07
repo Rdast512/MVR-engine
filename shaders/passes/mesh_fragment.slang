@@ -5,8 +5,8 @@
 [[vk::push_constant]] ConstantBuffer<MeshPushData> push;
 
 [shader("fragment")]
-float4 fragMain(MeshVertexOut vertIn) : SV_TARGET
+float4 fragMain(MeshVertexOut vertIn, MeshPrimitiveOut primIn) : SV_TARGET
 {
-    DrawContext draw = loadDrawContext(push);
+    DrawContext draw = loadDrawContext(push.frameRoot, primIn.drawIndex);
     return sampleBaseColor(loadMaterial(draw), vertIn.fragTexCoord, vertIn.fragColor);
 }
