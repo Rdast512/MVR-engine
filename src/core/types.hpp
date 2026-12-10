@@ -310,8 +310,7 @@ struct HardwareCapabilities
     vk::PhysicalDeviceVulkan13Properties vulkan13;
     vk::PhysicalDeviceVulkan14Properties vulkan14;
 
-    // Extension / advanced properties (as requested)
-    vk::PhysicalDeviceBlendOperationAdvancedPropertiesEXT blendOperationAdvanced;
+    // Extension / advanced properties
     vk::PhysicalDeviceDescriptorHeapPropertiesEXT descriptorHeap;
     vk::PhysicalDeviceDescriptorIndexingPropertiesEXT descriptorIndexing;
     vk::PhysicalDeviceMeshShaderPropertiesEXT meshShader;
@@ -322,8 +321,7 @@ struct HardwareCapabilities
     std::vector<vk::ImageLayout> hostImageCopyDstLayouts;
     vk::PhysicalDeviceTexelBufferAlignmentPropertiesEXT texelBufferAlignment;
 
-    // KHR / other properties
-    vk::PhysicalDeviceFragmentShadingRatePropertiesKHR fragmentShadingRate;
+    // KHR / NV properties
     vk::PhysicalDeviceAccelerationStructurePropertiesKHR accelerationStructure;
     vk::PhysicalDeviceDepthStencilResolveProperties depthStencilResolve;
     vk::PhysicalDeviceDriverProperties driverProperties;
@@ -334,12 +332,13 @@ struct HardwareCapabilities
     vk::PhysicalDeviceMaintenance7PropertiesKHR maintenance7;
     vk::PhysicalDeviceMaintenance9PropertiesKHR maintenance9;
     vk::PhysicalDeviceMaintenance10PropertiesKHR maintenance10;
-    vk::PhysicalDevicePipelineBinaryPropertiesKHR pipelineBinary;
     vk::PhysicalDeviceRayTracingPipelinePropertiesKHR rayTracingPipeline;
     vk::PhysicalDeviceClusterAccelerationStructurePropertiesNV clusterAccelerationStructure;
     vk::PhysicalDevicePartitionedAccelerationStructurePropertiesNV partitionedAccelerationStructure;
 
-    // optional NV extensions: enabled only when supported; property structs above stay zeroed otherwise
-    bool hasClusterAccelerationStructure = false;
-    bool hasPartitionedAccelerationStructure = false;
+    // driver-gated extensions: enabled automatically when supported by the installed driver
+    bool hasComputeOccupancyPriority = false;
+    bool hasCooperativeVector = false;
+    bool hasBinaryImport = false;
+    bool hasMaintenance11 = false;
 };

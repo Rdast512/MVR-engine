@@ -29,7 +29,7 @@ constexpr std::array kValidationLayers = {"VK_LAYER_KHRONOS_validation"};
 
 // Promoted-to-core extensions are enabled through Vulkan1xFeatures and must not be listed here,
 // see docs/vulkan_extensions_reference.md "Promoted-to-Core Features".
-// Optional extensions (NV) are appended in createLogicalDevice when supported.
+// Newer driver-gated extensions are appended in createLogicalDevice when supported.
 constexpr std::array kRequiredDeviceExtensions = {
     // KHR
     vk::KHRSwapchainExtensionName,
@@ -40,11 +40,12 @@ constexpr std::array kRequiredDeviceExtensions = {
     vk::KHRDeferredHostOperationsExtensionName, // required by KHR_acceleration_structure
     vk::KHRAccelerationStructureExtensionName,
     vk::KHRRayTracingPipelineExtensionName,
-    vk::KHRFragmentShadingRateExtensionName,
     vk::KHRRayQueryExtensionName,
-    vk::KHRSwapchainMaintenance1ExtensionName,
     vk::KHRRayTracingMaintenance1ExtensionName,
-    vk::KHRPresentId2ExtensionName, // required by EXT_present_timing
+    vk::KHRRayTracingPositionFetchExtensionName,
+    vk::KHRSwapchainMaintenance1ExtensionName,
+    vk::KHRPresentId2ExtensionName, // required by EXT_present_timing and KHR_present_wait2
+    vk::KHRPresentWait2ExtensionName,
     vk::KHRCalibratedTimestampsExtensionName, // required by EXT_present_timing
     vk::KHRPresentModeFifoLatestReadyExtensionName,
     vk::KHRCopyMemoryIndirectExtensionName,
@@ -52,13 +53,15 @@ constexpr std::array kRequiredDeviceExtensions = {
     vk::KHRDeviceAddressCommandsExtensionName,
     vk::KHRRobustness2ExtensionName, // shader objects take no VkPipelineRobustnessCreateInfo
     vk::KHRFragmentShaderBarycentricExtensionName, // mesh_debug edge overlay
+    vk::KHRShaderMaximalReconvergenceExtensionName,
+    vk::KHRShaderSubgroupUniformControlFlowExtensionName,
+    vk::KHRDepthClampZeroOneExtensionName,
     // EXT
     vk::EXTOpacityMicromapExtensionName,
     vk::EXTMemoryBudgetExtensionName,
     vk::EXTMemoryPriorityExtensionName,
     vk::EXTMemoryDecompressionExtensionName,
     vk::EXTDescriptorHeapExtensionName,
-    vk::EXTBlendOperationAdvancedExtensionName,
     vk::EXTMeshShaderExtensionName,
     vk::EXTDeviceGeneratedCommandsExtensionName,
     vk::EXTPageableDeviceLocalMemoryExtensionName,
@@ -66,6 +69,12 @@ constexpr std::array kRequiredDeviceExtensions = {
     vk::EXTPresentTimingExtensionName,
     vk::EXTRayTracingInvocationReorderExtensionName,
     vk::EXTExtendedDynamicState3ExtensionName,
+    vk::EXTShaderImageAtomicInt64ExtensionName,
+    vk::EXTImageViewMinLodExtensionName,
+    vk::EXTDynamicRenderingUnusedAttachmentsExtensionName,
+    // NV (RTX Mega Geometry: required for unified static/LOD/streaming/animated CLAS + PTLAS)
+    vk::NVClusterAccelerationStructureExtensionName,
+    vk::NVPartitionedAccelerationStructureExtensionName,
 };
 
 using QueueFamilyChain = vk::StructureChain<vk::QueueFamilyProperties2, vk::QueueFamilyOwnershipTransferPropertiesKHR>;
@@ -89,9 +98,6 @@ using QueueFamilyChain = vk::StructureChain<vk::QueueFamilyProperties2, vk::Queu
         if (!isExtensionSupported(available, extension)) {
             append(extension);
         }
-    }
-    if (!device.getFeatures2().features.geometryShader) {
-        append("geometryShader");
     }
     // the descriptor heap feature struct may only be queried when its extension exists
     if (isExtensionSupported(available, vk::EXTDescriptorHeapExtensionName) &&
@@ -361,14 +367,17 @@ void Device::queryCapabilities()
 {
     const std::vector<vk::ExtensionProperties> availableExtensions =
         physicalDevice.enumerateDeviceExtensionProperties();
-    capabilities.hasClusterAccelerationStructure =
-        isExtensionSupported(availableExtensions, vk::NVClusterAccelerationStructureExtensionName);
-    capabilities.hasPartitionedAccelerationStructure =
-        isExtensionSupported(availableExtensions, vk::NVPartitionedAccelerationStructureExtensionName);
-    logInfo(std::format("Optional NV extensions: clusterAS={} partitionedAS={}",
-                         capabilities.hasClusterAccelerationStructure,
-                         capabilities.hasPartitionedAccelerationStructure),
-             "Device");
+    capabilities.hasComputeOccupancyPriority =
+        isExtensionSupported(availableExtensions, vk::NVComputeOccupancyPriorityExtensionName);
+    capabilities.hasCooperativeVector =
+        isExtensionSupported(availableExtensions, vk::NVCooperativeVectorExtensionName);
+    capabilities.hasBinaryImport = isExtensionSupported(availableExtensions, vk::NVXBinaryImportExtensionName);
+    capabilities.hasMaintenance11 = isExtensionSupported(availableExtensions, vk::KHRMaintenance11ExtensionName);
+    logInfo(std::format("Driver-gated extensions: computeOccupancyPriority={} cooperativeVector={} binaryImport={} "
+                        "maintenance11={}",
+                        capabilities.hasComputeOccupancyPriority, capabilities.hasCooperativeVector,
+                        capabilities.hasBinaryImport, capabilities.hasMaintenance11),
+            "Device");
 
     const vk::PhysicalDeviceMemoryProperties memProps = physicalDevice.getMemoryProperties2().memoryProperties;
     constexpr vk::MemoryPropertyFlags kRebarFlags = vk::MemoryPropertyFlagBits::eDeviceLocal |
@@ -391,40 +400,26 @@ void Device::queryCapabilities()
 
     vk::StructureChain<
         vk::PhysicalDeviceProperties2, vk::PhysicalDeviceVulkan11Properties, vk::PhysicalDeviceVulkan12Properties,
-        vk::PhysicalDeviceVulkan13Properties,
-        vk::PhysicalDeviceVulkan14Properties, // after that comes things that may or may not be ext or promoted to khr
-        vk::PhysicalDeviceBlendOperationAdvancedPropertiesEXT, vk::PhysicalDeviceDescriptorHeapPropertiesEXT,
-        vk::PhysicalDeviceDescriptorIndexingPropertiesEXT, // Maybe not ext
+        vk::PhysicalDeviceVulkan13Properties, vk::PhysicalDeviceVulkan14Properties,
+        vk::PhysicalDeviceDescriptorHeapPropertiesEXT, vk::PhysicalDeviceDescriptorIndexingPropertiesEXT,
         vk::PhysicalDeviceMeshShaderPropertiesEXT, vk::PhysicalDeviceDeviceGeneratedCommandsPropertiesEXT,
-        vk::PhysicalDeviceMemoryDecompressionPropertiesEXT,
-        vk::PhysicalDeviceHostImageCopyPropertiesEXT, // Maybe not ext
-        vk::PhysicalDeviceTexelBufferAlignmentPropertiesEXT, // Maybe not ext + after that comes only khr when baseline
-                                                             // 2060
-        vk::PhysicalDeviceFragmentShadingRatePropertiesKHR,
-        vk::PhysicalDeviceAccelerationStructurePropertiesKHR, vk::PhysicalDeviceOpacityMicromapPropertiesEXT,
-        vk::PhysicalDeviceDepthStencilResolveProperties, vk::PhysicalDeviceDriverProperties,
-        vk::PhysicalDeviceMaintenance3Properties, vk::PhysicalDeviceMaintenance4Properties,
-        vk::PhysicalDeviceMaintenance5Properties, vk::PhysicalDeviceMaintenance6Properties,
-        vk::PhysicalDeviceMaintenance7PropertiesKHR, vk::PhysicalDeviceMaintenance9PropertiesKHR,
-        vk::PhysicalDeviceMaintenance10PropertiesKHR, vk::PhysicalDevicePipelineBinaryPropertiesKHR,
+        vk::PhysicalDeviceMemoryDecompressionPropertiesEXT, vk::PhysicalDeviceHostImageCopyPropertiesEXT,
+        vk::PhysicalDeviceTexelBufferAlignmentPropertiesEXT, vk::PhysicalDeviceAccelerationStructurePropertiesKHR,
+        vk::PhysicalDeviceOpacityMicromapPropertiesEXT, vk::PhysicalDeviceDepthStencilResolveProperties,
+        vk::PhysicalDeviceDriverProperties, vk::PhysicalDeviceMaintenance3Properties,
+        vk::PhysicalDeviceMaintenance4Properties, vk::PhysicalDeviceMaintenance5Properties,
+        vk::PhysicalDeviceMaintenance6Properties, vk::PhysicalDeviceMaintenance7PropertiesKHR,
+        vk::PhysicalDeviceMaintenance9PropertiesKHR, vk::PhysicalDeviceMaintenance10PropertiesKHR,
         vk::PhysicalDeviceRayTracingPipelinePropertiesKHR,
         vk::PhysicalDevicePartitionedAccelerationStructurePropertiesNV,
         vk::PhysicalDeviceClusterAccelerationStructurePropertiesNV>
         propertiesChain;
-    // structs of unsupported extensions must not be in the query chain
-    if (!capabilities.hasPartitionedAccelerationStructure) {
-        propertiesChain.unlink<vk::PhysicalDevicePartitionedAccelerationStructurePropertiesNV>();
-    }
-    if (!capabilities.hasClusterAccelerationStructure) {
-        propertiesChain.unlink<vk::PhysicalDeviceClusterAccelerationStructurePropertiesNV>();
-    }
     physicalDevice.getProperties2(&propertiesChain.get<vk::PhysicalDeviceProperties2>());
     capabilities.properties2 = propertiesChain.get<vk::PhysicalDeviceProperties2>();
     capabilities.vulkan11 = propertiesChain.get<vk::PhysicalDeviceVulkan11Properties>();
     capabilities.vulkan12 = propertiesChain.get<vk::PhysicalDeviceVulkan12Properties>();
     capabilities.vulkan13 = propertiesChain.get<vk::PhysicalDeviceVulkan13Properties>();
     capabilities.vulkan14 = propertiesChain.get<vk::PhysicalDeviceVulkan14Properties>();
-    capabilities.blendOperationAdvanced = propertiesChain.get<vk::PhysicalDeviceBlendOperationAdvancedPropertiesEXT>();
     capabilities.descriptorHeap = propertiesChain.get<vk::PhysicalDeviceDescriptorHeapPropertiesEXT>();
     capabilities.descriptorIndexing = propertiesChain.get<vk::PhysicalDeviceDescriptorIndexingPropertiesEXT>();
     capabilities.meshShader = propertiesChain.get<vk::PhysicalDeviceMeshShaderPropertiesEXT>();
@@ -485,7 +480,6 @@ void Device::queryCapabilities()
                  "Device");
     }
     capabilities.texelBufferAlignment = propertiesChain.get<vk::PhysicalDeviceTexelBufferAlignmentPropertiesEXT>();
-    capabilities.fragmentShadingRate = propertiesChain.get<vk::PhysicalDeviceFragmentShadingRatePropertiesKHR>();
     capabilities.accelerationStructure = propertiesChain.get<vk::PhysicalDeviceAccelerationStructurePropertiesKHR>();
     capabilities.depthStencilResolve = propertiesChain.get<vk::PhysicalDeviceDepthStencilResolveProperties>();
     capabilities.driverProperties = propertiesChain.get<vk::PhysicalDeviceDriverProperties>();
@@ -509,12 +503,32 @@ void Device::queryCapabilities()
     capabilities.maintenance7 = propertiesChain.get<vk::PhysicalDeviceMaintenance7PropertiesKHR>();
     capabilities.maintenance9 = propertiesChain.get<vk::PhysicalDeviceMaintenance9PropertiesKHR>();
     capabilities.maintenance10 = propertiesChain.get<vk::PhysicalDeviceMaintenance10PropertiesKHR>();
-    capabilities.pipelineBinary = propertiesChain.get<vk::PhysicalDevicePipelineBinaryPropertiesKHR>();
     capabilities.rayTracingPipeline = propertiesChain.get<vk::PhysicalDeviceRayTracingPipelinePropertiesKHR>();
     capabilities.partitionedAccelerationStructure =
         propertiesChain.get<vk::PhysicalDevicePartitionedAccelerationStructurePropertiesNV>();
     capabilities.clusterAccelerationStructure =
         propertiesChain.get<vk::PhysicalDeviceClusterAccelerationStructurePropertiesNV>();
+
+    // NVIDIA recommended 64V / 126T clusters: assert device limits satisfy both mesh shader and CLAS bounds
+    constexpr uint32_t kClusterMaxVertices = 64;
+    constexpr uint32_t kClusterMaxTriangles = 126;
+    if (capabilities.meshShader.maxMeshOutputVertices < kClusterMaxVertices ||
+        capabilities.meshShader.maxMeshOutputPrimitives < kClusterMaxTriangles ||
+        capabilities.clusterAccelerationStructure.maxVerticesPerCluster < kClusterMaxVertices ||
+        capabilities.clusterAccelerationStructure.maxTrianglesPerCluster < kClusterMaxTriangles) {
+        throw std::runtime_error(std::format(
+            "Device cluster limits below required {}V/{}T (mesh={}V/{}T, clas={}V/{}T)", kClusterMaxVertices,
+            kClusterMaxTriangles, capabilities.meshShader.maxMeshOutputVertices,
+            capabilities.meshShader.maxMeshOutputPrimitives,
+            capabilities.clusterAccelerationStructure.maxVerticesPerCluster,
+            capabilities.clusterAccelerationStructure.maxTrianglesPerCluster));
+    }
+    logInfo(std::format("Cluster limits: mesh={}V/{}T clas={}V/{}T ptlasMaxPartitions={}",
+                        capabilities.meshShader.maxMeshOutputVertices, capabilities.meshShader.maxMeshOutputPrimitives,
+                        capabilities.clusterAccelerationStructure.maxVerticesPerCluster,
+                        capabilities.clusterAccelerationStructure.maxTrianglesPerCluster,
+                        capabilities.partitionedAccelerationStructure.maxPartitionCount),
+            "Device");
 }
 
 void Device::createLogicalDevice()
@@ -538,167 +552,201 @@ void Device::createLogicalDevice()
         // EXT
         vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT, vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT,
         vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT, vk::PhysicalDeviceDescriptorHeapFeaturesEXT,
-        vk::PhysicalDeviceBlendOperationAdvancedFeaturesEXT,
         vk::PhysicalDeviceMeshShaderFeaturesEXT, vk::PhysicalDeviceDeviceGeneratedCommandsFeaturesEXT,
-        vk::PhysicalDeviceMemoryPriorityFeaturesEXT,
-        vk::PhysicalDeviceMemoryDecompressionFeaturesEXT, vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT,
-        vk::PhysicalDevicePresentTimingFeaturesEXT, vk::PhysicalDeviceRayTracingInvocationReorderFeaturesEXT,
-        vk::PhysicalDeviceOpacityMicromapFeaturesEXT, vk::PhysicalDeviceShaderObjectFeaturesEXT,
+        vk::PhysicalDeviceMemoryPriorityFeaturesEXT, vk::PhysicalDeviceMemoryDecompressionFeaturesEXT,
+        vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT, vk::PhysicalDevicePresentTimingFeaturesEXT,
+        vk::PhysicalDeviceRayTracingInvocationReorderFeaturesEXT, vk::PhysicalDeviceOpacityMicromapFeaturesEXT,
+        vk::PhysicalDeviceShaderObjectFeaturesEXT, vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT,
+        vk::PhysicalDeviceImageViewMinLodFeaturesEXT, vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT,
         // KHR
-        vk::PhysicalDeviceFragmentShadingRateFeaturesKHR, vk::PhysicalDeviceDeviceAddressCommandsFeaturesKHR,
-        vk::PhysicalDeviceAccelerationStructureFeaturesKHR, vk::PhysicalDeviceRayTracingPipelineFeaturesKHR,
-        vk::PhysicalDeviceRayQueryFeaturesKHR, vk::PhysicalDeviceRayTracingMaintenance1FeaturesKHR,
-        vk::PhysicalDeviceSwapchainMaintenance1FeaturesKHR,
+        vk::PhysicalDeviceDeviceAddressCommandsFeaturesKHR, vk::PhysicalDeviceAccelerationStructureFeaturesKHR,
+        vk::PhysicalDeviceRayTracingPipelineFeaturesKHR, vk::PhysicalDeviceRayQueryFeaturesKHR,
+        vk::PhysicalDeviceRayTracingMaintenance1FeaturesKHR, vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR,
+        vk::PhysicalDeviceSwapchainMaintenance1FeaturesKHR, vk::PhysicalDevicePresentWait2FeaturesKHR,
         vk::PhysicalDeviceMaintenance7FeaturesKHR, vk::PhysicalDeviceMaintenance8FeaturesKHR,
         vk::PhysicalDeviceMaintenance9FeaturesKHR, vk::PhysicalDeviceMaintenance10FeaturesKHR,
-        vk::PhysicalDeviceCopyMemoryIndirectFeaturesKHR, vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR,
-        vk::PhysicalDeviceShaderUntypedPointersFeaturesKHR, vk::PhysicalDeviceRobustness2FeaturesKHR,
-        vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR,
+        vk::PhysicalDeviceMaintenance11FeaturesKHR, vk::PhysicalDeviceCopyMemoryIndirectFeaturesKHR,
+        vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR, vk::PhysicalDeviceShaderUntypedPointersFeaturesKHR,
+        vk::PhysicalDeviceRobustness2FeaturesKHR, vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR,
+        vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR,
+        vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR, vk::PhysicalDeviceDepthClampZeroOneFeaturesKHR,
+        // NV
         vk::PhysicalDeviceClusterAccelerationStructureFeaturesNV,
-        vk::PhysicalDevicePartitionedAccelerationStructureFeaturesNV>
-        featureChain = {// vk::PhysicalDeviceFeatures2
-                        {.features =
-                             {
-                                 // required by robustBufferAccess2
-                                 .robustBufferAccess = true,
-                                 .geometryShader = true,
-                                 .sampleRateShading = true,
-                                 .multiDrawIndirect = true,
-                                 .samplerAnisotropy = true,
-                                 // BC7 KTX2 textures from tools/gltf_ktx2
-                                 .textureCompressionBC = true,
-                                 .shaderInt64 = true,
-                             }},
-                        // vk::PhysicalDeviceVulkan11Features
-                        // raster without DGC: SV_DrawIndex in indirect mesh shader entries
-                        {.shaderDrawParameters = true},
-                        // vk::PhysicalDeviceVulkan12Features
-                        // Designators must follow the struct field order (ISO C++).
-                        {
-                            // raster without DGC: vkCmdDrawMeshTasksIndirectCountEXT
-                            .drawIndirectCount = true,
-                            // mesh.slang: uint8_t* meshletTriangles via PhysicalStorageBuffer
-                            .storageBuffer8BitAccess = true,
-                            .shaderInt8 = true,
-                            .descriptorIndexing = true,
-                            .shaderSampledImageArrayNonUniformIndexing = true,
-                            .shaderStorageBufferArrayNonUniformIndexing = true,
-                            .descriptorBindingPartiallyBound = true,
-                            .descriptorBindingVariableDescriptorCount = true,
-                            .runtimeDescriptorArray = true,
-                            // GpuVertex float3@0/12 packing with slang -fvk-use-scalar-layout
-                            .scalarBlockLayout = true,
-                            .bufferDeviceAddress = true,
-                            .vulkanMemoryModel = true,
-                            .vulkanMemoryModelDeviceScope = true,
-                        },
-                        // vk::PhysicalDeviceVulkan13Features
-                        {.synchronization2 = true,
-                         .textureCompressionASTC_HDR = false, // rtx 2060 super not supported
-                         .dynamicRendering = true,
-                         .maintenance4 = true},
-                        // vk::PhysicalDeviceVulkan14Features
-                        {.globalPriorityQuery = true,
-                         .dynamicRenderingLocalRead = true,
-                         .maintenance5 = true,
-                         .maintenance6 = true,
-                         .hostImageCopy = true},
-                        // vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT
-                        {.extendedDynamicState = true},
-                        // vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT
-                        // logicOp / patchControlPoints are not promoted and unused (mesh-only, no logic op)
-                        {.extendedDynamicState2 = true},
-                        // vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT
-                        // states set by ShaderObjects::bindMeshState
-                        {.extendedDynamicState3PolygonMode = true,
-                         .extendedDynamicState3RasterizationSamples = true,
-                         .extendedDynamicState3SampleMask = true,
-                         .extendedDynamicState3AlphaToCoverageEnable = true,
-                         .extendedDynamicState3ColorBlendEnable = true,
-                         .extendedDynamicState3ColorWriteMask = true},
-                        // vk::PhysicalDeviceDescriptorHeapFeaturesEXT (required, checked in pickPhysicalDevice)
-                        {.descriptorHeap = true},
-                        // vk::PhysicalDeviceBlendOperationAdvancedFeaturesEXT
-                        {.advancedBlendCoherentOperations = false},
-                        // vk::PhysicalDeviceMeshShaderFeaturesEXT
-                        {.taskShader = true, .meshShader = true, .meshShaderQueries = true},
-                        // vk::PhysicalDeviceDeviceGeneratedCommandsFeaturesEXT
-                        {.deviceGeneratedCommands = true},
-                        // vk::PhysicalDeviceMemoryPriorityFeaturesEXT
-                        {.memoryPriority = true},
-                        // vk::PhysicalDeviceMemoryDecompressionFeaturesEXT
-                        {.memoryDecompression = true},
-                        // vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT
-                        {.pageableDeviceLocalMemory = true},
-                        // vk::PhysicalDevicePresentTimingFeaturesEXT (extension enabled, feature not requested yet)
-                        {},
-                        // vk::PhysicalDeviceRayTracingInvocationReorderFeaturesEXT
-                        {.rayTracingInvocationReorder = true},
-                        // vk::PhysicalDeviceOpacityMicromapFeaturesEXT
-                        {.micromap = true},
-                        // vk::PhysicalDeviceShaderObjectFeaturesEXT
-                        {.shaderObject = true},
-                        // vk::PhysicalDeviceFragmentShadingRateFeaturesKHR
-                        {.pipelineFragmentShadingRate = true,
-                         .primitiveFragmentShadingRate = true,
-                         .attachmentFragmentShadingRate = true},
-                        // vk::PhysicalDeviceDeviceAddressCommandsFeaturesKHR
-                        {.deviceAddressCommands = true},
-                        // vk::PhysicalDeviceAccelerationStructureFeaturesKHR
-                        {.accelerationStructure = true},
-                        // vk::PhysicalDeviceRayTracingPipelineFeaturesKHR
-                        {.rayTracingPipeline = true,
-                         .rayTracingPipelineTraceRaysIndirect = true,
-                         .rayTraversalPrimitiveCulling = true},
-                        // vk::PhysicalDeviceRayQueryFeaturesKHR
-                        {.rayQuery = true},
-                        // vk::PhysicalDeviceRayTracingMaintenance1FeaturesKHR
-                        {.rayTracingMaintenance1 = true, .rayTracingPipelineTraceRaysIndirect2 = true},
-                        // vk::PhysicalDeviceSwapchainMaintenance1FeaturesKHR
-                        {.swapchainMaintenance1 = true},
-                        // vk::PhysicalDeviceMaintenance7FeaturesKHR
-                        {.maintenance7 = true},
-                        // vk::PhysicalDeviceMaintenance8FeaturesKHR
-                        {.maintenance8 = true},
-                        // vk::PhysicalDeviceMaintenance9FeaturesKHR
-                        // Keep false while using Khronos Best Practices (VVL #12449, SDK ≤1.4.357).
-                        // BP ValidateImageInQueue does: qf_count = last_usage.queue_family_index + 1
-                        // then qf_props.back(). On first image use last_usage is still
-                        // VK_QUEUE_FAMILY_IGNORED (0xFFFFFFFF) → count wraps to 0 → empty
-                        // vector .back() writes to 0xFFFFFFFFFFFFFFE0 (sizeof(VkQueueFamilyProperties2)
-                        // element -1, pNext at +8). Submit queue family from getDeviceQueue is fine;
-                        // IGNORED is VVL's "never used" sentinel, not an app QFOT barrier mistake.
-                        // Re-enable when VVL skips IGNORED/UNDEFINED before that query.
-                        {.maintenance9 = false},
-                        // vk::PhysicalDeviceMaintenance10FeaturesKHR
-                        {.maintenance10 = true},
-                        // vk::PhysicalDeviceCopyMemoryIndirectFeaturesKHR
-                        {.indirectMemoryCopy = true, .indirectMemoryToImageCopy = true},
-                        // vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR
-                        {.presentModeFifoLatestReady = true},
-                        // vk::PhysicalDeviceShaderUntypedPointersFeaturesKHR
-                        {.shaderUntypedPointers = true},
-                        // vk::PhysicalDeviceRobustness2FeaturesKHR
-                        {.robustBufferAccess2 = true, .robustImageAccess2 = true, .nullDescriptor = true},
-                        // vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR
-                        {.fragmentShaderBarycentric = true},
-                        // vk::PhysicalDeviceClusterAccelerationStructureFeaturesNV
-                        {.clusterAccelerationStructure = true},
-                        // vk::PhysicalDevicePartitionedAccelerationStructureFeaturesNV
-                        {.partitionedAccelerationStructure = true}};
-    if (!capabilities.hasClusterAccelerationStructure) {
-        featureChain.unlink<vk::PhysicalDeviceClusterAccelerationStructureFeaturesNV>();
-    }
-    if (!capabilities.hasPartitionedAccelerationStructure) {
-        featureChain.unlink<vk::PhysicalDevicePartitionedAccelerationStructureFeaturesNV>();
-    }
+        vk::PhysicalDevicePartitionedAccelerationStructureFeaturesNV,
+        vk::PhysicalDeviceComputeOccupancyPriorityFeaturesNV, vk::PhysicalDeviceCooperativeVectorFeaturesNV>
+        featureChain = {
+            // vk::PhysicalDeviceFeatures2
+            {.features =
+                 {
+                     // required by robustBufferAccess2
+                     .robustBufferAccess = true,
+                     .sampleRateShading = true,
+                     .multiDrawIndirect = true,
+                     .samplerAnisotropy = true,
+                     // BC7/BC5 KTX2 textures from tools/gltf_ktx2
+                     .textureCompressionBC = true,
+                     .shaderInt64 = true,
+                 }},
+            // vk::PhysicalDeviceVulkan11Features
+            {
+                .storageBuffer16BitAccess = true,
+                // raster without DGC: SV_DrawIndex in indirect mesh shader entries
+                .shaderDrawParameters = true,
+            },
+            // vk::PhysicalDeviceVulkan12Features
+            // Designators must follow the struct field order (ISO C++).
+            {
+                // raster without DGC: vkCmdDrawMeshTasksIndirectCountEXT
+                .drawIndirectCount = true,
+                // mesh.slang: uint8_t* meshletTriangles via PhysicalStorageBuffer
+                .storageBuffer8BitAccess = true,
+                // SHaRC 64-bit BDA atomics
+                .shaderBufferInt64Atomics = true,
+                .shaderFloat16 = true,
+                .shaderInt8 = true,
+                .descriptorIndexing = true,
+                .shaderSampledImageArrayNonUniformIndexing = true,
+                .shaderStorageBufferArrayNonUniformIndexing = true,
+                .descriptorBindingPartiallyBound = true,
+                .descriptorBindingVariableDescriptorCount = true,
+                .runtimeDescriptorArray = true,
+                // Hi-Z min-reduction sampler
+                .samplerFilterMinmax = true,
+                // GpuVertex float3@0/12 packing with slang -fvk-use-scalar-layout
+                .scalarBlockLayout = true,
+                .shaderSubgroupExtendedTypes = true,
+                .hostQueryReset = true,
+                .timelineSemaphore = true,
+                .bufferDeviceAddress = true,
+                .vulkanMemoryModel = true,
+                .vulkanMemoryModelDeviceScope = true,
+            },
+            // vk::PhysicalDeviceVulkan13Features
+            {
+                .subgroupSizeControl = true,
+                .computeFullSubgroups = true,
+                .synchronization2 = true,
+                .dynamicRendering = true,
+                .maintenance4 = true,
+            },
+            // vk::PhysicalDeviceVulkan14Features
+            {
+                .globalPriorityQuery = true,
+                .shaderSubgroupRotate = true,
+                .dynamicRenderingLocalRead = true,
+                .maintenance5 = true,
+                .maintenance6 = true,
+                .hostImageCopy = true,
+            },
+            // vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT
+            {.extendedDynamicState = true},
+            // vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT
+            {.extendedDynamicState2 = true},
+            // vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT
+            {.extendedDynamicState3PolygonMode = true,
+             .extendedDynamicState3RasterizationSamples = true,
+             .extendedDynamicState3SampleMask = true,
+             .extendedDynamicState3AlphaToCoverageEnable = true,
+             .extendedDynamicState3ColorBlendEnable = true,
+             .extendedDynamicState3ColorWriteMask = true},
+            // vk::PhysicalDeviceDescriptorHeapFeaturesEXT
+            {.descriptorHeap = true},
+            // vk::PhysicalDeviceMeshShaderFeaturesEXT
+            {.taskShader = true, .meshShader = true, .meshShaderQueries = true},
+            // vk::PhysicalDeviceDeviceGeneratedCommandsFeaturesEXT
+            {.deviceGeneratedCommands = true},
+            // vk::PhysicalDeviceMemoryPriorityFeaturesEXT
+            {.memoryPriority = true},
+            // vk::PhysicalDeviceMemoryDecompressionFeaturesEXT
+            {.memoryDecompression = true},
+            // vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT
+            {.pageableDeviceLocalMemory = true},
+            // vk::PhysicalDevicePresentTimingFeaturesEXT
+            {.presentTiming = true},
+            // vk::PhysicalDeviceRayTracingInvocationReorderFeaturesEXT
+            {.rayTracingInvocationReorder = true},
+            // vk::PhysicalDeviceOpacityMicromapFeaturesEXT
+            {.micromap = true},
+            // vk::PhysicalDeviceShaderObjectFeaturesEXT
+            {.shaderObject = true},
+            // vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT
+            {.shaderImageInt64Atomics = true},
+            // vk::PhysicalDeviceImageViewMinLodFeaturesEXT
+            {.minLod = true},
+            // vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT
+            {.dynamicRenderingUnusedAttachments = true},
+            // vk::PhysicalDeviceDeviceAddressCommandsFeaturesKHR
+            {.deviceAddressCommands = true},
+            // vk::PhysicalDeviceAccelerationStructureFeaturesKHR
+            {.accelerationStructure = true},
+            // vk::PhysicalDeviceRayTracingPipelineFeaturesKHR
+            {.rayTracingPipeline = true,
+             .rayTracingPipelineTraceRaysIndirect = true,
+             .rayTraversalPrimitiveCulling = true},
+            // vk::PhysicalDeviceRayQueryFeaturesKHR
+            {.rayQuery = true},
+            // vk::PhysicalDeviceRayTracingMaintenance1FeaturesKHR
+            {.rayTracingMaintenance1 = true, .rayTracingPipelineTraceRaysIndirect2 = true},
+            // vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR
+            {.rayTracingPositionFetch = true},
+            // vk::PhysicalDeviceSwapchainMaintenance1FeaturesKHR
+            {.swapchainMaintenance1 = true},
+            // vk::PhysicalDevicePresentWait2FeaturesKHR
+            {.presentWait2 = true},
+            // vk::PhysicalDeviceMaintenance7FeaturesKHR
+            {.maintenance7 = true},
+            // vk::PhysicalDeviceMaintenance8FeaturesKHR
+            {.maintenance8 = true},
+            // vk::PhysicalDeviceMaintenance9FeaturesKHR
+            {.maintenance9 = true},
+            // vk::PhysicalDeviceMaintenance10FeaturesKHR
+            {.maintenance10 = true},
+            // vk::PhysicalDeviceMaintenance11FeaturesKHR (driver-gated)
+            {.maintenance11 = true},
+            // vk::PhysicalDeviceCopyMemoryIndirectFeaturesKHR
+            {.indirectMemoryCopy = true, .indirectMemoryToImageCopy = true},
+            // vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR
+            {.presentModeFifoLatestReady = true},
+            // vk::PhysicalDeviceShaderUntypedPointersFeaturesKHR
+            {.shaderUntypedPointers = true},
+            // vk::PhysicalDeviceRobustness2FeaturesKHR
+            {.robustBufferAccess2 = true, .robustImageAccess2 = true, .nullDescriptor = true},
+            // vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR
+            {.fragmentShaderBarycentric = true},
+            // vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR
+            {.shaderMaximalReconvergence = true},
+            // vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR
+            {.shaderSubgroupUniformControlFlow = true},
+            // vk::PhysicalDeviceDepthClampZeroOneFeaturesKHR
+            {.depthClampZeroOne = true},
+            // vk::PhysicalDeviceClusterAccelerationStructureFeaturesNV
+            {.clusterAccelerationStructure = true},
+            // vk::PhysicalDevicePartitionedAccelerationStructureFeaturesNV
+            {.partitionedAccelerationStructure = true},
+            // vk::PhysicalDeviceComputeOccupancyPriorityFeaturesNV (driver-gated)
+            {.computeOccupancyPriority = true},
+            // vk::PhysicalDeviceCooperativeVectorFeaturesNV (driver-gated)
+            {.cooperativeVector = true},
+        };
 
     std::vector<const char*> enabledExtensions(kRequiredDeviceExtensions.begin(), kRequiredDeviceExtensions.end());
-    if (capabilities.hasClusterAccelerationStructure) {
-        enabledExtensions.push_back(vk::NVClusterAccelerationStructureExtensionName);
+    if (capabilities.hasMaintenance11) {
+        enabledExtensions.push_back(vk::KHRMaintenance11ExtensionName);
+    } else {
+        featureChain.unlink<vk::PhysicalDeviceMaintenance11FeaturesKHR>();
     }
-    if (capabilities.hasPartitionedAccelerationStructure) {
-        enabledExtensions.push_back(vk::NVPartitionedAccelerationStructureExtensionName);
+    if (capabilities.hasComputeOccupancyPriority) {
+        enabledExtensions.push_back(vk::NVComputeOccupancyPriorityExtensionName);
+    } else {
+        featureChain.unlink<vk::PhysicalDeviceComputeOccupancyPriorityFeaturesNV>();
+    }
+    if (capabilities.hasCooperativeVector) {
+        enabledExtensions.push_back(vk::NVCooperativeVectorExtensionName);
+    } else {
+        featureChain.unlink<vk::PhysicalDeviceCooperativeVectorFeaturesNV>();
+    }
+    if (capabilities.hasBinaryImport) {
+        enabledExtensions.push_back(vk::NVXBinaryImportExtensionName);
     }
 
     // one create info per distinct family; duplicates are a validation error.
@@ -708,11 +756,14 @@ void Device::createLogicalDevice()
     const auto duplicates = std::ranges::unique(queueFamilyIndices);
     queueFamilyIndices.erase(duplicates.begin(), duplicates.end());
 
-    constexpr float queuePriority = 0.0f;
+    // graphics highest priority so async compute/transfer work never starves the frame
+    constexpr float kGraphicsQueuePriority = 1.0f;
+    constexpr float kBackgroundQueuePriority = 0.5f;
     std::vector<vk::DeviceQueueCreateInfo> queueCreateInfos;
     queueCreateInfos.reserve(queueFamilyIndices.size());
     for (const uint32_t family : queueFamilyIndices) {
-        queueCreateInfos.push_back({.queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &queuePriority});
+        const float* priority = (family == graphicsIndex) ? &kGraphicsQueuePriority : &kBackgroundQueuePriority;
+        queueCreateInfos.push_back({.queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = priority});
     }
 
     vk::DeviceCreateInfo deviceCreateInfo{.pNext = &featureChain.get<vk::PhysicalDeviceFeatures2>(),
