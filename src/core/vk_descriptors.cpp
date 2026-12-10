@@ -7,11 +7,6 @@
 #include "../util/vk_utils.hpp"
 #include "logger.hpp"
 
-[[nodiscard]] static constexpr vk::DeviceSize alignUp(vk::DeviceSize size, vk::DeviceSize alignment)
-{
-    return (size + alignment - 1) & ~(alignment - 1);
-}
-
 DescriptorManager::DescriptorManager(const vk::raii::Device& device, VmaAllocator allocator,
                                      const std::vector<uint32_t>& queueFamilyIndices,
                                      const HardwareCapabilities& capabilities) :
@@ -90,7 +85,7 @@ uint32_t DescriptorManager::writeImageDescriptor(const vk::ImageViewCreateInfo& 
     const bool reuseSlot = !freeImageSlots.empty();
     const vk::DeviceSize currentResOffset = reuseSlot
         ? static_cast<vk::DeviceSize>(freeImageSlots.back()) * imageDescriptorSize
-        : alignUp(textureDescriptorOffset, imageDescriptorAlignment);
+        : alignUpSize(textureDescriptorOffset, imageDescriptorAlignment);
     // the driver-reserved range sits at the end of the heap
     if (!reuseSlot && currentResOffset + imageDescriptorSize > resourceHeapInfo.reservedRangeOffset) {
         throw std::runtime_error(std::format("resource heap full: {} image slots",
@@ -103,7 +98,7 @@ uint32_t DescriptorManager::writeImageDescriptor(const vk::ImageViewCreateInfo& 
 
     // next texture needs a fresh slot
     if (!reuseSlot) {
-        textureDescriptorOffset = alignUp(currentResOffset + imageDescriptorSize, imageDescriptorAlignment);
+        textureDescriptorOffset = alignUpSize(currentResOffset + imageDescriptorSize, imageDescriptorAlignment);
     }
 
     const uint32_t heapIndex = static_cast<uint32_t>(currentResOffset / imageDescriptorSize);
@@ -147,7 +142,7 @@ void DescriptorManager::freeImageDescriptor(uint32_t heapIndex)
 void DescriptorManager::createHeapDescriptors()
 {
 
-    const vk::DeviceSize currentSampOffset = alignUp(0, samplerDescriptorAlignment);
+    const vk::DeviceSize currentSampOffset = alignUpSize(0, samplerDescriptorAlignment);
     samplerDescriptorOffset = currentSampOffset;
 
     const auto maxSamplerAnisotropy = capabilities.properties2.properties.limits.maxSamplerAnisotropy;
@@ -173,7 +168,7 @@ void DescriptorManager::createHeapDescriptors()
     device.writeSamplerDescriptorsEXT(samplerInfo, samplerWrite);
 
     defaultSamplerHeapIndex = static_cast<uint32_t>(currentSampOffset / samplerDescriptorSize);
-    nextSamplerDescriptorOffset = alignUp(currentSampOffset + samplerDescriptorSize, samplerDescriptorAlignment);
+    nextSamplerDescriptorOffset = alignUpSize(currentSampOffset + samplerDescriptorSize, samplerDescriptorAlignment);
 
     logInfo(std::format("Descriptor heap sampler layout samplerDescSize={} "
                          "samplerAlign={} samplerIndex={}",
@@ -183,7 +178,7 @@ void DescriptorManager::createHeapDescriptors()
 
 uint32_t DescriptorManager::writeSamplerDescriptor(const vk::SamplerCreateInfo& samplerInfo)
 {
-    const vk::DeviceSize currentSampOffset = alignUp(nextSamplerDescriptorOffset, samplerDescriptorAlignment);
+    const vk::DeviceSize currentSampOffset = alignUpSize(nextSamplerDescriptorOffset, samplerDescriptorAlignment);
     // samplers are deduplicated and never freed; the count stays small, but the reserved range is off limits
     if (currentSampOffset + samplerDescriptorSize > samplerHeapInfo.reservedRangeOffset) {
         throw std::runtime_error(std::format("sampler heap full: {} slots",
@@ -198,7 +193,7 @@ uint32_t DescriptorManager::writeSamplerDescriptor(const vk::SamplerCreateInfo& 
         device.writeSamplerDescriptorsEXT(samplerInfo, samplerWrite);
     }
 
-    nextSamplerDescriptorOffset = alignUp(currentSampOffset + samplerDescriptorSize, samplerDescriptorAlignment);
+    nextSamplerDescriptorOffset = alignUpSize(currentSampOffset + samplerDescriptorSize, samplerDescriptorAlignment);
 
     const uint32_t heapIndex = static_cast<uint32_t>(currentSampOffset / samplerDescriptorSize);
     logInfo(std::format("Descriptor heap sampler write: offset={} index={}", currentSampOffset, heapIndex),
@@ -223,12 +218,7 @@ void DescriptorManager::createHeapBuffers(vk::DeviceSize resourceHeapSize, vk::D
                                              static_cast<int>(resourceHeapMapResult)));
     }
 
-    const VkBufferDeviceAddressInfo resourceHeapAddressInfo = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
-        .pNext = nullptr,
-        .buffer = *resourceHeapBuffer,
-    };
-    const VkDeviceAddress resourceHeapAddress = vkGetBufferDeviceAddress(*device, &resourceHeapAddressInfo);
+    const vk::DeviceAddress resourceHeapAddress = device.getBufferAddress({.buffer = *resourceHeapBuffer});
     resourceHeapInfo = vk::BindHeapInfoEXT{
         .heapRange = vk::DeviceAddressRangeEXT{.address = resourceHeapAddress, .size = resourceHeapSize},
         .reservedRangeOffset = resourceHeapSize - minResourceHeapReservedRange,
@@ -252,12 +242,7 @@ void DescriptorManager::createHeapBuffers(vk::DeviceSize resourceHeapSize, vk::D
                                              static_cast<int>(samplerHeapMapResult)));
     }
 
-    const VkBufferDeviceAddressInfo samplerHeapAddressInfo = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
-        .pNext = nullptr,
-        .buffer = *samplerHeapBuffer,
-    };
-    const VkDeviceAddress samplerHeapAddress = vkGetBufferDeviceAddress(*device, &samplerHeapAddressInfo);
+    const vk::DeviceAddress samplerHeapAddress = device.getBufferAddress({.buffer = *samplerHeapBuffer});
     samplerHeapInfo = vk::BindHeapInfoEXT{
         .heapRange = vk::DeviceAddressRangeEXT{.address = samplerHeapAddress, .size = samplerHeapSize},
         .reservedRangeOffset = samplerHeapSize - minSamplerHeapReservedRange,

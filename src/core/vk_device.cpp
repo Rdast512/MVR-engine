@@ -405,7 +405,7 @@ void Device::queryCapabilities()
         vk::PhysicalDeviceMeshShaderPropertiesEXT, vk::PhysicalDeviceDeviceGeneratedCommandsPropertiesEXT,
         vk::PhysicalDeviceMemoryDecompressionPropertiesEXT, vk::PhysicalDeviceHostImageCopyPropertiesEXT,
         vk::PhysicalDeviceTexelBufferAlignmentPropertiesEXT, vk::PhysicalDeviceAccelerationStructurePropertiesKHR,
-        vk::PhysicalDeviceOpacityMicromapPropertiesEXT, vk::PhysicalDeviceDepthStencilResolveProperties,
+        vk::PhysicalDeviceDepthStencilResolveProperties,
         vk::PhysicalDeviceDriverProperties, vk::PhysicalDeviceMaintenance3Properties,
         vk::PhysicalDeviceMaintenance4Properties, vk::PhysicalDeviceMaintenance5Properties,
         vk::PhysicalDeviceMaintenance6Properties, vk::PhysicalDeviceMaintenance7PropertiesKHR,
@@ -562,7 +562,8 @@ void Device::createLogicalDevice()
         vk::PhysicalDeviceDeviceAddressCommandsFeaturesKHR, vk::PhysicalDeviceAccelerationStructureFeaturesKHR,
         vk::PhysicalDeviceRayTracingPipelineFeaturesKHR, vk::PhysicalDeviceRayQueryFeaturesKHR,
         vk::PhysicalDeviceRayTracingMaintenance1FeaturesKHR, vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR,
-        vk::PhysicalDeviceSwapchainMaintenance1FeaturesKHR, vk::PhysicalDevicePresentWait2FeaturesKHR,
+        vk::PhysicalDeviceSwapchainMaintenance1FeaturesKHR, vk::PhysicalDevicePresentId2FeaturesKHR,
+        vk::PhysicalDevicePresentWait2FeaturesKHR,
         vk::PhysicalDeviceMaintenance7FeaturesKHR, vk::PhysicalDeviceMaintenance8FeaturesKHR,
         vk::PhysicalDeviceMaintenance9FeaturesKHR, vk::PhysicalDeviceMaintenance10FeaturesKHR,
         vk::PhysicalDeviceMaintenance11FeaturesKHR, vk::PhysicalDeviceCopyMemoryIndirectFeaturesKHR,
@@ -623,6 +624,7 @@ void Device::createLogicalDevice()
             },
             // vk::PhysicalDeviceVulkan13Features
             {
+                .shaderDemoteToHelperInvocation = true,
                 .subgroupSizeControl = true,
                 .computeFullSubgroups = true,
                 .synchronization2 = true,
@@ -691,6 +693,8 @@ void Device::createLogicalDevice()
             {.rayTracingPositionFetch = true},
             // vk::PhysicalDeviceSwapchainMaintenance1FeaturesKHR
             {.swapchainMaintenance1 = true},
+            // vk::PhysicalDevicePresentId2FeaturesKHR
+            {.presentId2 = true},
             // vk::PhysicalDevicePresentWait2FeaturesKHR
             {.presentWait2 = true},
             // vk::PhysicalDeviceMaintenance7FeaturesKHR

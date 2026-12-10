@@ -19,9 +19,9 @@ struct MeshDebugVertexOut
 
 struct MeshDebugPrimitiveOut
 {
-    // (model-relative meshlet << kTriangleIdBits) | triangle
-    uint primitiveId               : SV_PrimitiveID;
-    nointerpolation uint drawIndex : DRAW_INDEX;
+    // (model-relative meshlet << kTriangleIdBits) | triangle; user attribute avoids OpCapability Geometry
+    nointerpolation uint primitiveId : PRIM_ID;
+    nointerpolation uint drawIndex   : DRAW_INDEX;
 };
 
 void rasterDebugMeshlet(

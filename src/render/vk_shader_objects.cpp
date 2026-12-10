@@ -1,4 +1,5 @@
 #include "vk_shader_objects.hpp"
+#include "../Constants.h"
 #include "../static_headers/logger.hpp"
 #include "../util/debug.hpp"
 
@@ -9,10 +10,6 @@
 #include <fstream>
 #include <stdexcept>
 #include <vector>
-
-#ifndef ENGINE_SHADER_DIR
-    #define ENGINE_SHADER_DIR "./shaders"
-#endif
 
 namespace
 {
@@ -114,13 +111,12 @@ ShaderObjects::MeshShaderPair ShaderObjects::createMeshShaderPair(const MeshShad
 void ShaderObjects::bindMeshState(const vk::raii::CommandBuffer& cmd, RasterVariant variant) const
 {
     const MeshShaderPair& shaderPair = pair(variant);
-    // with meshShader/taskShader/geometryShader enabled every graphics stage must be bound explicitly
+    // with meshShader/taskShader enabled every supported graphics stage must be bound explicitly
     constexpr std::array stages = {
-        vk::ShaderStageFlagBits::eVertex, vk::ShaderStageFlagBits::eGeometry, vk::ShaderStageFlagBits::eTaskEXT,
-        vk::ShaderStageFlagBits::eMeshEXT, vk::ShaderStageFlagBits::eFragment,
+        vk::ShaderStageFlagBits::eVertex, vk::ShaderStageFlagBits::eTaskEXT, vk::ShaderStageFlagBits::eMeshEXT,
+        vk::ShaderStageFlagBits::eFragment,
     };
-    const std::array<vk::ShaderEXT, stages.size()> shaders = {nullptr, nullptr, nullptr, *shaderPair.mesh,
-                                                              *shaderPair.fragment};
+    const std::array<vk::ShaderEXT, stages.size()> shaders = {nullptr, nullptr, *shaderPair.mesh, *shaderPair.fragment};
     cmd.bindShadersEXT(stages, shaders);
 
     // rasterization
@@ -129,9 +125,6 @@ void ShaderObjects::bindMeshState(const vk::raii::CommandBuffer& cmd, RasterVari
     cmd.setCullMode(vk::CullModeFlagBits::eBack);
     cmd.setFrontFace(vk::FrontFace::eCounterClockwise);
     cmd.setDepthBiasEnable(vk::False);
-    // pipelineFragmentShadingRate is enabled, so the rate is required state
-    cmd.setFragmentShadingRateKHR({1, 1}, {vk::FragmentShadingRateCombinerOpKHR::eKeep,
-                                           vk::FragmentShadingRateCombinerOpKHR::eKeep});
 
     // multisample
     constexpr vk::SampleMask allSamples = ~0u;

@@ -37,11 +37,6 @@ namespace
     // each chunk's preprocess region starts page-aligned; reported 256 B alignment is not enough
     constexpr vk::DeviceSize kPreprocessChunkAlignment = 4096;
 
-    constexpr vk::DeviceSize alignUp(vk::DeviceSize size, vk::DeviceSize alignment)
-    {
-        return (size + alignment - 1) / alignment * alignment;
-    }
-
     uint32_t maxMeshGroupsX(const HardwareCapabilities& capabilities)
     {
         const uint32_t countX = capabilities.meshShader.maxMeshWorkGroupCount[0];
@@ -274,7 +269,7 @@ void DeviceGeneratedCommands::allocatePreprocessBuffer(uint32_t frameSlot, uint3
         preprocessAddresses[frameSlot] = 0;
         return;
     }
-    const vk::DeviceSize chunkStride = alignUp(chunkSize, kPreprocessChunkAlignment);
+    const vk::DeviceSize chunkStride = alignUpSize(chunkSize, kPreprocessChunkAlignment);
     const uint32_t chunks = (capacity + kMaxSequencesPerExecute - 1) / kMaxSequencesPerExecute;
     const vk::DeviceSize preprocessSize = chunkStride * chunks;
 
