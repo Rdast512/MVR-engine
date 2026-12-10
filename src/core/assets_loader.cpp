@@ -1196,10 +1196,13 @@ namespace
         for (uint32_t i = 0; i < model.materials_count; ++i) {
             const tg3_material& material = model.materials[i];
             const tg3_pbr_metallic_roughness& pbr = material.pbr_metallic_roughness;
-            (void)resolveTextureImage(ctx, pbr.base_color_texture.index,
-                                      gltfTextureSlotColorSpace("baseColorTexture"));
-            (void)resolveTextureImage(ctx, pbr.metallic_roughness_texture.index,
-                                      gltfTextureSlotColorSpace("metallicRoughnessTexture"));
+            // spec-gloss replaces baseColor and metallicRoughness; skip superseded fallback textures
+            if (findExtensionValue(material.ext, kSpecularGlossinessExtension) == nullptr) {
+                (void)resolveTextureImage(ctx, pbr.base_color_texture.index,
+                                          gltfTextureSlotColorSpace("baseColorTexture"));
+                (void)resolveTextureImage(ctx, pbr.metallic_roughness_texture.index,
+                                          gltfTextureSlotColorSpace("metallicRoughnessTexture"));
+            }
             (void)resolveTextureImage(ctx, material.normal_texture.index, gltfTextureSlotColorSpace("normalTexture"));
             (void)resolveTextureImage(ctx, material.occlusion_texture.index,
                                       gltfTextureSlotColorSpace("occlusionTexture"));

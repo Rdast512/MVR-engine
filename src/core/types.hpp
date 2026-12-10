@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pbr.hpp"
+
 #include <array>
 #include <string>
 #include <utility>
@@ -51,8 +53,6 @@ struct MeshletDraw
     uint32_t meshletCount = 0;
 };
 
-inline constexpr uint32_t kNoneIndex = ~0u;
-
 // CPU catalog row; the shaders read the GpuPrimitive mirror
 struct PrimitiveDraw
 {
@@ -81,64 +81,6 @@ struct NodeDraw
     uint32_t primitiveCount = 0;
     uint32_t flags = 0;
 };
-
-namespace GpuMaterialFlag
-{
-    inline constexpr uint32_t AlphaOpaque = 0;
-    inline constexpr uint32_t AlphaMask = 1;
-    inline constexpr uint32_t AlphaBlend = 2;
-    inline constexpr uint32_t AlphaModeMask = 3u;
-    inline constexpr uint32_t DoubleSided = 1u << 2;
-    inline constexpr uint32_t Unlit = 1u << 3;
-    // KHR_materials_pbrSpecularGlossiness: base-color slot holds diffuse, metal-rough slot specular-glossiness
-    inline constexpr uint32_t SpecularGlossiness = 1u << 4;
-} // namespace GpuMaterialFlag
-
-struct alignas(16) GpuMaterial
-{
-    glm::vec4 baseColorFactor{1.0f, 1.0f, 1.0f, 1.0f};
-    glm::vec3 emissiveFactor{0.0f};
-    float metallicFactor = 1.0f;
-    float roughnessFactor = 1.0f;
-    float normalScale = 1.0f;
-    float occlusionStrength = 1.0f;
-    float alphaCutoff = 0.5f;
-    uint32_t flags = 0;
-
-    uint32_t baseColorTex = kNoneIndex;
-    uint32_t metalRoughTex = kNoneIndex;
-    uint32_t normalTex = kNoneIndex;
-    uint32_t occlusionTex = kNoneIndex;
-    uint32_t emissiveTex = kNoneIndex;
-
-    uint32_t baseColorSamp = kNoneIndex;
-    uint32_t metalRoughSamp = kNoneIndex;
-    uint32_t normalSamp = kNoneIndex;
-    uint32_t occlusionSamp = kNoneIndex;
-    uint32_t emissiveSamp = kNoneIndex;
-
-    uint8_t baseColorUv = 0;
-    uint8_t metalRoughUv = 0;
-    uint8_t normalUv = 0;
-    uint8_t occlusionUv = 0;
-    uint8_t emissiveUv = 0;
-
-    uint8_t pad0 = 0;
-    uint8_t pad1 = 0;
-    uint8_t pad2 = 0;
-    // read only under GpuMaterialFlag::SpecularGlossiness
-    glm::vec3 specularFactor{1.0f};
-    float glossinessFactor = 1.0f;
-    std::array<uint32_t, 3> pad3{};
-
-    bool operator==(const GpuMaterial&) const = default;
-};
-static_assert(sizeof(GpuMaterial) == 128);
-static_assert(offsetof(GpuMaterial, baseColorTex) == 52);
-static_assert(offsetof(GpuMaterial, baseColorSamp) == 72);
-static_assert(offsetof(GpuMaterial, emissiveUv) == 96);
-static_assert(offsetof(GpuMaterial, specularFactor) == 100);
-static_assert(offsetof(GpuMaterial, glossinessFactor) == 112);
 
 // GPU mirror of one primitive. Values are relative to the owning model's slices (GpuModel)
 struct GpuPrimitive
@@ -192,183 +134,6 @@ struct GpuDrawRecord
     uint32_t pad0 = 0;
 };
 static_assert(sizeof(GpuDrawRecord) == 16);
-
-// CPU authoring form of KHR PBR-next + texture-transform; uploaded packed as GpuMaterialExtension
-struct MaterialUvTransform
-{
-    glm::vec2 offset{0.0f, 0.0f};
-    glm::vec2 scale{1.0f, 1.0f};
-    float rotation = 0.0f;
-
-    bool operator==(const MaterialUvTransform&) const = default;
-};
-
-struct MaterialTextureRef
-{
-    uint32_t tex = kNoneIndex;
-    uint32_t samp = kNoneIndex;
-    uint8_t uv = 0;
-    float normalScale = 1.0f;
-    MaterialUvTransform uvXform{};
-
-    bool operator==(const MaterialTextureRef&) const = default;
-};
-
-namespace MaterialExtFlag
-{
-    inline constexpr uint32_t Unlit = 1u << 0;
-    inline constexpr uint32_t Clearcoat = 1u << 1;
-    inline constexpr uint32_t Sheen = 1u << 2;
-    inline constexpr uint32_t Transmission = 1u << 3;
-    inline constexpr uint32_t Volume = 1u << 4;
-    inline constexpr uint32_t Ior = 1u << 5;
-    inline constexpr uint32_t Specular = 1u << 6;
-    inline constexpr uint32_t Iridescence = 1u << 7;
-    inline constexpr uint32_t Anisotropy = 1u << 8;
-    inline constexpr uint32_t EmissiveStrength = 1u << 9;
-    inline constexpr uint32_t Dispersion = 1u << 10;
-    inline constexpr uint32_t DiffuseTransmission = 1u << 11;
-} // namespace MaterialExtFlag
-
-struct MaterialPbrExtension
-{
-    uint32_t flags = 0;
-
-    MaterialUvTransform baseColorUv{};
-    MaterialUvTransform metalRoughUv{};
-    MaterialUvTransform normalUv{};
-    MaterialUvTransform occlusionUv{};
-    MaterialUvTransform emissiveUv{};
-
-    float ior = 1.5f;
-    float emissiveStrength = 1.0f;
-    float dispersion = 0.0f;
-
-    float specularFactor = 1.0f;
-    glm::vec3 specularColorFactor{1.0f};
-    MaterialTextureRef specular;
-    MaterialTextureRef specularColor;
-
-    float clearcoatFactor = 0.0f;
-    float clearcoatRoughnessFactor = 0.0f;
-    MaterialTextureRef clearcoat;
-    MaterialTextureRef clearcoatRoughness;
-    MaterialTextureRef clearcoatNormal;
-
-    glm::vec3 sheenColorFactor{0.0f};
-    float sheenRoughnessFactor = 0.0f;
-    MaterialTextureRef sheenColor;
-    MaterialTextureRef sheenRoughness;
-
-    float transmissionFactor = 0.0f;
-    MaterialTextureRef transmission;
-
-    float thicknessFactor = 0.0f;
-    float attenuationDistance = 0.0f; // 0 = infinite
-    glm::vec3 attenuationColor{1.0f};
-    MaterialTextureRef thickness;
-
-    float iridescenceFactor = 0.0f;
-    float iridescenceIor = 1.3f;
-    float iridescenceThicknessMin = 100.0f;
-    float iridescenceThicknessMax = 400.0f;
-    MaterialTextureRef iridescence;
-    MaterialTextureRef iridescenceThickness;
-
-    float anisotropyStrength = 0.0f;
-    float anisotropyRotation = 0.0f;
-    MaterialTextureRef anisotropy;
-
-    float diffuseTransmissionFactor = 0.0f;
-    glm::vec3 diffuseTransmissionColorFactor{1.0f};
-    MaterialTextureRef diffuseTransmission;
-    MaterialTextureRef diffuseTransmissionColor;
-
-    bool operator==(const MaterialPbrExtension&) const = default;
-};
-
-// GPU mirrors of the above: 4-byte fields only, no implicit padding (scalar layout, types.slang)
-struct GpuUvTransform
-{
-    glm::vec2 offset{0.0f, 0.0f};
-    glm::vec2 scale{1.0f, 1.0f};
-    float rotation = 0.0f;
-};
-static_assert(sizeof(GpuUvTransform) == 20);
-
-struct GpuTextureRef
-{
-    uint32_t tex = kNoneIndex;
-    uint32_t samp = kNoneIndex;
-    uint32_t uv = 0;
-    float normalScale = 1.0f;
-    GpuUvTransform uvXform{};
-};
-static_assert(sizeof(GpuTextureRef) == 36);
-
-// one row per GpuMaterial row, same index
-struct GpuMaterialExtension
-{
-    uint32_t flags = 0;
-
-    GpuUvTransform baseColorUv{};
-    GpuUvTransform metalRoughUv{};
-    GpuUvTransform normalUv{};
-    GpuUvTransform occlusionUv{};
-    GpuUvTransform emissiveUv{};
-
-    float ior = 1.5f;
-    float emissiveStrength = 1.0f;
-    float dispersion = 0.0f;
-
-    float specularFactor = 1.0f;
-    glm::vec3 specularColorFactor{1.0f};
-    GpuTextureRef specular;
-    GpuTextureRef specularColor;
-
-    float clearcoatFactor = 0.0f;
-    float clearcoatRoughnessFactor = 0.0f;
-    GpuTextureRef clearcoat;
-    GpuTextureRef clearcoatRoughness;
-    GpuTextureRef clearcoatNormal;
-
-    glm::vec3 sheenColorFactor{0.0f};
-    float sheenRoughnessFactor = 0.0f;
-    GpuTextureRef sheenColor;
-    GpuTextureRef sheenRoughness;
-
-    float transmissionFactor = 0.0f;
-    GpuTextureRef transmission;
-
-    float thicknessFactor = 0.0f;
-    float attenuationDistance = 0.0f;
-    glm::vec3 attenuationColor{1.0f};
-    GpuTextureRef thickness;
-
-    float iridescenceFactor = 0.0f;
-    float iridescenceIor = 1.3f;
-    float iridescenceThicknessMin = 100.0f;
-    float iridescenceThicknessMax = 400.0f;
-    GpuTextureRef iridescence;
-    GpuTextureRef iridescenceThickness;
-
-    float anisotropyStrength = 0.0f;
-    float anisotropyRotation = 0.0f;
-    GpuTextureRef anisotropy;
-
-    float diffuseTransmissionFactor = 0.0f;
-    glm::vec3 diffuseTransmissionColorFactor{1.0f};
-    GpuTextureRef diffuseTransmission;
-    GpuTextureRef diffuseTransmissionColor;
-};
-static_assert(sizeof(GpuMaterialExtension) == 724);
-static_assert(offsetof(GpuMaterialExtension, ior) == 104);
-static_assert(offsetof(GpuMaterialExtension, specular) == 132);
-static_assert(offsetof(GpuMaterialExtension, clearcoat) == 212);
-static_assert(offsetof(GpuMaterialExtension, sheenColor) == 336);
-static_assert(offsetof(GpuMaterialExtension, thickness) == 468);
-static_assert(offsetof(GpuMaterialExtension, iridescence) == 520);
-static_assert(offsetof(GpuMaterialExtension, diffuseTransmission) == 652);
 
 struct LightDef
 {
@@ -515,7 +280,7 @@ struct GpuFrameRoot
     vk::DeviceAddress primitives = 0;
     // whole GpuMaterial[] buffer, shared by all models; GpuPrimitive::materialId indexes it
     vk::DeviceAddress materials = 0;
-    // whole GpuMaterialExtension[] buffer, parallel to materials
+    // sparse GpuMaterialExtension[] buffer, indexed by GpuMaterial::extensionIndex
     vk::DeviceAddress pbrExtensions = 0;
     vk::DeviceAddress lights = 0;
     // raw acceleration structure address, 0 until RT exists

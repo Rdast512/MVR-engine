@@ -628,12 +628,13 @@ void EngineUi::drawAssetsPanel() const
     ImGui::SetItemTooltip("hit: a loaded material identical to a live row reuses it, across models");
     ImGui::TableNextColumn();
     if (isMaterialsOpen) {
-        constexpr vk::DeviceSize kRowBytes = sizeof(GpuMaterial) + sizeof(GpuMaterialExtension);
         for (uint32_t id = 0; id < materials.infos.size(); ++id) {
             const MaterialStore::MaterialInfo& info = materials.infos[id];
             if (info.isFree) {
                 continue;
             }
+            const vk::DeviceSize rowBytes =
+                sizeof(GpuMaterial) + (info.extensionId != kNoneIndex ? sizeof(GpuMaterialExtension) : 0);
             const GpuMaterial& m = info.material;
             vk::DeviceSize textureBytes = 0;
             for (const uint32_t heapIndex : materialTextures(info)) {
@@ -656,9 +657,9 @@ void EngineUi::drawAssetsPanel() const
                                   "reused this row instead of adding one (%u models hold it)",
                                   info.refCount);
             ImGui::TableNextColumn();
-            ImGui::TextUnformatted(formatSize(kRowBytes + textureBytes).c_str());
+            ImGui::TextUnformatted(formatSize(rowBytes + textureBytes).c_str());
             ImGui::SetItemTooltip("%s row + %s textures (shared textures count for every material using them)",
-                                  formatSize(kRowBytes).c_str(), formatSize(textureBytes).c_str());
+                                  formatSize(rowBytes).c_str(), formatSize(textureBytes).c_str());
 
             if (isOpen) {
                 propertyRow("Base color", "({:.2f}, {:.2f}, {:.2f}, {:.2f})", m.baseColorFactor.r,

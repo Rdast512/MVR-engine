@@ -100,6 +100,19 @@ using QueueFamilyChain = vk::StructureChain<vk::QueueFamilyProperties2, vk::Queu
              .descriptorHeap) {
         append("descriptorHeap");
     }
+    const vk::PhysicalDeviceMemoryProperties memProps = device.getMemoryProperties2().memoryProperties;
+    constexpr vk::MemoryPropertyFlags kRebarFlags = vk::MemoryPropertyFlagBits::eDeviceLocal |
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    bool hasRebarMemory = false;
+    for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+        if ((memProps.memoryTypes[i].propertyFlags & kRebarFlags) == kRebarFlags) {
+            hasRebarMemory = true;
+            break;
+        }
+    }
+    if (!hasRebarMemory) {
+        append("ReBAR (DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT)");
+    }
     return missing;
 }
 
@@ -356,6 +369,25 @@ void Device::queryCapabilities()
                          capabilities.hasClusterAccelerationStructure,
                          capabilities.hasPartitionedAccelerationStructure),
              "Device");
+
+    const vk::PhysicalDeviceMemoryProperties memProps = physicalDevice.getMemoryProperties2().memoryProperties;
+    constexpr vk::MemoryPropertyFlags kRebarFlags = vk::MemoryPropertyFlagBits::eDeviceLocal |
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    vk::DeviceSize maxRebarHeapBytes = 0;
+    for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+        if ((memProps.memoryTypes[i].propertyFlags & kRebarFlags) == kRebarFlags) {
+            maxRebarHeapBytes = std::max(maxRebarHeapBytes, memProps.memoryHeaps[memProps.memoryTypes[i].heapIndex].size);
+        }
+    }
+    constexpr vk::DeviceSize kSmallBarThreshold = vk::DeviceSize{256} << 20;
+    const double rebarGiB = static_cast<double>(maxRebarHeapBytes) / static_cast<double>(vk::DeviceSize{1} << 30);
+    if (maxRebarHeapBytes <= kSmallBarThreshold) {
+        logError(std::format("ReBAR heap is {:.2f} GiB (<= 256 MiB); enable Resizable BAR in BIOS for full VRAM writes",
+                             rebarGiB),
+                 "Device");
+    } else {
+        logInfo(std::format("ReBAR heap: {:.2f} GiB (DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT)", rebarGiB), "Device");
+    }
 
     vk::StructureChain<
         vk::PhysicalDeviceProperties2, vk::PhysicalDeviceVulkan11Properties, vk::PhysicalDeviceVulkan12Properties,

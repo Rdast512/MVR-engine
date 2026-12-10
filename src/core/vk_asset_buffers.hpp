@@ -30,7 +30,7 @@ enum class AssetBuffer : uint8_t {
     Uv1,
     Indices,
     Materials,        // shared rows, MaterialStore ids; not sliced per model
-    PbrExt,           // parallel to Materials
+    PbrExt,           // sparse rows, indexed by GpuMaterial::extensionIndex; not sliced per model
     Lights,           // per entity, rewritten from LightStore::uploaded; not sliced per model
     Primitives,       // GpuPrimitive[], parallel to GeometryStore::primitiveDraws
     Nodes,            // GpuNode[], parallel to GeometryStore::nodeDraws
@@ -75,15 +75,6 @@ struct ModelAllocation {
     uint32_t refCount = 0;
 };
 
-// Growable device-local buffer; capacity may exceed used after grow-with-headroom
-struct DeviceBuffer {
-    vk::raii::Buffer buffer = nullptr;
-    VmaAllocation memory = nullptr;
-    vk::DeviceAddress address = 0;
-    vk::DeviceSize usedBytes = 0;
-    vk::DeviceSize capacityBytes = 0;
-};
-
 // Device-local GPU asset buffers (geometry, materials, lights, primitives, nodes) and the host-visible GpuModel table.
 class AssetBuffers {
 public:
@@ -111,7 +102,7 @@ public:
 
     void tracyPlotResources() const;
 
-    [[nodiscard]] const DeviceBuffer& asset(AssetBuffer id) const noexcept
+    [[nodiscard]] const GpuBuffer& asset(AssetBuffer id) const noexcept
     {
         return assetBuffers[std::to_underlying(id)];
     }
@@ -125,7 +116,7 @@ public:
     // {used, capacity} summed over all asset buffers
     [[nodiscard]] std::pair<vk::DeviceSize, vk::DeviceSize> assetTotals() const noexcept;
 
-    std::array<DeviceBuffer, kAssetBufferCount> assetBuffers;
+    std::array<GpuBuffer, kAssetBufferCount> assetBuffers;
     // indexed by ModelId (ObjectStorage::modelIds)
     std::vector<ModelAllocation> modelAllocations;
 
@@ -140,10 +131,7 @@ private:
     struct PackedScratch {
         std::vector<GpuPrimitive> primitives;
         std::vector<GpuNode> nodes;
-        // MaterialStore::dirtyRows, sorted, with their packed rows
-        std::vector<uint32_t> materialRows;
-        std::vector<GpuMaterial> materials;
-        std::vector<GpuMaterialExtension> extensions;
+        PackedMaterialBatch materialBatch;
     };
 
     void rebuildModelTable();
@@ -152,13 +140,11 @@ private:
     // scratch NodeDraws as model-relative GpuNodes
     [[nodiscard]] std::vector<GpuNode> packScratchNodes() const;
     void destroyAssetBuffer(AssetBuffer id);
-    // device-local storage buffer with the asset usage flags; not yet installed
-    void createAssetBuffer(AssetBuffer id, vk::DeviceSize capacity, vk::raii::Buffer& buffer,
-                           VmaAllocation& memory) const;
+    // allocates a GPU asset buffer with the table's memory mode (Rebar or DeviceOnly); not yet installed
+    [[nodiscard]] GpuBuffer createAssetBuffer(AssetBuffer id, vk::DeviceSize capacity) const;
     // replaces the asset buffer (destroying the old one) with an already-filled buffer
-    void installAssetBuffer(AssetBuffer id, vk::raii::Buffer&& buffer, VmaAllocation memory, vk::DeviceSize usedBytes,
-                            vk::DeviceSize capacityBytes);
-    // one staging buffer and one submit + idle for all uploads
+    void installAssetBuffer(AssetBuffer id, GpuBuffer&& next, vk::DeviceSize usedBytes);
+    // ReBAR buffers receive direct CPU writes; DeviceOnly buffers share one staging buffer and submit
     void uploadAssetBuffers(std::span<const AssetUpload> uploads);
     [[nodiscard]] std::span<const std::byte> scratchBytes(AssetBuffer id, const PackedScratch& packed) const;
     // dirty material rows, one upload per run of consecutive ids

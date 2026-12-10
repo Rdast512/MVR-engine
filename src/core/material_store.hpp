@@ -25,6 +25,8 @@ public:
         std::string name;
         GpuMaterial material;
         MaterialPbrExtension extension;
+        // sparse row in PbrExtBuffer; kNoneIndex when !hasGpuExtension(extension)
+        uint32_t extensionId = kNoneIndex;
         // models holding the row; the row is freed when this reaches 0
         uint32_t refCount = 0;
         // loads answered by this row after it was created: add() dedup and model instancing
@@ -72,7 +74,16 @@ public:
             id = freeRows.back();
             freeRows.pop_back();
         }
-        infos[id] = {.name = std::string(name), .material = material, .extension = ext};
+        uint32_t extId = kNoneIndex;
+        if (hasGpuExtension(ext)) {
+            if (freeExtensionRows.empty()) {
+                extId = extensionTableSize++;
+            } else {
+                extId = freeExtensionRows.back();
+                freeExtensionRows.pop_back();
+            }
+        }
+        infos[id] = {.name = std::string(name), .material = material, .extension = ext, .extensionId = extId};
         lookup.emplace(hash, id);
         dirtyRows.push_back(id);
         ++cacheMisses;
@@ -83,6 +94,10 @@ public:
     // GPU table rows, free slots included
     [[nodiscard]] uint32_t size() const noexcept { return static_cast<uint32_t>(infos.size()); }
     [[nodiscard]] uint32_t liveCount() const noexcept { return size() - static_cast<uint32_t>(freeRows.size()); }
+    [[nodiscard]] uint32_t liveExtensionCount() const noexcept
+    {
+        return extensionTableSize - static_cast<uint32_t>(freeExtensionRows.size());
+    }
 
     // the model being flushed takes one reference to every row its load touched; returns those rows
     [[nodiscard]] std::vector<uint32_t> commitModel()
@@ -150,14 +165,15 @@ private:
     {
         size_t hash = 0;
         const auto mix = [&hash](uint32_t value) { hash = (hash ^ value) * 0x100000001b3ull; };
+        const auto mixFloat = [&mix](float value) { mix(std::bit_cast<uint32_t>(value == 0.0f ? 0.0f : value)); };
         mix(material.baseColorTex);
         mix(material.normalTex);
         mix(material.metalRoughTex);
         mix(material.flags);
-        mix(std::bit_cast<uint32_t>(material.baseColorFactor.r));
-        mix(std::bit_cast<uint32_t>(material.baseColorFactor.g));
-        mix(std::bit_cast<uint32_t>(material.baseColorFactor.b));
-        mix(std::bit_cast<uint32_t>(material.roughnessFactor));
+        mixFloat(material.baseColorFactor.r);
+        mixFloat(material.baseColorFactor.g);
+        mixFloat(material.baseColorFactor.b);
+        mixFloat(material.roughnessFactor);
         return hash;
     }
 
@@ -177,12 +193,23 @@ private:
                 break;
             }
         }
-        infos[id] = {.name = {}, .material = {}, .extension = {}, .refCount = 0, .dedupHits = 0, .isFree = true};
+        if (infos[id].extensionId != kNoneIndex) {
+            freeExtensionRows.push_back(infos[id].extensionId);
+        }
+        infos[id] = {.name = {},
+                     .material = {},
+                     .extension = {},
+                     .extensionId = kNoneIndex,
+                     .refCount = 0,
+                     .dedupHits = 0,
+                     .isFree = true};
         freeRows.push_back(id);
     }
 
     std::unordered_multimap<size_t, uint32_t> lookup;
     std::vector<uint32_t> freeRows;
+    std::vector<uint32_t> freeExtensionRows;
+    uint32_t extensionTableSize = 0;
     // distinct rows add() returned since beginModel
     std::vector<uint32_t> loadRows;
 };

@@ -39,29 +39,38 @@ namespace
         const char* plotUsed;
         const char* plotCapacity;
         vk::DeviceSize stride;
+        BufferMemoryMode memoryMode;
     };
 
-    // rows follow AssetBuffer order
+    // rows follow AssetBuffer order. Bulk geometry stays DeviceOnly for future async/GDeflate streaming;
+    // small CPU-authored tables (Materials, PbrExt, Lights) live in ReBAR VRAM for direct zero-staging writes.
     constexpr std::array<AssetBufferInfo, kAssetBufferCount> kAssetBufferInfo{{
-        {"VertexBuffer", "GPU/Vertices", "Vulkan/VertexBytes", "Vulkan/VertexCapacityBytes", sizeof(GpuVertex)},
+        {"VertexBuffer", "GPU/Vertices", "Vulkan/VertexBytes", "Vulkan/VertexCapacityBytes", sizeof(GpuVertex),
+         BufferMemoryMode::DeviceOnly},
         {"MeshletBuffer", "GPU/Meshlets", "Vulkan/MeshletBytes", "Vulkan/MeshletCapacityBytes",
-         sizeof(GpuMeshletDesc)},
+         sizeof(GpuMeshletDesc), BufferMemoryMode::DeviceOnly},
         {"MeshletVertexBuffer", "GPU/MeshletVertices", "Vulkan/MeshletVertexBytes",
-         "Vulkan/MeshletVertexCapacityBytes", sizeof(uint32_t)},
+         "Vulkan/MeshletVertexCapacityBytes", sizeof(uint32_t), BufferMemoryMode::DeviceOnly},
         {"MeshletTriangleBuffer", "GPU/MeshletTriangles", "Vulkan/MeshletTriangleBytes",
-         "Vulkan/MeshletTriangleCapacityBytes", sizeof(uint8_t)},
-        {"NormalBuffer", "GPU/Normals", "Vulkan/NormalBytes", "Vulkan/NormalCapacityBytes", sizeof(glm::vec3)},
-        {"TangentBuffer", "GPU/Tangents", "Vulkan/TangentBytes", "Vulkan/TangentCapacityBytes", sizeof(glm::vec4)},
-        {"Uv1Buffer", "GPU/Uv1", "Vulkan/Uv1Bytes", "Vulkan/Uv1CapacityBytes", sizeof(glm::vec2)},
-        {"IndexBuffer", "GPU/Indices", "Vulkan/IndexBytes", "Vulkan/IndexCapacityBytes", sizeof(uint32_t)},
+         "Vulkan/MeshletTriangleCapacityBytes", sizeof(uint8_t), BufferMemoryMode::DeviceOnly},
+        {"NormalBuffer", "GPU/Normals", "Vulkan/NormalBytes", "Vulkan/NormalCapacityBytes", sizeof(glm::vec3),
+         BufferMemoryMode::DeviceOnly},
+        {"TangentBuffer", "GPU/Tangents", "Vulkan/TangentBytes", "Vulkan/TangentCapacityBytes", sizeof(glm::vec4),
+         BufferMemoryMode::DeviceOnly},
+        {"Uv1Buffer", "GPU/Uv1", "Vulkan/Uv1Bytes", "Vulkan/Uv1CapacityBytes", sizeof(glm::vec2),
+         BufferMemoryMode::DeviceOnly},
+        {"IndexBuffer", "GPU/Indices", "Vulkan/IndexBytes", "Vulkan/IndexCapacityBytes", sizeof(uint32_t),
+         BufferMemoryMode::DeviceOnly},
         {"MaterialBuffer", "GPU/Materials", "Vulkan/MaterialBytes", "Vulkan/MaterialCapacityBytes",
-         sizeof(GpuMaterial)},
+         sizeof(GpuMaterial), BufferMemoryMode::Rebar},
         {"PbrExtBuffer", "GPU/PbrExtensions", "Vulkan/PbrExtBytes", "Vulkan/PbrExtCapacityBytes",
-         sizeof(GpuMaterialExtension)},
-        {"LightBuffer", "GPU/Lights", "Vulkan/LightBytes", "Vulkan/LightCapacityBytes", sizeof(GpuLight)},
+         sizeof(GpuMaterialExtension), BufferMemoryMode::Rebar},
+        {"LightBuffer", "GPU/Lights", "Vulkan/LightBytes", "Vulkan/LightCapacityBytes", sizeof(GpuLight),
+         BufferMemoryMode::Rebar},
         {"PrimitiveBuffer", "GPU/Primitives", "Vulkan/PrimitiveBytes", "Vulkan/PrimitiveCapacityBytes",
-         sizeof(GpuPrimitive)},
-        {"NodeBuffer", "GPU/Nodes", "Vulkan/NodeBytes", "Vulkan/NodeCapacityBytes", sizeof(GpuNode)},
+         sizeof(GpuPrimitive), BufferMemoryMode::DeviceOnly},
+        {"NodeBuffer", "GPU/Nodes", "Vulkan/NodeBytes", "Vulkan/NodeCapacityBytes", sizeof(GpuNode),
+         BufferMemoryMode::DeviceOnly},
     }};
 
     constexpr const char* kModelTableTracyName = "GPU/ModelTable";
@@ -87,80 +96,6 @@ namespace
             return std::format("{:.1f} KiB", static_cast<double>(bytes) / static_cast<double>(kKiB));
         }
         return std::format("{:.2f} MiB", static_cast<double>(bytes) / static_cast<double>(kMiB));
-    }
-
-    // per-upload staging offsets; keeps every memcpy destination and copy source 16 B aligned
-    constexpr vk::DeviceSize kStagingAlignment = 16;
-
-    [[nodiscard]] constexpr vk::DeviceSize alignUp(vk::DeviceSize size, vk::DeviceSize alignment)
-    {
-        return (size + alignment - 1) / alignment * alignment;
-    }
-
-    [[nodiscard]] GpuUvTransform packUvTransform(const MaterialUvTransform& uv)
-    {
-        return {.offset = uv.offset, .scale = uv.scale, .rotation = uv.rotation};
-    }
-
-    [[nodiscard]] GpuTextureRef packTextureRef(const MaterialTextureRef& ref)
-    {
-        return {.tex = ref.tex,
-                .samp = ref.samp,
-                .uv = ref.uv,
-                .normalScale = ref.normalScale,
-                .uvXform = packUvTransform(ref.uvXform)};
-    }
-
-    [[nodiscard]] std::vector<GpuMaterialExtension> packMaterialExtensions(std::span<const MaterialPbrExtension> rows)
-    {
-        std::vector<GpuMaterialExtension> packed;
-        packed.reserve(rows.size());
-        for (const MaterialPbrExtension& ext : rows) {
-            packed.push_back(GpuMaterialExtension{
-                .flags = ext.flags,
-                .baseColorUv = packUvTransform(ext.baseColorUv),
-                .metalRoughUv = packUvTransform(ext.metalRoughUv),
-                .normalUv = packUvTransform(ext.normalUv),
-                .occlusionUv = packUvTransform(ext.occlusionUv),
-                .emissiveUv = packUvTransform(ext.emissiveUv),
-                .ior = ext.ior,
-                .emissiveStrength = ext.emissiveStrength,
-                .dispersion = ext.dispersion,
-                .specularFactor = ext.specularFactor,
-                .specularColorFactor = ext.specularColorFactor,
-                .specular = packTextureRef(ext.specular),
-                .specularColor = packTextureRef(ext.specularColor),
-                .clearcoatFactor = ext.clearcoatFactor,
-                .clearcoatRoughnessFactor = ext.clearcoatRoughnessFactor,
-                .clearcoat = packTextureRef(ext.clearcoat),
-                .clearcoatRoughness = packTextureRef(ext.clearcoatRoughness),
-                .clearcoatNormal = packTextureRef(ext.clearcoatNormal),
-                .sheenColorFactor = ext.sheenColorFactor,
-                .sheenRoughnessFactor = ext.sheenRoughnessFactor,
-                .sheenColor = packTextureRef(ext.sheenColor),
-                .sheenRoughness = packTextureRef(ext.sheenRoughness),
-                .transmissionFactor = ext.transmissionFactor,
-                .transmission = packTextureRef(ext.transmission),
-                .thicknessFactor = ext.thicknessFactor,
-                .attenuationDistance = ext.attenuationDistance,
-                .attenuationColor = ext.attenuationColor,
-                .thickness = packTextureRef(ext.thickness),
-                .iridescenceFactor = ext.iridescenceFactor,
-                .iridescenceIor = ext.iridescenceIor,
-                .iridescenceThicknessMin = ext.iridescenceThicknessMin,
-                .iridescenceThicknessMax = ext.iridescenceThicknessMax,
-                .iridescence = packTextureRef(ext.iridescence),
-                .iridescenceThickness = packTextureRef(ext.iridescenceThickness),
-                .anisotropyStrength = ext.anisotropyStrength,
-                .anisotropyRotation = ext.anisotropyRotation,
-                .anisotropy = packTextureRef(ext.anisotropy),
-                .diffuseTransmissionFactor = ext.diffuseTransmissionFactor,
-                .diffuseTransmissionColorFactor = ext.diffuseTransmissionColorFactor,
-                .diffuseTransmission = packTextureRef(ext.diffuseTransmission),
-                .diffuseTransmissionColor = packTextureRef(ext.diffuseTransmissionColor),
-            });
-        }
-        return packed;
     }
 
     [[nodiscard]] vk::DeviceSize nextCapacity(vk::DeviceSize current, vk::DeviceSize needed)
@@ -256,18 +191,15 @@ void AssetBuffers::rebuildModelTable()
 
 void AssetBuffers::destroyAssetBuffer(AssetBuffer id)
 {
-    DeviceBuffer& target = assetBuffers[std::to_underlying(id)];
-    if (target.memory == nullptr) {
+    GpuBuffer& target = assetBuffers[std::to_underlying(id)];
+    if (!target.isValid()) {
         return;
     }
     const AssetBufferInfo& info = kAssetBufferInfo[std::to_underlying(id)];
     logInfo(std::format("destroy {} (used {} / cap {} bda=0x{:x})", info.tracyName, formatBytes(target.usedBytes),
                          formatBytes(target.capacityBytes), static_cast<uint64_t>(target.address)),
              "AssetBuffers");
-    destroyVmaBuffer(allocator.allocator, target.buffer, target.memory, info.tracyName);
-    target.address = 0;
-    target.usedBytes = 0;
-    target.capacityBytes = 0;
+    destroyGpuBuffer(allocator.allocator, target, info.tracyName);
 }
 
 uint32_t AssetBuffers::uploadedCount(AssetBuffer id) const noexcept
@@ -303,66 +235,74 @@ std::pair<vk::DeviceSize, vk::DeviceSize> AssetBuffers::assetTotals() const noex
 {
     vk::DeviceSize usedBytes = 0;
     vk::DeviceSize capacityBytes = 0;
-    for (const DeviceBuffer& buffer : assetBuffers) {
+    for (const GpuBuffer& buffer : assetBuffers) {
         usedBytes += buffer.usedBytes;
         capacityBytes += buffer.capacityBytes;
     }
     return {usedBytes, capacityBytes};
 }
 
-void AssetBuffers::createAssetBuffer(AssetBuffer id, vk::DeviceSize capacity, vk::raii::Buffer& buffer,
-                                     VmaAllocation& memory) const
+GpuBuffer AssetBuffers::createAssetBuffer(AssetBuffer id, vk::DeviceSize capacity) const
 {
-    createBuffer(capacity,
-                 vk::BufferUsageFlagBits2::eTransferSrc | vk::BufferUsageFlagBits2::eTransferDst |
-                     vk::BufferUsageFlagBits2::eStorageBuffer | vk::BufferUsageFlagBits2::eShaderDeviceAddress,
-                 vk::MemoryPropertyFlagBits::eDeviceLocal, buffer, memory, allocator.allocator, device,
-                 queueFamilyIndices, kAssetBufferInfo[std::to_underlying(id)].debugName);
+    const AssetBufferInfo& info = kAssetBufferInfo[std::to_underlying(id)];
+    return createGpuBuffer(capacity, info.memoryMode, allocator.allocator, device, queueFamilyIndices, info.debugName);
 }
 
-void AssetBuffers::installAssetBuffer(AssetBuffer id, vk::raii::Buffer&& buffer, VmaAllocation memory,
-                                      vk::DeviceSize usedBytes, vk::DeviceSize capacityBytes)
+void AssetBuffers::installAssetBuffer(AssetBuffer id, GpuBuffer&& next, vk::DeviceSize usedBytes)
 {
     destroyAssetBuffer(id);
 
-    DeviceBuffer& dst = assetBuffers[std::to_underlying(id)];
+    GpuBuffer& dst = assetBuffers[std::to_underlying(id)];
     const AssetBufferInfo& info = kAssetBufferInfo[std::to_underlying(id)];
-    dst.buffer = std::move(buffer);
-    dst.memory = memory;
+    // clear moved-from VMA handle so caller cleanup loops see memory == nullptr
+    dst = std::exchange(next, GpuBuffer{});
     dst.usedBytes = usedBytes;
-    dst.capacityBytes = capacityBytes;
-    dst.address = device.getBufferAddress({.buffer = *dst.buffer});
-    tracyResourceAlloc(static_cast<VkBuffer>(*dst.buffer), static_cast<size_t>(capacityBytes), info.tracyName);
+    tracyResourceAlloc(static_cast<VkBuffer>(*dst.buffer), static_cast<size_t>(dst.capacityBytes), info.tracyName);
 }
 
 void AssetBuffers::uploadAssetBuffers(std::span<const AssetUpload> uploads)
 {
     ZoneScopedN("AssetBuffers::uploadAssetBuffers");
-    std::vector<vk::DeviceSize> stagingOffsets(uploads.size());
-    vk::DeviceSize stagingBytes = 0;
-    for (size_t i = 0; i < uploads.size(); ++i) {
-        stagingOffsets[i] = stagingBytes;
-        stagingBytes = alignUp(stagingBytes + uploads[i].bytes.size_bytes(), kStagingAlignment);
+    std::array<vk::DeviceSize, kAssetBufferCount> maxWriteEnd{};
+    std::array<bool, kAssetBufferCount> fullyOverwritten{};
+    vk::DeviceSize totalUploadBytes = 0;
+    for (const AssetUpload& upload : uploads) {
+        if (!upload.bytes.empty()) {
+            const size_t idx = std::to_underlying(upload.id);
+            const vk::DeviceSize writeEnd = upload.dstOffset + upload.bytes.size_bytes();
+            maxWriteEnd[idx] = std::max(maxWriteEnd[idx], writeEnd);
+            totalUploadBytes += upload.bytes.size_bytes();
+            if (upload.dstOffset == 0 && writeEnd >= assetBuffers[idx].usedBytes) {
+                fullyOverwritten[idx] = true;
+            }
+        }
     }
-    if (stagingBytes == 0) {
+    if (totalUploadBytes == 0) {
         return;
     }
-    ZoneValue(static_cast<uint64_t>(stagingBytes));
+    ZoneValue(static_cast<uint64_t>(totalUploadBytes));
 
     struct Grown {
         AssetBuffer id;
-        vk::raii::Buffer buffer;
-        VmaAllocation memory; // null once installed
-        vk::DeviceSize usedBytes;
-        vk::DeviceSize capacityBytes;
+        GpuBuffer buffer;
+        vk::DeviceSize usedBytes = 0;
+        bool copyPriorData = false;
     };
     std::vector<Grown> grown;
-    vk::raii::Buffer staging({});
-    VmaAllocation stagingMemory = nullptr;
+    std::array<GpuBuffer*, kAssetBufferCount> targetBuffers{};
+    std::array<vk::DeviceSize, kAssetBufferCount> pendingInPlaceUsed{};
+    for (size_t i = 0; i < kAssetBufferCount; ++i) {
+        targetBuffers[i] = &assetBuffers[i];
+        pendingInPlaceUsed[i] = assetBuffers[i].usedBytes;
+    }
+
+    // reserve upfront so targetBuffers pointers into grown stay valid across emplace_back
+    grown.reserve(kAssetBufferCount);
+    StagingBuffer staging;
     const FrameSync::OneTimeCommands oneTime = frameSync.oneTimeCommands();
     vk::raii::CommandBuffer& cmd = oneTime.cmd;
     bool isRecording = false;
-    // success frees only the staging; a throw also frees the grown buffers and drops the recorded commands
+    // staging declared before cleanup so cmd.reset() runs before ~StagingBuffer() on throw
     const ScopeExit cleanup([&] {
         if (isRecording) {
             try {
@@ -372,28 +312,38 @@ void AssetBuffers::uploadAssetBuffers(std::span<const AssetUpload> uploads)
             }
         }
         for (Grown& next : grown) {
-            destroyVmaBuffer(allocator.allocator, next.buffer, next.memory);
+            destroyGpuBuffer(allocator.allocator, next.buffer);
         }
-        destroyVmaBuffer(allocator.allocator, staging, stagingMemory);
     });
 
-    createBuffer(stagingBytes, vk::BufferUsageFlagBits2::eTransferSrc,
-                 vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent, staging,
-                 stagingMemory, allocator.allocator, device, queueFamilyIndices, "AssetStaging");
-    for (size_t i = 0; i < uploads.size(); ++i) {
-        if (!uploads[i].bytes.empty()) {
-            vmaCopyMemoryToAllocation(allocator.allocator, uploads[i].bytes.data(), stagingMemory, stagingOffsets[i],
-                                      uploads[i].bytes.size_bytes());
+    bool needsPriorCopy = false;
+    for (size_t i = 0; i < kAssetBufferCount; ++i) {
+        const auto id = static_cast<AssetBuffer>(i);
+        const GpuBuffer& dst = assetBuffers[i];
+        const vk::DeviceSize neededEnd = maxWriteEnd[i];
+        if (neededEnd == 0 || (dst.isValid() && neededEnd <= dst.capacityBytes)) {
+            continue;
         }
+        const vk::DeviceSize newUsed = std::max(dst.usedBytes, neededEnd);
+        const vk::DeviceSize newCapacity = nextCapacity(dst.capacityBytes, newUsed);
+        const std::string_view debugName = kAssetBufferInfo[i].debugName;
+        logInfo(std::format("{} {}: used {} -> {} (cap {} -> {})", dst.usedBytes == 0 ? "create" : "grow", debugName,
+                             formatBytes(dst.usedBytes), formatBytes(newUsed), formatBytes(dst.capacityBytes),
+                             formatBytes(newCapacity)),
+                 "AssetBuffers");
+        const bool copyPrior = dst.isValid() && dst.usedBytes > 0 && !fullyOverwritten[i];
+        Grown& next = grown.emplace_back(
+            Grown{.id = id, .buffer = createAssetBuffer(id, newCapacity), .usedBytes = newUsed, .copyPriorData = copyPrior});
+        needsPriorCopy = needsPriorCopy || copyPrior;
+        targetBuffers[i] = &next.buffer;
     }
 
-    cmd.begin(vk::CommandBufferBeginInfo{.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-    isRecording = true;
-
-    for (size_t i = 0; i < uploads.size(); ++i) {
-        const AssetUpload& upload = uploads[i];
-        DeviceBuffer& dst = assetBuffers[std::to_underlying(upload.id)];
-        const std::string_view debugName = kAssetBufferInfo[std::to_underlying(upload.id)].debugName;
+    std::vector<BufferCopyWrite> stagedWrites;
+    stagedWrites.reserve(uploads.size());
+    for (const AssetUpload& upload : uploads) {
+        const size_t idx = std::to_underlying(upload.id);
+        const GpuBuffer& dst = assetBuffers[idx];
+        const std::string_view debugName = kAssetBufferInfo[idx].debugName;
         const vk::DeviceSize srcBytes = upload.bytes.size_bytes();
         if (srcBytes == 0) {
             logInfo(std::format("skip {}: empty scratch (used {} / cap {})", debugName, formatBytes(dst.usedBytes),
@@ -401,54 +351,72 @@ void AssetBuffers::uploadAssetBuffers(std::span<const AssetUpload> uploads)
                      "AssetBuffers");
             continue;
         }
-        const vk::DeviceSize writeEnd = upload.dstOffset + srcBytes;
-        const vk::DeviceSize newUsed = std::max(dst.usedBytes, writeEnd);
-        const vk::BufferCopy stagingCopy(stagingOffsets[i], upload.dstOffset, srcBytes);
-
-        if (dst.memory != nullptr && writeEnd <= dst.capacityBytes) {
-            logInfo(std::format("in place {}: {} at {} -> used {} (cap {})", debugName, formatBytes(srcBytes),
-                                 formatBytes(upload.dstOffset), formatBytes(newUsed), formatBytes(dst.capacityBytes)),
+        const bool isInPlace = targetBuffers[idx] == &assetBuffers[idx];
+        if (isInPlace) {
+            pendingInPlaceUsed[idx] = std::max(pendingInPlaceUsed[idx], upload.dstOffset + srcBytes);
+            logInfo(std::format("in place{} {}: {} at {} -> used {} (cap {})",
+                                 targetBuffers[idx]->isDirectWritable() ? " (rebar)" : "", debugName,
+                                 formatBytes(srcBytes), formatBytes(upload.dstOffset),
+                                 formatBytes(pendingInPlaceUsed[idx]), formatBytes(dst.capacityBytes)),
                      "AssetBuffers");
-            cmd.copyBuffer(staging, dst.buffer, stagingCopy);
-            dst.usedBytes = newUsed;
-            continue;
         }
-
-        const vk::DeviceSize newCapacity = nextCapacity(dst.capacityBytes, newUsed);
-        logInfo(std::format("{} {}: used {} -> {} (cap {} -> {})", dst.usedBytes == 0 ? "create" : "grow", debugName,
-                             formatBytes(dst.usedBytes), formatBytes(newUsed), formatBytes(dst.capacityBytes),
-                             formatBytes(newCapacity)),
-                 "AssetBuffers");
-        Grown& next = grown.emplace_back(Grown{.id = upload.id, .buffer = nullptr, .memory = nullptr,
-                                               .usedBytes = newUsed, .capacityBytes = newCapacity});
-        createAssetBuffer(upload.id, newCapacity, next.buffer, next.memory);
-        // keep only the old bytes the upload does not overwrite: unordered copies must not overlap
-        if (dst.memory != nullptr) {
-            const vk::DeviceSize headBytes = std::min(dst.usedBytes, upload.dstOffset);
-            if (headBytes > 0) {
-                cmd.copyBuffer(dst.buffer, next.buffer, vk::BufferCopy(0, 0, headBytes));
-            }
-            if (writeEnd < dst.usedBytes) {
-                cmd.copyBuffer(dst.buffer, next.buffer, vk::BufferCopy(writeEnd, writeEnd, dst.usedBytes - writeEnd));
-            }
+        if (!targetBuffers[idx]->isDirectWritable()) {
+            stagedWrites.push_back(BufferCopyWrite{
+                .dstBuffer = *targetBuffers[idx]->buffer,
+                .dstOffset = upload.dstOffset,
+                .bytes = upload.bytes,
+            });
         }
-        cmd.copyBuffer(staging, next.buffer, stagingCopy);
     }
 
-    submitAndWait(cmd, oneTime.queue);
-    isRecording = false;
-    for (Grown& next : grown) {
-        installAssetBuffer(next.id, std::move(next.buffer), std::exchange(next.memory, nullptr), next.usedBytes,
-                           next.capacityBytes);
+    // ReBAR-only in-place or full-overwrite writes skip GPU command recording and submission entirely
+    if (needsPriorCopy || !stagedWrites.empty()) {
+        cmd.begin(vk::CommandBufferBeginInfo{.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        isRecording = true;
+        for (const Grown& next : grown) {
+            if (next.copyPriorData) {
+                const GpuBuffer& oldBuf = assetBuffers[std::to_underlying(next.id)];
+                recordCopyBuffer(cmd, *oldBuf.buffer, *next.buffer.buffer, oldBuf.usedBytes);
+            }
+        }
+        if (needsPriorCopy && !stagedWrites.empty()) {
+            recordCopyToCopyBarrier(cmd);
+        }
+        if (!stagedWrites.empty()) {
+            staging = recordStagedCopies(device, allocator.allocator, queueFamilyIndices, cmd, stagedWrites,
+                                         "AssetStaging");
+        }
+        submitAndWait(cmd, oneTime.queue);
+        isRecording = false;
     }
 
+    // Direct ReBAR writes run after any GPU growth copy has drained, so old->new VRAM copies cannot race CPU writes
     for (const AssetUpload& upload : uploads) {
         if (upload.bytes.empty()) {
             continue;
         }
-        const DeviceBuffer& dst = asset(upload.id);
+        const size_t idx = std::to_underlying(upload.id);
+        if (targetBuffers[idx]->isDirectWritable()) {
+            writeGpuBufferDirect(*targetBuffers[idx], upload.dstOffset, upload.bytes);
+        }
+    }
+
+    for (size_t i = 0; i < kAssetBufferCount; ++i) {
+        if (targetBuffers[i] == &assetBuffers[i] && assetBuffers[i].isValid()) {
+            assetBuffers[i].usedBytes = pendingInPlaceUsed[i];
+        }
+    }
+    for (Grown& next : grown) {
+        installAssetBuffer(next.id, std::move(next.buffer), next.usedBytes);
+    }
+
+    for (size_t i = 0; i < kAssetBufferCount; ++i) {
+        if (maxWriteEnd[i] == 0) {
+            continue;
+        }
+        const GpuBuffer& dst = assetBuffers[i];
         const std::string message =
-            std::format("{} ready used {} / cap {} bda=0x{:x}", kAssetBufferInfo[std::to_underlying(upload.id)].debugName,
+            std::format("{} ready used {} / cap {} bda=0x{:x}", kAssetBufferInfo[i].debugName,
                         formatBytes(dst.usedBytes), formatBytes(dst.capacityBytes), static_cast<uint64_t>(dst.address));
         logInfo(message, "AssetBuffers");
         TracyMessage(message.c_str(), message.size());
@@ -626,9 +594,7 @@ void AssetBuffers::flushGpuAssets()
     PackedScratch packed{
         .primitives = packScratchPrimitives(),
         .nodes = packScratchNodes(),
-        .materialRows = {},
-        .materials = {},
-        .extensions = {},
+        .materialBatch = {},
     };
     remapScratchOffsets();
 
@@ -705,31 +671,18 @@ void AssetBuffers::discardScratch()
 
 void AssetBuffers::appendMaterialUploads(PackedScratch& packed, std::vector<AssetUpload>& uploads) const
 {
-    packed.materialRows = materialStore.dirtyRows;
-    std::ranges::sort(packed.materialRows);
-    std::vector<MaterialPbrExtension> extensions;
-    extensions.reserve(packed.materialRows.size());
-    for (const uint32_t id : packed.materialRows) {
-        packed.materials.push_back(materialStore.infos[id].material);
-        extensions.push_back(materialStore.infos[id].extension);
-    }
-    packed.extensions = packMaterialExtensions(extensions);
-
-    const std::span<const GpuMaterial> materials(packed.materials);
-    const std::span<const GpuMaterialExtension> packedExtensions(packed.extensions);
-    for (size_t first = 0; first < packed.materialRows.size();) {
-        size_t last = first + 1;
-        while (last < packed.materialRows.size() && packed.materialRows[last] == packed.materialRows[last - 1] + 1) {
-            ++last;
-        }
-        const vk::DeviceSize row = packed.materialRows[first];
+    packed.materialBatch = packMaterialBatch(materialStore, materialStore.dirtyRows);
+    const std::span<const GpuMaterial> materials(packed.materialBatch.materials);
+    for (const MaterialRowRun& run : packed.materialBatch.materialRuns) {
         uploads.push_back({.id = AssetBuffer::Materials,
-                           .bytes = std::as_bytes(materials.subspan(first, last - first)),
-                           .dstOffset = row * sizeof(GpuMaterial)});
+                           .bytes = std::as_bytes(materials.subspan(run.packedOffset, run.rowCount)),
+                           .dstOffset = static_cast<vk::DeviceSize>(run.firstRow) * sizeof(GpuMaterial)});
+    }
+    const std::span<const GpuMaterialExtension> extensions(packed.materialBatch.extensions);
+    for (const MaterialRowRun& run : packed.materialBatch.extensionRuns) {
         uploads.push_back({.id = AssetBuffer::PbrExt,
-                           .bytes = std::as_bytes(packedExtensions.subspan(first, last - first)),
-                           .dstOffset = row * sizeof(GpuMaterialExtension)});
-        first = last;
+                           .bytes = std::as_bytes(extensions.subspan(run.packedOffset, run.rowCount)),
+                           .dstOffset = static_cast<vk::DeviceSize>(run.firstRow) * sizeof(GpuMaterialExtension)});
     }
 }
 
@@ -830,14 +783,25 @@ void AssetBuffers::compactAssetBuffers(const ModelAllocation& removed)
     ZoneScopedN("AssetBuffers::compactAssetBuffers");
     struct Compacted {
         AssetBuffer id;
-        vk::raii::Buffer buffer;
-        VmaAllocation memory;
-        vk::DeviceSize usedBytes;
+        GpuBuffer buffer;
+        vk::DeviceSize usedBytes = 0;
     };
     std::vector<Compacted> compacted;
     const FrameSync::OneTimeCommands oneTime = frameSync.oneTimeCommands();
     vk::raii::CommandBuffer& cmd = oneTime.cmd;
     bool isRecording = false;
+    const ScopeExit cleanup([&] {
+        if (isRecording) {
+            try {
+                cmd.reset();
+            } catch (const vk::SystemError& error) {
+                logError(std::format("compact command buffer reset failed: {}", error.what()), "AssetBuffers");
+            }
+        }
+        for (Compacted& next : compacted) {
+            destroyGpuBuffer(allocator.allocator, next.buffer);
+        }
+    });
 
     for (size_t i = 0; i < kAssetBufferCount; ++i) {
         const auto id = static_cast<AssetBuffer>(i);
@@ -845,7 +809,7 @@ void AssetBuffers::compactAssetBuffers(const ModelAllocation& removed)
         if (range.count == 0) {
             continue;
         }
-        const DeviceBuffer& src = assetBuffers[i];
+        const GpuBuffer& src = assetBuffers[i];
         const vk::DeviceSize stride = kAssetBufferInfo[i].stride;
         const vk::DeviceSize cutFirst = range.first * stride;
         const vk::DeviceSize cutEnd = range.end() * stride;
@@ -856,26 +820,24 @@ void AssetBuffers::compactAssetBuffers(const ModelAllocation& removed)
         }
 
         // exact fit: the point of unloading is returning the memory
-        Compacted& next = compacted.emplace_back(Compacted{.id = id, .buffer = nullptr, .memory = nullptr,
-                                                           .usedBytes = remaining});
-        createAssetBuffer(id, remaining, next.buffer, next.memory);
+        Compacted& next = compacted.emplace_back(
+            Compacted{.id = id, .buffer = createAssetBuffer(id, remaining), .usedBytes = remaining});
         if (!isRecording) {
             cmd.begin(vk::CommandBufferBeginInfo{.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
             isRecording = true;
         }
-        if (cutFirst > 0) {
-            cmd.copyBuffer(src.buffer, next.buffer, vk::BufferCopy(0, 0, cutFirst));
-        }
+        recordCopyBuffer(cmd, *src.buffer, *next.buffer.buffer, cutFirst, 0, 0);
         if (cutEnd < src.usedBytes) {
-            cmd.copyBuffer(src.buffer, next.buffer, vk::BufferCopy(cutEnd, cutFirst, src.usedBytes - cutEnd));
+            recordCopyBuffer(cmd, *src.buffer, *next.buffer.buffer, src.usedBytes - cutEnd, cutEnd, cutFirst);
         }
     }
 
     if (isRecording) {
         submitAndWait(cmd, oneTime.queue);
+        isRecording = false;
     }
     for (Compacted& next : compacted) {
-        installAssetBuffer(next.id, std::move(next.buffer), next.memory, next.usedBytes, next.usedBytes);
+        installAssetBuffer(next.id, std::move(next.buffer), next.usedBytes);
     }
 }
 

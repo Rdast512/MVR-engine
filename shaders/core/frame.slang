@@ -46,10 +46,10 @@ GpuMaterial loadMaterial(DrawContext draw)
     return bdaPtr<GpuMaterial>(draw.root.materials)[materialRow(draw)];
 }
 
-// parallel to loadMaterial: extension rows share the material row index
-GpuMaterialExtension loadMaterialExtension(DrawContext draw)
+// sparse extension row pointer; caller checks extensionIndex != kNoneIndex before calling
+GpuMaterialExtension* materialExtensionPtr(GpuFrameRoot root, uint extensionIndex)
 {
-    return bdaPtr<GpuMaterialExtension>(draw.root.pbrExtensions)[materialRow(draw)];
+    return bdaPtr<GpuMaterialExtension>(root.pbrExtensions) + extensionIndex;
 }
 
 // lights are stored in model space; the owning instance places them in the world

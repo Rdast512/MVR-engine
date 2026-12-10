@@ -132,6 +132,45 @@ struct GpuMeshletDesc
     float4 boundingSphere;
 };
 
+// GpuMaterial.flags; must match GpuMaterialFlag in src/core/pbr.hpp
+static const uint kMaterialFlagAlphaOpaque = 0u;
+static const uint kMaterialFlagAlphaMask = 1u;
+static const uint kMaterialFlagAlphaBlend = 2u;
+static const uint kMaterialFlagAlphaModeMask = 3u;
+static const uint kMaterialFlagDoubleSided = 1u << 2;
+static const uint kMaterialFlagUnlit = 1u << 3;
+static const uint kMaterialFlagSpecularGlossiness = 1u << 4;
+static const uint kMaterialUvSlotCount = 5;
+
+// GpuMaterialExtension.flags; must match MaterialExtFlag in src/core/pbr.hpp
+static const uint kMaterialExtFlagUnlit = 1u << 0;
+static const uint kMaterialExtFlagClearcoat = 1u << 1;
+static const uint kMaterialExtFlagSheen = 1u << 2;
+static const uint kMaterialExtFlagTransmission = 1u << 3;
+static const uint kMaterialExtFlagVolume = 1u << 4;
+static const uint kMaterialExtFlagIor = 1u << 5;
+static const uint kMaterialExtFlagSpecular = 1u << 6;
+static const uint kMaterialExtFlagIridescence = 1u << 7;
+static const uint kMaterialExtFlagAnisotropy = 1u << 8;
+static const uint kMaterialExtFlagEmissiveStrength = 1u << 9;
+static const uint kMaterialExtFlagDispersion = 1u << 10;
+static const uint kMaterialExtFlagDiffuseTransmission = 1u << 11;
+static const uint kMaterialExtFlagUvTransformBaseColor = 1u << 12;
+static const uint kMaterialExtFlagUvTransformMetalRough = 1u << 13;
+static const uint kMaterialExtFlagUvTransformNormal = 1u << 14;
+static const uint kMaterialExtFlagUvTransformOcclusion = 1u << 15;
+static const uint kMaterialExtFlagUvTransformEmissive = 1u << 16;
+
+// GpuTextureRef.uvAndFlags bit layout; must match src/core/pbr.hpp
+static const uint kTextureRefUvMask = 0xffu;
+static const uint kTextureRefFlagUvTransform = 1u << 8;
+
+struct GpuUvMatrix
+{
+    float3 row0;
+    float3 row1;
+};
+
 struct GpuMaterial
 {
     float4 baseColorFactor;
@@ -165,9 +204,12 @@ struct GpuMaterial
     uint8_t pad0;
     uint8_t pad1;
     uint8_t pad2;
+    // read only under kMaterialFlagSpecularGlossiness
     float3 specularFactor;
     float glossinessFactor;
-    uint3 pad3;
+    // sparse row in GpuFrameRoot.pbrExtensions; kNoneIndex when absent
+    uint extensionIndex;
+    uint2 pad3;
 };
 
 // model space; loadWorldLight moves it to world space through its owning instance
@@ -185,76 +227,65 @@ struct GpuLight
     float pad0;
 };
 
-struct GpuUvTransform
-{
-    float2 offset;
-    float2 scale;
-    float rotation;
-};
-
 struct GpuTextureRef
 {
-    uint tex;  // kNoneIndex = absent
+    uint tex;        // kNoneIndex = absent
     uint samp;
-    uint uv;
-    float normalScale;
-    GpuUvTransform uvXform;
+    uint uvAndFlags; // low 8 bits: UV set; kTextureRefFlagUvTransform marks non-identity uvMatrix
+    GpuUvMatrix uvMatrix;
 };
 
-// 724 B, one row per GpuMaterial row (same index)
+// 752 B, 16 B aligned, sparse; indexed by GpuMaterial.extensionIndex
 struct GpuMaterialExtension
 {
-    uint flags; // MaterialExtFlag::*
-
-    GpuUvTransform baseColorUv;
-    GpuUvTransform metalRoughUv;
-    GpuUvTransform normalUv;
-    GpuUvTransform occlusionUv;
-    GpuUvTransform emissiveUv;
-
+    uint flags;
     float ior;
-    float emissiveStrength;
     float dispersion;
-
     float specularFactor;
-    float3 specularColorFactor;
-    GpuTextureRef specular;
-    GpuTextureRef specularColor;
 
+    float3 specularColorFactor;
     float clearcoatFactor;
+
     float clearcoatRoughnessFactor;
-    GpuTextureRef clearcoat;
-    GpuTextureRef clearcoatRoughness;
-    GpuTextureRef clearcoatNormal;
+    float clearcoatNormalScale;
+    float sheenRoughnessFactor;
+    float transmissionFactor;
 
     float3 sheenColorFactor;
-    float sheenRoughnessFactor;
-    GpuTextureRef sheenColor;
-    GpuTextureRef sheenRoughness;
-
-    float transmissionFactor;
-    GpuTextureRef transmission;
-
     float thicknessFactor;
-    float attenuationDistance; // 0 = infinite
+
     float3 attenuationColor;
-    GpuTextureRef thickness;
+    float attenuationDistance; // 0 = infinite
 
     float iridescenceFactor;
     float iridescenceIor;
     float iridescenceThicknessMin;
     float iridescenceThicknessMax;
-    GpuTextureRef iridescence;
-    GpuTextureRef iridescenceThickness;
+
+    float3 diffuseTransmissionColorFactor;
+    float diffuseTransmissionFactor;
 
     float anisotropyStrength;
     float anisotropyRotation;
-    GpuTextureRef anisotropy;
 
-    float diffuseTransmissionFactor;
-    float3 diffuseTransmissionColorFactor;
+    GpuUvMatrix uvMatrices[kMaterialUvSlotCount];
+
+    GpuTextureRef specular;
+    GpuTextureRef specularColor;
+    GpuTextureRef clearcoat;
+    GpuTextureRef clearcoatRoughness;
+    GpuTextureRef clearcoatNormal;
+    GpuTextureRef sheenColor;
+    GpuTextureRef sheenRoughness;
+    GpuTextureRef transmission;
+    GpuTextureRef thickness;
+    GpuTextureRef iridescence;
+    GpuTextureRef iridescenceThickness;
+    GpuTextureRef anisotropy;
     GpuTextureRef diffuseTransmission;
     GpuTextureRef diffuseTransmissionColor;
+
+    uint2 pad0;
 };
 
 // MeshPushData: 24 B, matches src/render/push_data.hpp
@@ -284,8 +315,8 @@ struct GpuFrameRoot
     uint64_t instances;     // GpuObjectUB[entity]
     uint64_t models;        // GpuModel[model]
     uint64_t primitives;    // GpuPrimitive[], absolute rows
-    uint64_t materials;     // whole GpuMaterial[]; only row 0 (default) is read here
-    uint64_t pbrExtensions; // whole GpuMaterialExtension[], parallel to materials
+    uint64_t materials;     // whole GpuMaterial[], shared by all models
+    uint64_t pbrExtensions; // sparse GpuMaterialExtension[], indexed by GpuMaterial.extensionIndex
     uint64_t lights;        // GpuLight[lightCount]
     uint64_t tlas;
     uint64_t nodeInstances; // GpuNodeInstance[nodeInstanceCount]

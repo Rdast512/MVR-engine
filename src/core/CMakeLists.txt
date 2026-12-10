@@ -1,6 +1,7 @@
 set(CORE_SOURCES
     assets_loader.cpp
     geometry_store.cpp
+    pbr.cpp
     texture_manager.cpp
     vk_descriptors.cpp
     vk_device.cpp
