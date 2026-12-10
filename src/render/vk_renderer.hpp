@@ -31,6 +31,8 @@ public:
     void drawFrame();
     void waitIdle() const;
     [[nodiscard]] vk::Format getDepthFormat() const noexcept { return depthFormat; }
+    // live bitmask of DebugViewFeature::* subsystems currently active
+    [[nodiscard]] uint32_t availableDebugFeatures() const noexcept;
 
     uint32_t currentFrame = 0;
     // read once per recorded frame; the UI changes it between frames

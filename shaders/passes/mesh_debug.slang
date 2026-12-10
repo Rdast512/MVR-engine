@@ -1,5 +1,6 @@
 #include "types.slang"
 #include "core/binding.slang"
+#include "core/debug.slang"
 #include "core/frame.slang"
 #include "core/math.slang"
 #include "geometry/mesh.slang"
@@ -101,23 +102,6 @@ void meshDebugIndirectMain(
     rasterDebugMeshlet(gtid, gid, indirectPush, verts, tris, prims);
 }
 
-// pcg: neighbouring ids map to unrelated colors
-uint hashId(uint value)
-{
-    const uint state = value * 747796405u + 2891336453u;
-    const uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
-float3 idColor(uint id)
-{
-    const uint hash = hashId(id);
-    const float hue = float(hash & 0xffffu) / 65535.0;
-    const float saturation = 0.55 + 0.45 * float((hash >> 16) & 0xffu) / 255.0;
-    const float3 rgb = saturate(abs(frac(hue + float3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0);
-    return lerp(float3(1.0, 1.0, 1.0), rgb, saturation);
-}
-
 uint debugId(uint mode, uint primitiveId, uint drawIndex)
 {
     switch (mode)
@@ -137,20 +121,17 @@ uint debugId(uint mode, uint primitiveId, uint drawIndex)
 float4 fragDebugMain(MeshDebugVertexOut vertIn, MeshDebugPrimitiveOut primIn,
                      float3 barycentrics : SV_Barycentrics) : SV_TARGET
 {
-    const uint debugView = bdaPtr<GpuFrameRoot>(push.frameRoot)[0].debugView;
-    float3 color = idColor(debugId(debugView & kDebugViewModeMask, primIn.primitiveId, primIn.drawIndex));
+    const GpuFrameRoot root = bdaPtr<GpuFrameRoot>(push.frameRoot)[0];
+    float3 color = debugIdColor(debugId(debugMode(root), primIn.primitiveId, primIn.drawIndex));
 
     // flat headlight from the face normal keeps the shape readable under flat colors
     const float3 faceNormal = normalize(cross(ddx(vertIn.viewPos), ddy(vertIn.viewPos)));
     const float headlight = abs(dot(faceNormal, normalize(vertIn.viewPos)));
     color *= 0.35 + 0.65 * headlight;
 
-    if ((debugView & kDebugViewFlagEdges) != 0)
+    if (debugHasFlag(root, kDebugFlagEdges))
     {
-        // about one pixel wide at any distance
-        const float3 edgeDistance = barycentrics / max(fwidth(barycentrics), 1e-6);
-        const float edge = 1.0 - saturate(min(edgeDistance.x, min(edgeDistance.y, edgeDistance.z)));
-        color = lerp(color, float3(0.0, 0.0, 0.0), edge);
+        color = lerp(color, float3(0.0, 0.0, 0.0), debugWireframeEdge(barycentrics));
     }
     return float4(color, 1.0);
 }

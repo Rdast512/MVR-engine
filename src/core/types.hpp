@@ -268,6 +268,20 @@ struct GpuModel
 static_assert(sizeof(GpuModel) == 80);
 static_assert(offsetof(GpuModel, attributeMask) == 72);
 
+// per-frame debug visualization state packed into GpuFrameRoot; matches shaders/types.slang GpuDebugView
+struct GpuDebugView
+{
+    uint32_t mode = 0;  // DebugView id (0 = Lit)
+    uint32_t flags = 0; // kDebugFlag* bits + DebugViewChannel in bits [4..7]
+    float scale = 1.0f; // exposure / range / motion-vector / heatmap multiplier
+    uint32_t param = 0; // view-specific index (mip level, bounce, cascade)
+};
+static_assert(sizeof(GpuDebugView) == 16);
+static_assert(offsetof(GpuDebugView, mode) == 0);
+static_assert(offsetof(GpuDebugView, flags) == 4);
+static_assert(offsetof(GpuDebugView, scale) == 8);
+static_assert(offsetof(GpuDebugView, param) == 12);
+
 // per-frame entry point for every shader: the only address the push data carries
 struct GpuFrameRoot
 {
@@ -294,11 +308,12 @@ struct GpuFrameRoot
     uint32_t primitiveCount = 0;
     uint32_t nodeInstanceCount = 0;
     uint32_t drawRecordCount = 0;
-    // DebugViewSettings::packed()
-    uint32_t debugView = 0;
+    uint32_t pad0 = 0;
+    GpuDebugView debugView{};
 };
-static_assert(sizeof(GpuFrameRoot) == 104);
+static_assert(sizeof(GpuFrameRoot) == 120);
 static_assert(offsetof(GpuFrameRoot, lightCount) == 80);
+static_assert(offsetof(GpuFrameRoot, debugView) == 104);
 
 
 struct HardwareCapabilities

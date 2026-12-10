@@ -10,8 +10,10 @@
 #endif
 
 #include <array>
+#include <cstdlib>
 #include <format>
 #include <stdexcept>
+#include <string_view>
 
 Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allocator, FrameSync& frameSync,
                    const Scene& scene, const AssetBuffers& assetBuffers, FrameData& frameData,
@@ -23,6 +25,29 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
     tracyContext(tracyContext), imguiEnabled(imguiEnabled)
 {
     dgc.init();
+
+    // ENGINE_DEBUG_VIEW=<name> selects an initial debug view for captures and automated runs
+    if (const char* envView = std::getenv("ENGINE_DEBUG_VIEW"); envView != nullptr && *envView != '\0') {
+        if (const std::optional<DebugView> parsed = findDebugViewByName(envView)) {
+            const uint32_t features = availableDebugFeatures();
+            if (isDebugViewAvailable(*parsed, features)) {
+                debugView.select(*parsed);
+                logInfo(std::format("Initial debug view: {}", debugViewSpec(*parsed).name), "Renderer");
+            } else {
+                logError(std::format("ENGINE_DEBUG_VIEW='{}' unavailable ({})", envView,
+                                     debugViewUnavailableReason(*parsed, features)),
+                         "Renderer");
+            }
+        } else {
+            logError(std::format("ENGINE_DEBUG_VIEW='{}' is unknown", envView), "Renderer");
+        }
+    }
+}
+
+uint32_t Renderer::availableDebugFeatures() const noexcept
+{
+    // future passes OR in Culling, Material, RayTracing, Sharc, Nrc, Dlss when active
+    return DebugViewFeature::GeometryRaster;
 }
 
 Renderer::~Renderer()
@@ -161,6 +186,9 @@ void Renderer::drawFrame()
         throw std::runtime_error("failed to acquire swap chain image!");
     }
 
+    // keep active debug view valid if runtime toggles disable its backing subsystem
+    debugView.sanitize(availableDebugFeatures());
+
     deviceRef.resetFences(fence);
     commandBuffer.reset();
     {
@@ -179,7 +207,7 @@ void Renderer::drawFrame()
 
     {
         ZoneScopedN("UpdateUBO");
-        frameData.updateFrame(currentFrame, debugView.packed());
+        frameData.updateFrame(currentFrame, debugView.packGpu());
     }
 
     const vk::SubmitInfo2 submitInfo{.waitSemaphoreInfoCount = 1,

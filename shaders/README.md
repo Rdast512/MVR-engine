@@ -4,6 +4,7 @@
 |---|---|
 | `types.slang` | Shared POD + `GpuFrameRoot` (camera, instances, model slices, primitives, materials, lights, TLAS) |
 | `core/frame` | Push data → `GpuFrameRoot` → instance, model, primitive, material |
+| `core/debug` | `GpuDebugView` decoding, ID colors, heatmaps, channel swizzle, MV/normal/wireframe helpers |
 | `base.slang` | Your current raster: amplification / mesh / textured PBR fragment |
 | `core/binding` | `tex2D(handle)`, `tlasOf`, BDA load |
 | `geo/mesh` | Meshlet fetch/cull used by `base` |

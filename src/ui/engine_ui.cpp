@@ -341,7 +341,8 @@ void EngineUi::setLoadStatus(std::string message, bool isError)
 }
 
 EngineUi::PendingAction EngineUi::drawFrame([[maybe_unused]] const FrameStats& stats,
-                                            [[maybe_unused]] DebugViewSettings& debugView)
+                                            [[maybe_unused]] DebugViewSettings& debugView,
+                                            [[maybe_unused]] uint32_t availableDebugFeatures)
 {
     PendingAction action{};
 #if ENGINE_ENABLE_IMGUI
@@ -366,7 +367,7 @@ EngineUi::PendingAction EngineUi::drawFrame([[maybe_unused]] const FrameStats& s
             drawLoadPanel();
             drawLoadedModelsPanel();
             drawAssetsPanel();
-            drawDebugViewPanel(debugView);
+            drawDebugViewPanel(debugView, availableDebugFeatures);
         }
         ImGui::End();
     }
@@ -400,7 +401,16 @@ void EngineUi::drawStatsOverlay([[maybe_unused]] const FrameStats& stats,
         ImGui::Text("%.0f FPS  %.2f ms", stats.fps, stats.frameMs);
         // labels screenshots and captures taken in a debug view
         if (const DebugView view = debugView.view; view != DebugView::Lit) {
-            ImGui::Text("View: %s", debugViewInfo(view).name);
+            const DebugViewSpec& spec = debugViewSpec(view);
+            ImGui::Text("View: %s", spec.name);
+            if ((spec.controls & DebugViewControl::Channels) != 0u && debugView.channel != DebugViewChannel::Rgb) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("[%s]", debugViewChannelName(debugView.channel));
+            }
+            if ((spec.controls & DebugViewControl::Param) != 0u && spec.paramLabel != nullptr) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("(%s %u)", spec.paramLabel, debugView.param);
+            }
         }
     }
     ImGui::End();
@@ -536,28 +546,33 @@ void EngineUi::drawLoadedModelsPanel()
 #endif
 }
 
-void EngineUi::drawDebugViewPanel([[maybe_unused]] DebugViewSettings& settings)
+void EngineUi::drawDebugViewPanel([[maybe_unused]] DebugViewSettings& settings,
+                                  [[maybe_unused]] uint32_t availableDebugFeatures)
 {
 #if ENGINE_ENABLE_IMGUI
     if (!ImGui::CollapsingHeader("Debug view")) {
         return;
     }
 
-    if (ImGui::BeginCombo("View", debugViewInfo(settings.view).name)) {
+    const DebugViewSpec& activeSpec = debugViewSpec(settings.view);
+    if (ImGui::BeginCombo("View", activeSpec.name)) {
         for (size_t i = 0; i < kDebugViews.size(); ++i) {
-            const auto view = static_cast<DebugView>(i);
-            const DebugViewInfo& info = kDebugViews[i];
-            if (i > 0 && info.category != kDebugViews[i - 1].category) {
-                ImGui::SeparatorText(debugViewCategoryName(info.category));
+            const DebugViewSpec& spec = kDebugViews[i];
+            if (i > 0 && spec.category != kDebugViews[i - 1].category) {
+                ImGui::SeparatorText(debugViewCategoryName(spec.category));
             }
-            const bool isSelected = view == settings.view;
-            ImGui::BeginDisabled(!info.isImplemented);
-            if (ImGui::Selectable(info.name, isSelected)) {
-                settings.view = view;
+            const bool isSelected = spec.id == settings.view;
+            const bool isAvailable = isDebugViewAvailable(spec.id, availableDebugFeatures);
+            ImGui::BeginDisabled(!isAvailable);
+            if (ImGui::Selectable(spec.name, isSelected)) {
+                settings.select(spec.id);
             }
             ImGui::EndDisabled();
-            if (!info.isImplemented) {
-                ImGui::SetItemTooltip("reserved, not implemented yet");
+            if (!isAvailable) {
+                const std::string reason = debugViewUnavailableReason(spec.id, availableDebugFeatures);
+                ImGui::SetItemTooltip("%s", reason.c_str());
+            } else if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", spec.description);
             }
             if (isSelected) {
                 ImGui::SetItemDefaultFocus();
@@ -566,17 +581,47 @@ void EngineUi::drawDebugViewPanel([[maybe_unused]] DebugViewSettings& settings)
         ImGui::EndCombo();
     }
 
-    // per-category options; lighting and upscaling views add theirs here
-    switch (debugViewInfo(settings.view).category) {
-    case DebugViewCategory::Geometry:
+    const DebugViewSpec& spec = debugViewSpec(settings.view);
+    if (settings.view != DebugView::Lit) {
+        if (ImGui::SmallButton("Reset to Lit")) {
+            settings.resetToLit();
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", spec.description);
+    }
+
+    // declarative per-view controls: new views opt in via DebugViewSpec::controls
+    if ((spec.controls & DebugViewControl::Edges) != 0u) {
         ImGui::Checkbox("Triangle edges", &settings.showEdges);
-        ImGui::SetItemTooltip("barycentric wireframe over the debug colors");
-        ImGui::TextDisabled("meshlet colors are per model: instances match");
-        break;
-    case DebugViewCategory::Lit:
-    case DebugViewCategory::Lighting:
-    case DebugViewCategory::Upscaling:
-        break;
+        ImGui::SetItemTooltip("Barycentric wireframe over the debug output");
+    }
+    if ((spec.controls & DebugViewControl::Channels) != 0u) {
+        if (ImGui::BeginCombo("Channel", debugViewChannelName(settings.channel))) {
+            for (size_t i = 0; i < kDebugViewChannelNames.size(); ++i) {
+                const auto ch = static_cast<DebugViewChannel>(i);
+                const bool isSelected = ch == settings.channel;
+                if (ImGui::Selectable(kDebugViewChannelNames[i], isSelected)) {
+                    settings.channel = ch;
+                }
+                if (isSelected) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+    }
+    if ((spec.controls & DebugViewControl::Scale) != 0u) {
+        ImGui::DragFloat("Scale", &settings.scale, 0.05f, 0.001f, 1000.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            settings.scale = spec.defaultScale;
+        }
+        ImGui::SetItemTooltip("Multiplier / exposure (double-click to reset to %.3f)", spec.defaultScale);
+    }
+    if ((spec.controls & DebugViewControl::Param) != 0u && spec.paramLabel != nullptr) {
+        int paramValue = static_cast<int>(settings.param);
+        if (ImGui::SliderInt(spec.paramLabel, &paramValue, 0, static_cast<int>(spec.maxParam))) {
+            settings.param = static_cast<uint32_t>(std::max(paramValue, 0));
+        }
     }
 #endif
 }

@@ -214,7 +214,8 @@ void Engine::run()
         }
 
         if (ui->isEnabled()) {
-            const EngineUi::PendingAction action = ui->drawFrame({.fps = fps, .frameMs = frameMs}, renderer->debugView);
+            const EngineUi::PendingAction action =
+                ui->drawFrame({.fps = fps, .frameMs = frameMs}, renderer->debugView, renderer->availableDebugFeatures());
             if (action.unload) {
                 unloadModel(*action.unload);
             }

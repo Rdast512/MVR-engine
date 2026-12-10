@@ -53,7 +53,8 @@ public:
     [[nodiscard]] bool isEnabled() const noexcept { return enabled; }
 
     void onSwapchainRecreated();
-    [[nodiscard]] PendingAction drawFrame(const FrameStats& stats, DebugViewSettings& debugView);
+    [[nodiscard]] PendingAction drawFrame(const FrameStats& stats, DebugViewSettings& debugView,
+                                          uint32_t availableDebugFeatures);
     void setLoadStatus(std::string message, bool isError);
     void scanFolder();
 
@@ -64,7 +65,7 @@ private:
     void drawLoadPanel();
     void drawLoadedModelsPanel();
     void drawAssetsPanel() const;
-    void drawDebugViewPanel(DebugViewSettings& debugView);
+    void drawDebugViewPanel(DebugViewSettings& debugView, uint32_t availableDebugFeatures);
 
     bool enabled = (ENGINE_ENABLE_IMGUI != 0);
     bool uiOpen = false;

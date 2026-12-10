@@ -33,8 +33,8 @@ public:
     void rebuildNodeInstanceLayout();
     // count rows of this frame slot's draw-record buffer, grown if needed (the slot must not be in flight)
     [[nodiscard]] GpuDrawRecord* mapDrawRecords(uint32_t frameSlot, uint32_t count);
-    // debugView: DebugViewSettings::packed() of the frame being recorded
-    void updateFrame(uint32_t frameSlot, uint32_t debugView);
+    // debugView: DebugViewSettings::packGpu() of the frame being recorded
+    void updateFrame(uint32_t frameSlot, const GpuDebugView& debugView);
 
     void tracyPlotResources() const;
 
@@ -49,7 +49,7 @@ public:
 
 private:
     void destroyInstanceUboBuffers();
-    void writeFrameRoot(uint32_t frameSlot, uint32_t debugView);
+    void writeFrameRoot(uint32_t frameSlot, const GpuDebugView& debugView);
     void writeNodeInstances(uint32_t frameSlot);
 
     const Device& device;

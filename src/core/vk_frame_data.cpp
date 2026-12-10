@@ -111,7 +111,7 @@ GpuDrawRecord* FrameData::mapDrawRecords(uint32_t frameSlot, uint32_t count)
     return static_cast<GpuDrawRecord*>(drawRecordBuffers[frameSlot].mapped);
 }
 
-void FrameData::writeFrameRoot(uint32_t frameSlot, uint32_t debugView)
+void FrameData::writeFrameRoot(uint32_t frameSlot, const GpuDebugView& debugView)
 {
     *static_cast<GpuFrameRoot*>(frameRoots[frameSlot].mapped) = GpuFrameRoot{
         .camera = camera.cameraBufferAddresses[frameSlot],
@@ -129,6 +129,7 @@ void FrameData::writeFrameRoot(uint32_t frameSlot, uint32_t debugView)
         .primitiveCount = assetBuffers.uploadedCount(AssetBuffer::Primitives),
         .nodeInstanceCount = nodeInstanceCount,
         .drawRecordCount = drawRecordCount[frameSlot],
+        .pad0 = 0,
         .debugView = debugView,
     };
 }
@@ -165,7 +166,7 @@ void FrameData::writeNodeInstances(uint32_t frameSlot)
     }
 }
 
-void FrameData::updateFrame(uint32_t frameSlot, uint32_t debugView)
+void FrameData::updateFrame(uint32_t frameSlot, const GpuDebugView& debugView)
 {
     ZoneScopedN("FrameData::updateFrame");
     ensureInstanceCapacity(objectStorage.size());

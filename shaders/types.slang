@@ -64,14 +64,59 @@ struct GpuModel
 
 static const uint kNodeFlagFlipWinding = 1u;
 
-// GpuFrameRoot.debugView; must match src/render/debug_view.hpp
-static const uint kDebugViewLit = 0u;
-static const uint kDebugViewMeshlets = 1u;
-static const uint kDebugViewTriangles = 2u;
-static const uint kDebugViewPrimitives = 3u;
-static const uint kDebugViewNodeInstances = 4u;
-static const uint kDebugViewModeMask = 0xffu;
-static const uint kDebugViewFlagEdges = 1u << 8;
+// GpuDebugView.mode; must match enum class DebugView in src/render/debug_view.hpp
+static const uint kDebugViewLit                  = 0u;
+// geometry
+static const uint kDebugViewMeshlets             = 1u;
+static const uint kDebugViewTriangles            = 2u;
+static const uint kDebugViewPrimitives           = 3u;
+static const uint kDebugViewNodeInstances        = 4u;
+// culling
+static const uint kDebugViewHiZPyramid           = 5u;
+static const uint kDebugViewClusterLod           = 6u;
+// material / g-buffer
+static const uint kDebugViewBaseColor            = 7u;
+static const uint kDebugViewWorldNormals         = 8u;
+static const uint kDebugViewMetallicRoughness    = 9u;
+static const uint kDebugViewEmissive             = 10u;
+static const uint kDebugViewDepth                = 11u;
+// ray tracing
+static const uint kDebugViewRtDirect             = 12u;
+static const uint kDebugViewRtIndirect           = 13u;
+static const uint kDebugViewRtHitDistance        = 14u;
+static const uint kDebugViewRtRayHeatmap         = 15u;
+static const uint kDebugViewRtClusters           = 16u;
+// global illumination
+static const uint kDebugViewSharcCache           = 17u;
+static const uint kDebugViewNrcCache             = 18u;
+// upscaling / dlss-rr
+static const uint kDebugViewDlssInput            = 19u;
+static const uint kDebugViewDlssMotionVectors    = 20u;
+static const uint kDebugViewDlssDiffuseAlbedo    = 21u;
+static const uint kDebugViewDlssSpecularAlbedo   = 22u;
+static const uint kDebugViewDlssNormalsRoughness = 23u;
+
+// GpuDebugView.flags; must match DebugViewFlag / DebugViewChannel in src/render/debug_view.hpp
+static const uint kDebugFlagEdges        = 1u << 0;
+static const uint kDebugFlagRemapSigned  = 1u << 1;
+static const uint kDebugChannelShift     = 4u;
+static const uint kDebugChannelMask      = 0xfu;
+
+static const uint kDebugChannelRgb       = 0u;
+static const uint kDebugChannelR         = 1u;
+static const uint kDebugChannelG         = 2u;
+static const uint kDebugChannelB         = 3u;
+static const uint kDebugChannelA         = 4u;
+static const uint kDebugChannelLuma      = 5u;
+
+// per-frame debug visualization state, matches GpuDebugView in src/core/types.hpp
+struct GpuDebugView
+{
+    uint mode;
+    uint flags;
+    float scale;
+    uint param;
+};
 
 // one mesh placement inside its model, model-relative
 struct GpuNode
@@ -326,7 +371,8 @@ struct GpuFrameRoot
     uint primitiveCount;
     uint nodeInstanceCount;
     uint drawRecordCount;
-    uint debugView; // kDebugView* mode in the low byte, kDebugViewFlag* above
+    uint pad0;
+    GpuDebugView debugView;
 };
 
 #endif
