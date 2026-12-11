@@ -20,5 +20,6 @@ set(CMAKE_OBJDUMP "${MSYS2_ROOT}/clang64/bin/llvm-objdump.exe")
 set(CMAKE_LINKER_TYPE LLD)
 set(CMAKE_MAKE_PROGRAM "${MSYS2_ROOT}/clang64/bin/ninja.exe")
 
-set(CMAKE_C_FLAGS "-target x86_64-w64-windows-gnu" CACHE STRING "" FORCE)
-set(CMAKE_CXX_FLAGS "-target x86_64-w64-windows-gnu" CACHE STRING "" FORCE)
+# *_INIT preserves user-supplied CMAKE_C/CXX_FLAGS while pinning the MinGW GNU target
+set(CMAKE_C_FLAGS_INIT "-target x86_64-w64-windows-gnu")
+set(CMAKE_CXX_FLAGS_INIT "-target x86_64-w64-windows-gnu")

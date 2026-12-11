@@ -63,6 +63,12 @@ if (ENGINE_USE_MIMALLOC)
     target_link_options(engine_build_config INTERFACE ${ENGINE_MI_WRAP_LINK_OPTIONS})
 endif ()
 
+# Single shared PCH compiled once and reused by every engine DLL and the executable
+add_library(engine_pch STATIC pch.cpp)
+set_target_properties(engine_pch PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(engine_pch PRIVATE engine_build_config ThirdParty::all)
+target_precompile_headers(engine_pch PRIVATE ${PCH_HEADER})
+
 add_subdirectory(util)
 add_subdirectory(core)
 add_subdirectory(render)
@@ -84,15 +90,16 @@ target_link_libraries(engine_runtime PRIVATE
         ${CMAKE_DL_LIBS}
 )
 
-target_precompile_headers(engine_runtime PRIVATE ${PCH_HEADER})
+target_precompile_headers(engine_runtime REUSE_FROM engine_pch)
 
 add_executable(engine main.cpp)
+set_target_properties(engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_definitions(engine PRIVATE ENGINE_LOG_DLL=\"app\")
 target_link_libraries(engine PRIVATE engine_runtime)
 if (ENGINE_USE_MIMALLOC)
     target_link_libraries(engine PRIVATE ThirdParty::mimalloc)
 endif ()
-target_precompile_headers(engine PRIVATE ${PCH_HEADER})
+target_precompile_headers(engine REUSE_FROM engine_pch)
 add_dependencies(engine Shaders)
 
 if (ENGINE_USE_MIMALLOC)

@@ -2,6 +2,7 @@
 
 #include "../Constants.h"
 #include "../core/types.hpp"
+#include "vk_device.hpp"
 #include "../util/debug.hpp"
 #include "../util/vk_tracy.hpp"
 #include "../util/vk_utils.hpp"

@@ -20,4 +20,4 @@ target_compile_definitions(engine_util PRIVATE ENGINE_LOG_DLL=\"util\")
 # the only module holding the single-header implementations (VMA, stb, tinygltf); auto-export serves the others
 target_link_libraries(engine_util PUBLIC engine_build_config ThirdParty::all
         PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,ThirdPartyImpl>")
-target_precompile_headers(engine_util PRIVATE ${PCH_HEADER})
+target_precompile_headers(engine_util REUSE_FROM engine_pch)

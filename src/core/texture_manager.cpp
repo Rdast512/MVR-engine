@@ -6,6 +6,8 @@
 #include <format>
 #include <limits>
 #include <stdexcept>
+#include "stb_image.h"
+#include "tiny_gltf_v3.h"
 
 TextureManager::TextureManager(Device& deviceWrapper, const VkAllocator& allocator, DescriptorManager &descriptorManager) :
     deviceWrapper(deviceWrapper), allocator(allocator), descriptorManager(descriptorManager),

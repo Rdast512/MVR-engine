@@ -4,6 +4,8 @@
 
 #include "types.hpp"
 
+struct HardwareCapabilities;
+
 class DescriptorManager
 {
     void createHeaps();
