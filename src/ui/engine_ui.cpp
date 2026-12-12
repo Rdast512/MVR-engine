@@ -181,9 +181,9 @@ namespace
 #endif
 
 EngineUi::EngineUi(SDL_Window* window, const Device& device, const SwapChain& swapChain, const Scene& scene,
-                   const AssetBuffers& assetBuffers, const TextureManager& textureManager, vk::Format depthFormat) :
+                   const AssetBuffers& assetBuffers, const TextureManager& textureManager) :
     window(window), device(device), swapChain(swapChain), scene(scene), assetBuffers(assetBuffers),
-    textureManager(textureManager), depthFormat(depthFormat)
+    textureManager(textureManager)
 {
 }
 
@@ -221,7 +221,7 @@ void EngineUi::init()
     initInfo.ImageCount = std::max<uint32_t>(imageCount, initInfo.MinImageCount);
     initInfo.UseDynamicRendering = true;
     colorFormat = static_cast<VkFormat>(swapChain.swapChainImageFormat);
-    imguiDepthFormat = static_cast<VkFormat>(depthFormat);
+    imguiDepthFormat = VK_FORMAT_UNDEFINED;
     pipelineRenderingInfo = VkPipelineRenderingCreateInfoKHR{};
     pipelineRenderingInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
     pipelineRenderingInfo.colorAttachmentCount = 1;
@@ -230,7 +230,7 @@ void EngineUi::init()
     pipelineRenderingInfo.stencilAttachmentFormat = VK_FORMAT_UNDEFINED;
     initInfo.PipelineInfoMain.RenderPass = VK_NULL_HANDLE;
     initInfo.PipelineInfoMain.Subpass = 0;
-    initInfo.PipelineInfoMain.MSAASamples = static_cast<VkSampleCountFlagBits>(device.msaaSamples);
+    initInfo.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
     initInfo.PipelineInfoMain.PipelineRenderingCreateInfo = pipelineRenderingInfo;
     if (!ImGui_ImplVulkan_Init(&initInfo)) {
         throw std::runtime_error("ImGui_ImplVulkan_Init failed");
@@ -654,6 +654,18 @@ void EngineUi::drawCullingPanel([[maybe_unused]] CullingSettings& cullingSetting
 
     ImGui::Checkbox("Freeze culling", &cullingSettings.freezeCulling);
     ImGui::SetItemTooltip("Freezes culling frustum/camera and pauses Hi-Z rebuilds so you can fly around and inspect");
+
+    int drawPath = cullingSettings.useDgc ? 1 : 0;
+    ImGui::TextUnformatted("Draw path:");
+    ImGui::SameLine();
+    if (ImGui::RadioButton("IndirectCount", &drawPath, 0)) {
+        cullingSettings.useDgc = false;
+    }
+    ImGui::SameLine();
+    if (ImGui::RadioButton("DGC", &drawPath, 1)) {
+        cullingSettings.useDgc = true;
+    }
+    ImGui::SetItemTooltip("Switches between IndirectCount2EXT and VK_EXT_device_generated_commands at frame boundary");
 
     ImGui::Checkbox("Frustum", &cullingSettings.enableFrustum);
     ImGui::SameLine();

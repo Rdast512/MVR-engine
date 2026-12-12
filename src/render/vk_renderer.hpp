@@ -35,6 +35,8 @@ public:
     [[nodiscard]] vk::Format getDepthFormat() const noexcept { return depthFormat; }
     [[nodiscard]] uint32_t getLastSwapchainImageIndex() const noexcept { return lastSwapchainImageIndex; }
     [[nodiscard]] const HiZPyramid& getHiZPyramid() const noexcept { return hizPyramid; }
+    [[nodiscard]] uint32_t visBufferSampledHeapIndex() const noexcept { return visBuffer.sampledHeapIndex; }
+    [[nodiscard]] uint32_t depthSampledHeapIndex() const noexcept { return depthAttachment.sampledHeapIndex; }
     [[nodiscard]] CullingSettings& cullingSettings() noexcept { return gpuCulling.settings; }
     [[nodiscard]] const CullingStats& cullingStats() const noexcept { return gpuCulling.stats(); }
     // one-shot copy of the next frame's resolved swapchain image into dstBuffer before present
@@ -53,6 +55,7 @@ private:
         VmaAllocation memory = nullptr;
         vk::raii::ImageView view = nullptr;
         uint32_t sampledHeapIndex = kNoneIndex;
+        uint32_t storageHeapIndex = kNoneIndex;
     };
 
     struct AttachmentDesc
@@ -67,7 +70,7 @@ private:
     };
 
     void recordCommandBuffer(uint32_t imageIndex);
-    void createColorResources();
+    void createVisResources();
     void createDepthResources();
     void createAttachment(AttachmentImage& target, const AttachmentDesc& desc);
     void destroyAttachment(AttachmentImage& target);
@@ -94,6 +97,6 @@ private:
     uint32_t lastSwapchainImageIndex = 0;
     vk::Buffer pendingSwapchainCopyBuffer{};
     vk::Format depthFormat = vk::Format::eUndefined;
-    AttachmentImage colorAttachment;
+    AttachmentImage visBuffer;
     AttachmentImage depthAttachment;
 };

@@ -30,8 +30,6 @@ public:
     void ensureInstanceCapacity(uint32_t entityCount);
     // entity-major node-instance rows; grows the per-frame buffers (GPU idle)
     void rebuildNodeInstanceLayout();
-    // count rows of this frame slot's draw-record buffer, grown if needed (the slot must not be in flight)
-    [[nodiscard]] GpuDrawRecord* mapDrawRecords(uint32_t frameSlot, uint32_t count);
     // debugView: DebugViewSettings::packGpu() of the frame being recorded
     void updateFrame(uint32_t frameSlot, const GpuDebugView& debugView, vk::DeviceAddress visibleMeshletsAddress = 0);
 
@@ -73,8 +71,5 @@ private:
     std::array<vk::DeviceAddress, MAX_FRAMES_IN_FLIGHT> nodeInstanceAddresses{};
     uint32_t nodeInstanceCapacity = 0;
     uint64_t layoutVersion = 0;
-    std::array<HostBuffer, MAX_FRAMES_IN_FLIGHT> drawRecordBuffers;
-    std::array<uint32_t, MAX_FRAMES_IN_FLIGHT> drawRecordCapacity{};
-    std::array<uint32_t, MAX_FRAMES_IN_FLIGHT> drawRecordCount{};
     std::array<HostBuffer, MAX_FRAMES_IN_FLIGHT> frameRoots;
 };

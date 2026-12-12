@@ -4,7 +4,6 @@
 #include "../util/debug.hpp"
 
 #include <array>
-#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -25,61 +24,28 @@ namespace
         file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
         return buffer;
     }
-
-    // ENGINE_DGC unset or 0 -> plain indirect (default); 1 -> DGC
-    [[nodiscard]] bool isDgcRequested()
-    {
-        const char* text = std::getenv("ENGINE_DGC");
-        if (text == nullptr || *text == '\0') {
-            return false;
-        }
-        const std::string_view value(text);
-        if (value != "0" && value != "1") {
-            logError(std::format("ENGINE_DGC='{}' is unknown (0 or 1); DGC stays off", value), "ShaderObjects");
-        }
-        return value == "1";
-    }
 } // namespace
 
-ShaderObjects::ShaderObjects(const vk::raii::Device& device, vk::SampleCountFlagBits msaaSamples) :
-    device(device), msaaSamples(msaaSamples), isDgcEnabled(isDgcRequested())
+ShaderObjects::ShaderObjects(const vk::raii::Device& device) : device(device) {}
+
+void ShaderObjects::init()
 {
-    logInfo(isDgcEnabled ? "Command path: DGC (ENGINE_DGC=1)" : "Command path: plain indirect", "ShaderObjects");
-}
-
-void ShaderObjects::init() { createMeshShaders(); }
-
-void ShaderObjects::createMeshShaders()
-{
-    meshShaders[std::to_underlying(RasterVariant::Lit)] = createMeshShaderPair({
-        .meshFile = "mesh_raster.spv",
-        .fragmentFile = "mesh_fragment.spv",
-        .meshEntry = isDgcEnabled ? "meshMain" : "meshIndirectMain",
-        .fragmentEntry = "fragMain",
-        .debugName = "MeshRaster",
+    visIndirectShaders = createMeshShaderPair({
+        .meshFile = "vis_raster.spv",
+        .fragmentFile = "vis_raster.spv",
+        .meshEntry = "visMeshIndirectMain",
+        .fragmentEntry = "visFragMain",
+        .debugName = "VisRasterIndirect",
     });
-    meshShaders[std::to_underlying(RasterVariant::GeometryDebug)] = createMeshShaderPair({
-        .meshFile = "mesh_debug.spv",
-        .fragmentFile = "mesh_debug.spv",
-        .meshEntry = isDgcEnabled ? "meshDebugMain" : "meshDebugIndirectMain",
-        .fragmentEntry = "fragDebugMain",
-        .debugName = "MeshDebug",
+    visDgcShaders = createMeshShaderPair({
+        .meshFile = "vis_raster.spv",
+        .fragmentFile = "vis_raster.spv",
+        .meshEntry = "visMeshDgcMain",
+        .fragmentEntry = "visFragMain",
+        .debugName = "VisRasterDgc",
     });
-
-    culledMeshShaders[std::to_underlying(RasterVariant::Lit)] = createMeshShaderPair({
-        .meshFile = "mesh_culled.spv",
-        .fragmentFile = "mesh_culled.spv",
-        .meshEntry = "meshCulledMain",
-        .fragmentEntry = "fragCulledMain",
-        .debugName = "MeshCulledRaster",
-    });
-    culledMeshShaders[std::to_underlying(RasterVariant::GeometryDebug)] = createMeshShaderPair({
-        .meshFile = "mesh_culled.spv",
-        .fragmentFile = "mesh_culled.spv",
-        .meshEntry = "meshDebugCulledMain",
-        .fragmentEntry = "fragDebugCulledMain",
-        .debugName = "MeshCulledDebug",
-    });
+    visPreviewShaders =
+        createFullscreenShaderPair("vis_preview.spv", "visPreviewVertMain", "visPreviewFragMain", "VisPreview");
 }
 
 ShaderObjects::MeshShaderPair ShaderObjects::createMeshShaderPair(const MeshShaderSource& source) const
@@ -123,18 +89,9 @@ ShaderObjects::MeshShaderPair ShaderObjects::createMeshShaderPair(const MeshShad
     return result;
 }
 
-void ShaderObjects::bindMeshState(const vk::raii::CommandBuffer& cmd, RasterVariant variant) const
+void ShaderObjects::bindVisRasterState(const vk::raii::CommandBuffer& cmd, bool useDgc) const
 {
-    bindMeshPairState(cmd, pair(variant));
-}
-
-void ShaderObjects::bindCulledMeshState(const vk::raii::CommandBuffer& cmd, RasterVariant variant) const
-{
-    bindMeshPairState(cmd, culledPair(variant));
-}
-
-void ShaderObjects::bindMeshPairState(const vk::raii::CommandBuffer& cmd, const MeshShaderPair& shaderPair) const
-{
+    const MeshShaderPair& shaderPair = useDgc ? visDgcShaders : visIndirectShaders;
     // with meshShader/taskShader enabled every supported graphics stage must be bound explicitly
     constexpr std::array stages = {
         vk::ShaderStageFlagBits::eVertex,
@@ -145,17 +102,17 @@ void ShaderObjects::bindMeshPairState(const vk::raii::CommandBuffer& cmd, const 
     const std::array<vk::ShaderEXT, stages.size()> shaders = {nullptr, nullptr, *shaderPair.mesh, *shaderPair.fragment};
     cmd.bindShadersEXT(stages, shaders);
 
-    // rasterization
+    // rasterization: double-sided triangles are flipped in mesh shader so eBack handles everything
     cmd.setRasterizerDiscardEnable(vk::False);
     cmd.setPolygonModeEXT(vk::PolygonMode::eFill);
     cmd.setCullMode(vk::CullModeFlagBits::eBack);
     cmd.setFrontFace(vk::FrontFace::eCounterClockwise);
     cmd.setDepthBiasEnable(vk::False);
 
-    // multisample
+    // single-sample visibility buffer (zero MSAA)
     constexpr vk::SampleMask allSamples = ~0u;
-    cmd.setRasterizationSamplesEXT(msaaSamples);
-    cmd.setSampleMaskEXT(msaaSamples, allSamples);
+    cmd.setRasterizationSamplesEXT(vk::SampleCountFlagBits::e1);
+    cmd.setSampleMaskEXT(vk::SampleCountFlagBits::e1, allSamples);
     cmd.setAlphaToCoverageEnableEXT(vk::False);
 
     // depth / stencil (reverse-Z: closer fragments have greater depth)
@@ -164,11 +121,9 @@ void ShaderObjects::bindMeshPairState(const vk::raii::CommandBuffer& cmd, const 
     cmd.setDepthCompareOp(vk::CompareOp::eGreater);
     cmd.setStencilTestEnable(vk::False);
 
-    // color attachment 0
+    // R32_UINT visibility attachment 0: single channel, no blending
     cmd.setColorBlendEnableEXT(0, vk::False);
-    cmd.setColorWriteMaskEXT(0,
-                             vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                                 vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA);
+    cmd.setColorWriteMaskEXT(0, vk::ColorComponentFlags{vk::ColorComponentFlagBits::eR});
 }
 
 vk::raii::ShaderEXT ShaderObjects::createComputeShader(std::string_view spvFile, const char* entry,

@@ -35,7 +35,7 @@ public:
     };
 
     EngineUi(SDL_Window* window, const Device& device, const SwapChain& swapChain, const Scene& scene,
-             const AssetBuffers& assetBuffers, const TextureManager& textureManager, vk::Format depthFormat);
+             const AssetBuffers& assetBuffers, const TextureManager& textureManager);
     ~EngineUi();
 
     EngineUi(const EngineUi&) = delete;
@@ -79,7 +79,6 @@ private:
     const Scene& scene;
     const AssetBuffers& assetBuffers;
     const TextureManager& textureManager;
-    vk::Format depthFormat = vk::Format::eUndefined;
 
     vk::raii::DescriptorPool descriptorPool = nullptr;
     VkFormat colorFormat = VK_FORMAT_UNDEFINED;

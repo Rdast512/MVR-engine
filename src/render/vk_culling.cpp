@@ -121,6 +121,8 @@ void GpuCulling::destroyBuffers() noexcept
         destroyGpuBuffer(allocator.allocator, slot.phase2GroupRejects);
         destroyGpuBuffer(allocator.allocator, slot.visibleMeshlets);
         destroyGpuBuffer(allocator.allocator, slot.dispatchArgs);
+        destroyGpuBuffer(allocator.allocator, slot.drawPhaseBuffers[0]);
+        destroyGpuBuffer(allocator.allocator, slot.drawPhaseBuffers[1]);
         destroyHostBuffer(allocator.allocator, slot.params, nullptr);
         destroyCounterReadback(allocator.allocator, slot.counterReadback);
         slot.hasSubmitted = false;
@@ -136,9 +138,13 @@ void GpuCulling::init(const ShaderObjects& shaderObjects)
     settings.enableNormalCone = readEnvBool("ENGINE_CULL_CONE", true);
     settings.enableSubPixel = readEnvBool("ENGINE_CULL_SUBPIXEL", true);
     settings.freezeCulling = readEnvBool("ENGINE_FREEZE_CULLING", false);
+    settings.useDgc = readEnvBool("ENGINE_DGC", false);
     wasOcclusionEnabled = settings.enableOcclusion;
 
     maxMeshWorkgroupsX = std::max(device.capabilities.meshShader.maxMeshWorkGroupCount[0], 1u);
+    if (device.capabilities.meshShader.maxMeshWorkGroupTotalCount != 0u) {
+        maxMeshWorkgroupsX = std::min(maxMeshWorkgroupsX, device.capabilities.meshShader.maxMeshWorkGroupTotalCount);
+    }
     subPixelBits = device.physicalDevice.getProperties().limits.subPixelPrecisionBits;
 
     sceneUpdateShader = shaderObjects.createComputeShader("scene_update.spv", "sceneUpdateMain", "SceneUpdate");
@@ -146,13 +152,15 @@ void GpuCulling::init(const ShaderObjects& shaderObjects)
     prepP1GroupShader =
         shaderObjects.createComputeShader("cull_instances.spv", "preparePhase1GroupDispatchMain", "PrepP1Group");
     cullGroupsP1Shader = shaderObjects.createComputeShader("cull_groups.spv", "cullGroupsPhase1Main", "CullGroupsP1");
-    prepP1DrawShader = shaderObjects.createComputeShader("cull_groups.spv", "preparePhase1DrawMain", "PrepP1Draw");
+    buildP1DrawsShader =
+        shaderObjects.createComputeShader("cull_build_draws.spv", "buildPhase1DrawsMain", "BuildP1Draws");
     cullInstP2Shader = shaderObjects.createComputeShader("cull_instances.spv", "cullInstancesPhase2Main", "CullInstP2");
     prepP2GroupShader =
         shaderObjects.createComputeShader("cull_instances.spv", "preparePhase2GroupDispatchMain", "PrepP2Group");
     cullClustersP2Shader =
         shaderObjects.createComputeShader("cull_clusters.spv", "cullClustersPhase2Main", "CullClustersP2");
-    prepP2DrawShader = shaderObjects.createComputeShader("cull_clusters.spv", "preparePhase2DrawMain", "PrepP2Draw");
+    buildP2DrawsShader =
+        shaderObjects.createComputeShader("cull_build_draws.spv", "buildPhase2DrawsMain", "BuildP2Draws");
 
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
         FrameSlotResources& slot = slots[i];
@@ -172,16 +180,23 @@ void GpuCulling::init(const ShaderObjects& shaderObjects)
             createGpuBuffer(sizeof(GpuCullDispatchArgs), BufferMemoryMode::DeviceOnly, allocator.allocator,
                             device.vkdevice, device.queueFamilyIndices, std::format("CullDispatchArgs_{}", i), nullptr,
                             vk::BufferUsageFlagBits2::eIndirectBuffer);
+        for (uint32_t phase = 0; phase < 2u; ++phase) {
+            slot.drawPhaseBuffers[phase] =
+                createGpuBuffer(sizeof(GpuDrawPhaseBuffer), BufferMemoryMode::DeviceOnly, allocator.allocator,
+                                device.vkdevice, device.queueFamilyIndices, std::format("CullDrawPhase{}_{}", phase, i),
+                                nullptr, vk::BufferUsageFlagBits2::eIndirectBuffer);
+        }
         slot.params = createHostBuffer(sizeof(GpuCullParams), allocator.allocator, device.vkdevice,
                                        device.queueFamilyIndices, std::format("CullParams_{}", i), nullptr);
         slot.counterReadback = createCounterReadback(sizeof(GpuCullCounters), allocator.allocator, device.vkdevice,
                                                      device.queueFamilyIndices, std::format("CullCounters_{}", i));
     }
 
-    logInfo(std::format("GPU culling ready (maxMeshGroupsX={}, subPixelBits={}, frustum={}, occlusion={}, cone={}, "
-                        "subPixel={}, freeze={})",
-                        maxMeshWorkgroupsX, subPixelBits, settings.enableFrustum, settings.enableOcclusion,
-                        settings.enableNormalCone, settings.enableSubPixel, settings.freezeCulling),
+    logInfo(std::format("GPU culling ready (drawPath={}, maxMeshGroupsX={}, subPixelBits={}, frustum={}, occlusion={}, "
+                        "cone={}, subPixel={}, freeze={})",
+                        settings.useDgc ? "DGC" : "IndirectCount", maxMeshWorkgroupsX, subPixelBits,
+                        settings.enableFrustum, settings.enableOcclusion, settings.enableNormalCone,
+                        settings.enableSubPixel, settings.freezeCulling),
             "GpuCulling");
 }
 
@@ -281,6 +296,8 @@ void GpuCulling::beginFrame(uint32_t frameSlot, const Camera& camera, const Fram
     const bool useHistory = settings.enableOcclusion && historyValid && hizPyramid.isValid();
     frameWillRunPhase2 = useHistory;
     frameWillRebuildHiZ = !settings.freezeCulling || !freezePyramidReady;
+    // latch draw path at frame boundary so Phase 1 and Phase 2 always match
+    frameUsesDgc = settings.useDgc;
     if (settings.freezeCulling && frameWillRebuildHiZ) {
         // this frame's Hi-Z build populates the frozen pyramid for subsequent frames
         freezePyramidReady = true;
@@ -324,6 +341,8 @@ void GpuCulling::beginFrame(uint32_t frameSlot, const Camera& camera, const Fram
         .visibleMeshlets = slot.visibleMeshlets.address,
         .counters = slot.counterReadback.address,
         .dispatchArgs = slot.dispatchArgs.address,
+        .phase1Draws = slot.drawPhaseBuffers[0].address,
+        .phase2Draws = slot.drawPhaseBuffers[1].address,
         .hizHeapIndex = hizPyramid.sampledHeapIndex(),
         .hizSamplerIndex = hizPyramid.minSamplerHeapIndex(),
         .hizMipCount = hizPyramid.mipCount(),
@@ -378,17 +397,59 @@ void GpuCulling::recordPhase1(const vk::raii::CommandBuffer& cmd, uint32_t frame
     FrameSlotResources& slot = slots[frameSlot];
     const CullPushData push{.cullParams = slot.params.address};
 
-    // zero counters and indirect dispatch args via VK_KHR_device_address_commands
+    // zero counters, indirect dispatch args, and draw phase counts via VK_KHR_device_address_commands
     recordCounterReset(cmd, slot.counterReadback);
     cmd.fillMemoryKHR(
         vk::DeviceAddressRangeKHR{.address = slot.dispatchArgs.address, .size = sizeof(GpuCullDispatchArgs)},
         vk::AddressCommandFlagBitsKHR::eStorageBufferUsage, 0u);
-    bufferBarrier(cmd, *slot.dispatchArgs.buffer, vk::PipelineStageFlagBits2::eClear,
-                  vk::AccessFlagBits2::eTransferWrite,
-                  vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eDrawIndirect |
-                      vk::PipelineStageFlagBits2::eMeshShaderEXT,
-                  vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite |
-                      vk::AccessFlagBits2::eIndirectCommandRead);
+    cmd.fillMemoryKHR(vk::DeviceAddressRangeKHR{.address = slot.drawPhaseBuffers[0].address, .size = 16u},
+                      vk::AddressCommandFlagBitsKHR::eStorageBufferUsage, 0u);
+    cmd.fillMemoryKHR(vk::DeviceAddressRangeKHR{.address = slot.drawPhaseBuffers[1].address, .size = 16u},
+                      vk::AddressCommandFlagBitsKHR::eStorageBufferUsage, 0u);
+    {
+        const std::array<vk::BufferMemoryBarrier2, 3> clearBarriers = {
+            vk::BufferMemoryBarrier2{
+                .srcStageMask = vk::PipelineStageFlagBits2::eClear,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eDrawIndirect |
+                    vk::PipelineStageFlagBits2::eMeshShaderEXT,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite |
+                    vk::AccessFlagBits2::eIndirectCommandRead,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = *slot.dispatchArgs.buffer,
+                .offset = 0,
+                .size = vk::WholeSize},
+            vk::BufferMemoryBarrier2{
+                .srcStageMask = vk::PipelineStageFlagBits2::eClear,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eDrawIndirect |
+                    vk::PipelineStageFlagBits2::eCommandPreprocessEXT,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite |
+                    vk::AccessFlagBits2::eIndirectCommandRead | vk::AccessFlagBits2::eCommandPreprocessReadEXT,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = *slot.drawPhaseBuffers[0].buffer,
+                .offset = 0,
+                .size = vk::WholeSize},
+            vk::BufferMemoryBarrier2{
+                .srcStageMask = vk::PipelineStageFlagBits2::eClear,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eDrawIndirect |
+                    vk::PipelineStageFlagBits2::eCommandPreprocessEXT,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite |
+                    vk::AccessFlagBits2::eIndirectCommandRead | vk::AccessFlagBits2::eCommandPreprocessReadEXT,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = *slot.drawPhaseBuffers[1].buffer,
+                .offset = 0,
+                .size = vk::WholeSize},
+        };
+        cmd.pipelineBarrier2(vk::DependencyInfo{
+            .bufferMemoryBarrierCount = static_cast<uint32_t>(clearBarriers.size()),
+            .pBufferMemoryBarriers = clearBarriers.data(),
+        });
+    }
 
     if (frameData.nodeInstanceCount == 0u) {
         return;
@@ -498,17 +559,42 @@ void GpuCulling::recordPhase1(const vk::raii::CommandBuffer& cmd, uint32_t frame
         });
     }
 
-    // 4. Prepare Phase 1 indirect mesh draw args + phase2VisibleOffset
-    cmd.bindShadersEXT(vk::ShaderStageFlagBits::eCompute, *prepP1DrawShader);
+    // 4. Build Phase 1 IndirectCount + DGC draw buffers and set phase2VisibleOffset
+    cmd.bindShadersEXT(vk::ShaderStageFlagBits::eCompute, *buildP1DrawsShader);
     cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &push, .size = sizeof(push)}});
     cmd.dispatch(1u, 1u, 1u);
 
-    bufferBarrier(cmd, *slot.dispatchArgs.buffer, vk::PipelineStageFlagBits2::eComputeShader,
-                  vk::AccessFlagBits2::eShaderStorageWrite,
-                  vk::PipelineStageFlagBits2::eDrawIndirect | vk::PipelineStageFlagBits2::eMeshShaderEXT |
-                      vk::PipelineStageFlagBits2::eComputeShader,
-                  vk::AccessFlagBits2::eIndirectCommandRead | vk::AccessFlagBits2::eShaderStorageRead |
-                      vk::AccessFlagBits2::eShaderStorageWrite);
+    {
+        const std::array<vk::BufferMemoryBarrier2, 2> drawBarriers = {
+            vk::BufferMemoryBarrier2{
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect | vk::PipelineStageFlagBits2::eMeshShaderEXT |
+                    vk::PipelineStageFlagBits2::eComputeShader,
+                .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead | vk::AccessFlagBits2::eShaderStorageRead |
+                    vk::AccessFlagBits2::eShaderStorageWrite,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = *slot.dispatchArgs.buffer,
+                .offset = 0,
+                .size = vk::WholeSize},
+            vk::BufferMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                                     .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                                     .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
+                                         vk::PipelineStageFlagBits2::eCommandPreprocessEXT,
+                                     .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
+                                         vk::AccessFlagBits2::eCommandPreprocessReadEXT,
+                                     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                     .buffer = *slot.drawPhaseBuffers[0].buffer,
+                                     .offset = 0,
+                                     .size = vk::WholeSize},
+        };
+        cmd.pipelineBarrier2(vk::DependencyInfo{
+            .bufferMemoryBarrierCount = static_cast<uint32_t>(drawBarriers.size()),
+            .pBufferMemoryBarriers = drawBarriers.data(),
+        });
+    }
 }
 
 void GpuCulling::recordPhase2(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot, const FrameData& frameData) const
@@ -606,15 +692,40 @@ void GpuCulling::recordPhase2(const vk::raii::CommandBuffer& cmd, uint32_t frame
         });
     }
 
-    // 4. Prepare Phase 2 indirect mesh draw args
-    cmd.bindShadersEXT(vk::ShaderStageFlagBits::eCompute, *prepP2DrawShader);
+    // 4. Build Phase 2 IndirectCount + DGC draw buffers
+    cmd.bindShadersEXT(vk::ShaderStageFlagBits::eCompute, *buildP2DrawsShader);
     cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &push, .size = sizeof(push)}});
     cmd.dispatch(1u, 1u, 1u);
 
-    bufferBarrier(cmd, *slot.dispatchArgs.buffer, vk::PipelineStageFlagBits2::eComputeShader,
-                  vk::AccessFlagBits2::eShaderStorageWrite,
-                  vk::PipelineStageFlagBits2::eDrawIndirect | vk::PipelineStageFlagBits2::eMeshShaderEXT,
-                  vk::AccessFlagBits2::eIndirectCommandRead | vk::AccessFlagBits2::eShaderStorageRead);
+    {
+        const std::array<vk::BufferMemoryBarrier2, 2> drawBarriers = {
+            vk::BufferMemoryBarrier2{
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect | vk::PipelineStageFlagBits2::eMeshShaderEXT,
+                .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead | vk::AccessFlagBits2::eShaderStorageRead,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = *slot.dispatchArgs.buffer,
+                .offset = 0,
+                .size = vk::WholeSize},
+            vk::BufferMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                                     .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                                     .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
+                                         vk::PipelineStageFlagBits2::eCommandPreprocessEXT,
+                                     .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
+                                         vk::AccessFlagBits2::eCommandPreprocessReadEXT,
+                                     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                     .buffer = *slot.drawPhaseBuffers[1].buffer,
+                                     .offset = 0,
+                                     .size = vk::WholeSize},
+        };
+        cmd.pipelineBarrier2(vk::DependencyInfo{
+            .bufferMemoryBarrierCount = static_cast<uint32_t>(drawBarriers.size()),
+            .pBufferMemoryBarriers = drawBarriers.data(),
+        });
+    }
 }
 
 void GpuCulling::recordReadback(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot)

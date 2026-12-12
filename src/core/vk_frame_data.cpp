@@ -10,7 +10,6 @@ namespace
     constexpr const char* kInstanceUboTracyName = "GPU/InstanceUBO";
     constexpr const char* kNodeInstanceTracyName = "GPU/NodeInstances";
     constexpr const char* kNodeInstanceLinksTracyName = "GPU/NodeInstanceLinks";
-    constexpr const char* kDrawRecordTracyName = "GPU/DrawRecords";
 } // namespace
 
 FrameData::FrameData(const Device& device, const VkAllocator& allocator, const AssetBuffers& assetBuffers,
@@ -27,7 +26,6 @@ FrameData::~FrameData()
     destroyHostBuffer(allocator.allocator, nodeInstanceLinks, kNodeInstanceLinksTracyName);
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
         destroyHostBuffer(allocator.allocator, frameRoots[i], nullptr);
-        destroyHostBuffer(allocator.allocator, drawRecordBuffers[i], kDrawRecordTracyName);
     }
 }
 
@@ -134,20 +132,6 @@ void FrameData::rebuildNodeInstanceLayout()
     }
 }
 
-GpuDrawRecord* FrameData::mapDrawRecords(uint32_t frameSlot, uint32_t count)
-{
-    if (count > drawRecordCapacity[frameSlot] || drawRecordBuffers[frameSlot].memory == nullptr) {
-        // only this slot is replaced; its previous frame finished before recording started
-        drawRecordCapacity[frameSlot] = std::max({count, drawRecordCapacity[frameSlot] * 2, 64u});
-        destroyHostBuffer(allocator.allocator, drawRecordBuffers[frameSlot], kDrawRecordTracyName);
-        drawRecordBuffers[frameSlot] = createHostBuffer(
-            sizeof(GpuDrawRecord) * static_cast<vk::DeviceSize>(drawRecordCapacity[frameSlot]), allocator.allocator,
-            device.vkdevice, device.queueFamilyIndices, std::format("DrawRecords_{}", frameSlot), kDrawRecordTracyName);
-    }
-    drawRecordCount[frameSlot] = count;
-    return static_cast<GpuDrawRecord*>(drawRecordBuffers[frameSlot].mapped);
-}
-
 void FrameData::writeFrameRoot(uint32_t frameSlot, const GpuDebugView& debugView,
                                vk::DeviceAddress visibleMeshletsAddress)
 {
@@ -161,13 +145,13 @@ void FrameData::writeFrameRoot(uint32_t frameSlot, const GpuDebugView& debugView
         .lights = assetBuffers.asset(AssetBuffer::Lights).address,
         .tlas = 0,
         .nodeInstances = nodeInstanceAddresses[frameSlot],
-        .drawRecords = drawRecordBuffers[frameSlot].address,
+        .drawRecords = 0,
         .visibleMeshlets = visibleMeshletsAddress,
         .lightCount = lightStore.uploadedCount(),
         .instanceCount = objectStorage.size(),
         .primitiveCount = assetBuffers.uploadedCount(AssetBuffer::Primitives),
         .nodeInstanceCount = nodeInstanceCount,
-        .drawRecordCount = drawRecordCount[frameSlot],
+        .drawRecordCount = 0,
         .pad0 = 0,
         .debugView = debugView,
     };

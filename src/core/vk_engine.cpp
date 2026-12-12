@@ -162,7 +162,7 @@ void Engine::initialize()
                            tracySetupCommandBuffers.front(), "Graphics Queue");
     }
 
-    shaderObjects = std::make_unique<ShaderObjects>(device->vkdevice, device->msaaSamples);
+    shaderObjects = std::make_unique<ShaderObjects>(device->vkdevice);
     shaderObjects->init();
 
     constexpr bool kImGuiEnabled = (ENGINE_ENABLE_IMGUI != 0);
@@ -171,8 +171,7 @@ void Engine::initialize()
                                    *descriptorManager, *shaderObjects, *camera, tracyContext.get(), kImGuiEnabled);
     renderer->rebuildSwapchainResources();
 
-    ui = std::make_unique<EngineUi>(window, *device, *swapChain, *scene, *assetBuffers, *textureManager,
-                                    renderer->getDepthFormat());
+    ui = std::make_unique<EngineUi>(window, *device, *swapChain, *scene, *assetBuffers, *textureManager);
     ui->init();
 
 #if ENGINE_BUILD_CHECKS

@@ -226,18 +226,3 @@ void cullGroupsPhase1Main(uint3 wgId : SV_GroupID, uint3 lid : SV_GroupThreadID)
         if (nSubPx > 0u)   { InterlockedAdd(counters->culledClustersSubPixel, nSubPx); }
     }
 }
-
-[shader("compute")]
-[numthreads(1, 1, 1)]
-void preparePhase1DrawMain()
-{
-    const GpuCullParams params = bdaPtr<GpuCullParams>(push.cullParams)[0];
-    const GpuCullCounters counters = bdaPtr<GpuCullCounters>(params.counters)[0];
-    GpuCullDispatchArgs* args = bdaPtr<GpuCullDispatchArgs>(params.dispatchArgs);
-
-    const uint visCount = min(counters.phase1Visible, min(params.maxVisibleMeshlets, params.maxMeshWorkgroupsX));
-    args->phase1DrawX = visCount;
-    args->phase1DrawY = 1u;
-    args->phase1DrawZ = 1u;
-    args->phase2VisibleOffset = visCount;
-}

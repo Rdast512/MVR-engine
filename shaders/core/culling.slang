@@ -11,8 +11,48 @@ static const uint kCullFlagNormalCone   = 1u << 2;
 static const uint kCullFlagSubPixel     = 1u << 3;
 static const uint kCullFlagHistoryValid = 1u << 4;
 
+static const uint kMaxDrawChunks = 64u;
+
 static const float kCullEpsilon    = 1.2e-7;
 static const float kCullDepthNudge = 2.0 / float(1u << 24u);
+
+// Matches VisRasterPushData in src/render/push_data.hpp (24 B).
+struct VisRasterPushData
+{
+    uint64_t frameRoot;
+    uint64_t dispatchArgs; // IndirectCount: GpuCullDispatchArgs BDA; DGC: 0
+    uint param0;           // IndirectCount: phase (0/1); DGC: visibleOffset
+    uint param1;           // IndirectCount: chunkStride; DGC: meshletCount
+};
+
+// Matches VkDrawMeshTasksIndirectCommandEXT (12 B).
+struct GpuDrawMeshTasksCommand
+{
+    uint groupCountX;
+    uint groupCountY;
+    uint groupCountZ;
+};
+
+// Matches VisDgcSequence in src/render/push_data.hpp (48 B, 16-byte aligned).
+struct VisDgcSequence
+{
+    VisRasterPushData pushData;
+    GpuDrawMeshTasksCommand draw;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+// Matches GpuDrawPhaseBuffer in src/render/push_data.hpp (3856 B).
+struct GpuDrawPhaseBuffer
+{
+    uint indirectCount;
+    uint dgcSequenceCount;
+    uint pad0;
+    uint pad1;
+    GpuDrawMeshTasksCommand indirectCommands[kMaxDrawChunks];
+    VisDgcSequence dgcSequences[kMaxDrawChunks];
+};
 
 // Matches GpuCullCounters in src/render/vk_culling.hpp (64 B).
 struct GpuCullCounters
@@ -56,7 +96,7 @@ struct GpuCullDispatchArgs
     uint phase2VisibleOffset;
 };
 
-// Matches GpuCullParams in src/render/vk_culling.hpp (256 B).
+// Matches GpuCullParams in src/render/vk_culling.hpp (272 B).
 struct GpuCullParams
 {
     float4x4 cullViewProj;
@@ -70,6 +110,8 @@ struct GpuCullParams
     uint64_t visibleMeshlets;
     uint64_t counters;
     uint64_t dispatchArgs;
+    uint64_t phase1Draws;
+    uint64_t phase2Draws;
     uint hizHeapIndex;
     uint hizSamplerIndex;
     uint hizMipCount;

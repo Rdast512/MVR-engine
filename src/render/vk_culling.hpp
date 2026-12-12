@@ -8,6 +8,7 @@
 #include "../core/vk_frame_data.hpp"
 #include "../scene/vk_camera.hpp"
 #include "../util/vk_utils.hpp"
+#include "push_data.hpp"
 #include "vk_hiz.hpp"
 #include "vk_shader_objects.hpp"
 
@@ -66,7 +67,7 @@ static_assert(offsetof(GpuCullDispatchArgs, phase2GroupX) == 36);
 static_assert(offsetof(GpuCullDispatchArgs, phase2DrawX) == 48);
 static_assert(offsetof(GpuCullDispatchArgs, phase2VisibleOffset) == 60);
 
-// Matches GpuCullParams in shaders/core/culling.slang (256 B).
+// Matches GpuCullParams in shaders/core/culling.slang (272 B).
 struct alignas(16) GpuCullParams
 {
     glm::mat4 cullViewProj{1.0f};
@@ -80,6 +81,8 @@ struct alignas(16) GpuCullParams
     vk::DeviceAddress visibleMeshlets = 0;
     vk::DeviceAddress counters = 0;
     vk::DeviceAddress dispatchArgs = 0;
+    vk::DeviceAddress phase1Draws = 0;
+    vk::DeviceAddress phase2Draws = 0;
     uint32_t hizHeapIndex = kNoneIndex;
     uint32_t hizSamplerIndex = kNoneIndex;
     uint32_t hizMipCount = 0;
@@ -91,10 +94,12 @@ struct alignas(16) GpuCullParams
     uint32_t maxMeshWorkgroupsX = 0;
     uint32_t subPixelBits = 8;
 };
-static_assert(sizeof(GpuCullParams) == 256);
+static_assert(sizeof(GpuCullParams) == 272);
 static_assert(offsetof(GpuCullParams, frameRoot) == 160);
-static_assert(offsetof(GpuCullParams, hizHeapIndex) == 216);
-static_assert(offsetof(GpuCullParams, subPixelBits) == 252);
+static_assert(offsetof(GpuCullParams, phase1Draws) == 216);
+static_assert(offsetof(GpuCullParams, phase2Draws) == 224);
+static_assert(offsetof(GpuCullParams, hizHeapIndex) == 232);
+static_assert(offsetof(GpuCullParams, subPixelBits) == 268);
 
 struct CullingSettings
 {
@@ -103,6 +108,8 @@ struct CullingSettings
     bool enableNormalCone = true;
     bool enableSubPixel = true;
     bool freezeCulling = false;
+    // false = vkCmdDrawMeshTasksIndirectCount2EXT, true = VK_EXT_device_generated_commands
+    bool useDgc = false;
 };
 
 struct CullingStats
@@ -156,10 +163,6 @@ public:
     // Copies GPU counters to frameSlot's host-cached readback buffer.
     void recordReadback(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot);
 
-    [[nodiscard]] vk::Buffer dispatchArgsBuffer(uint32_t frameSlot) const noexcept
-    {
-        return *slots[frameSlot].dispatchArgs.buffer;
-    }
     [[nodiscard]] vk::DeviceAddress dispatchArgsAddress(uint32_t frameSlot) const noexcept
     {
         return slots[frameSlot].dispatchArgs.address;
@@ -168,9 +171,30 @@ public:
     {
         return slots[frameSlot].visibleMeshlets.address;
     }
+    [[nodiscard]] vk::DeviceAddress drawIndirectCommandsAddress(uint32_t frameSlot, uint32_t phase) const noexcept
+    {
+        return slots[frameSlot].drawPhaseBuffers[phase].address + offsetof(GpuDrawPhaseBuffer, indirectCommands);
+    }
+    [[nodiscard]] vk::DeviceAddress drawIndirectCountAddress(uint32_t frameSlot, uint32_t phase) const noexcept
+    {
+        return slots[frameSlot].drawPhaseBuffers[phase].address + offsetof(GpuDrawPhaseBuffer, indirectCount);
+    }
+    [[nodiscard]] vk::DeviceAddress drawDgcSequencesAddress(uint32_t frameSlot, uint32_t phase) const noexcept
+    {
+        return slots[frameSlot].drawPhaseBuffers[phase].address + offsetof(GpuDrawPhaseBuffer, dgcSequences);
+    }
+    [[nodiscard]] vk::DeviceAddress drawDgcCountAddress(uint32_t frameSlot, uint32_t phase) const noexcept
+    {
+        return slots[frameSlot].drawPhaseBuffers[phase].address + offsetof(GpuDrawPhaseBuffer, dgcSequenceCount);
+    }
+    [[nodiscard]] uint32_t drawChunkStride() const noexcept
+    {
+        return std::max(std::min(maxMeshWorkgroupsX, kMaxVisibleMeshlets), 1u);
+    }
 
     [[nodiscard]] bool shouldRunPhase2() const noexcept { return frameWillRunPhase2; }
     [[nodiscard]] bool shouldRebuildHiZ() const noexcept { return frameWillRebuildHiZ; }
+    [[nodiscard]] bool isUsingDgcThisFrame() const noexcept { return frameUsesDgc; }
 
     CullingSettings settings;
     [[nodiscard]] const CullingStats& stats() const noexcept { return latestStats; }
@@ -183,6 +207,7 @@ private:
         GpuBuffer phase2GroupRejects;
         GpuBuffer visibleMeshlets;
         GpuBuffer dispatchArgs;
+        std::array<GpuBuffer, 2> drawPhaseBuffers;
         HostBuffer params;
         CounterReadback counterReadback;
         bool hasSubmitted = false;
@@ -200,11 +225,11 @@ private:
     vk::raii::ShaderEXT cullInstP1Shader = nullptr;
     vk::raii::ShaderEXT prepP1GroupShader = nullptr;
     vk::raii::ShaderEXT cullGroupsP1Shader = nullptr;
-    vk::raii::ShaderEXT prepP1DrawShader = nullptr;
+    vk::raii::ShaderEXT buildP1DrawsShader = nullptr;
     vk::raii::ShaderEXT cullInstP2Shader = nullptr;
     vk::raii::ShaderEXT prepP2GroupShader = nullptr;
     vk::raii::ShaderEXT cullClustersP2Shader = nullptr;
-    vk::raii::ShaderEXT prepP2DrawShader = nullptr;
+    vk::raii::ShaderEXT buildP2DrawsShader = nullptr;
 
     uint32_t maxMeshWorkgroupsX = 65535;
     uint32_t subPixelBits = 8;
@@ -217,6 +242,7 @@ private:
     bool freezePyramidReady = false;
     bool frameWillRunPhase2 = false;
     bool frameWillRebuildHiZ = true;
+    bool frameUsesDgc = false;
     uint64_t lastSceneVersion = 0;
     glm::mat4 lastViewProj{1.0f};
     glm::mat4 lastProj{1.0f};
