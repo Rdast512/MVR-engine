@@ -56,7 +56,8 @@ void rasterDebugMeshlet(
 
     for (uint vi = gtid; vi < vertCount; vi += kGroupSize)
     {
-        const float4 viewPos = mul(modelView, float4(loadMeshletCorner(draw, meshlet, vi).pos, 1.0));
+        const uint vertexIndex = loadMeshletVertexIndex(draw, meshlet, vi);
+        const float4 viewPos = mul(modelView, float4(loadPosition(draw.model, vertexIndex), 1.0));
         verts[vi].pos = mul(camera.proj, viewPos);
         verts[vi].viewPos = viewPos.xyz;
     }

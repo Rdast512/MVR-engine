@@ -7,7 +7,8 @@
 #include <utility>
 #include <vector>
 
-struct TextureAsset {
+struct TextureAsset
+{
     vk::raii::Image textureImage = nullptr;
     vk::raii::ImageView textureImageView = nullptr;
     VmaAllocation textureImageMemory = nullptr;
@@ -17,25 +18,7 @@ struct TextureAsset {
 };
 
 
-// Tight packing: pos@0, color@12, texCoord@24, sizeof==32 (glm). Mesh BDA path requires
-// device scalarBlockLayout + slangc -fvk-use-scalar-layout so SPIR-V matches this layout.
-struct GpuVertex
-{
-    glm::vec3 pos;
-    glm::vec3 color;
-    glm::vec2 texCoord;
-
-    bool operator==(const GpuVertex& other) const
-    {
-        return pos == other.pos && color == other.color && texCoord == other.texCoord;
-    }
-};
-static_assert(sizeof(GpuVertex) == 32, "GpuVertex must stay 32 B for mesh BDA / scalar layout");
-static_assert(offsetof(GpuVertex, color) == 12);
-static_assert(offsetof(GpuVertex, texCoord) == 24);
-
-
-// GPU-friendly meshlet header (CPU layout matches mesh.slang GpuMeshletDesc / SSBO).
+// GPU-friendly meshlet header (CPU layout matches types.slang GpuMeshletDesc / SSBO).
 struct alignas(16) GpuMeshletDesc
 {
     uint32_t vertexOffset = 0; // into meshletVertices
@@ -44,7 +27,34 @@ struct alignas(16) GpuMeshletDesc
     uint32_t triangleCount = 0;
     glm::vec4 boundingSphere{0.0f}; // xyz = center, w = radius (object space)
 };
-static_assert(sizeof(GpuMeshletDesc) == 32, "GpuMeshletDesc must match mesh.slang (4x uint + float4, 32 B)");
+static_assert(sizeof(GpuMeshletDesc) == 32, "GpuMeshletDesc must match types.slang (4x uint + float4, 32 B)");
+
+// Per-meshlet tight AABB + packed backface normal cone + model-relative primitive index (32 B).
+struct alignas(16) GpuMeshletBounds
+{
+    glm::vec3 aabbMin{0.0f};
+    uint32_t primitiveLocalIndex = 0;
+    glm::vec3 aabbMax{0.0f};
+    // packed 4x int8_t from meshopt_computeMeshletBounds: [coneAxis.xyz, coneCutoff] (cutoff >= 127 disables cull)
+    uint32_t coneAxisCutoff = 0x7f000000u;
+};
+static_assert(sizeof(GpuMeshletBounds) == 32);
+static_assert(offsetof(GpuMeshletBounds, primitiveLocalIndex) == 12);
+static_assert(offsetof(GpuMeshletBounds, aabbMax) == 16);
+static_assert(offsetof(GpuMeshletBounds, coneAxisCutoff) == 28);
+
+// Contiguous cluster group within a single primitive (<= 32 meshlets, 32 B).
+struct alignas(16) GpuMeshletGroup
+{
+    glm::vec3 aabbMin{0.0f};
+    uint32_t firstMeshlet = 0; // model-relative index into GpuModel::meshlets / meshletBounds
+    glm::vec3 aabbMax{0.0f};
+    uint32_t meshletCount = 0; // <= 32
+};
+static_assert(sizeof(GpuMeshletGroup) == 32);
+static_assert(offsetof(GpuMeshletGroup, firstMeshlet) == 12);
+static_assert(offsetof(GpuMeshletGroup, aabbMax) == 16);
+static_assert(offsetof(GpuMeshletGroup, meshletCount) == 28);
 
 // Per-entity range into the global meshlet arrays.
 struct MeshletDraw
@@ -57,6 +67,8 @@ struct MeshletDraw
 struct PrimitiveDraw
 {
     MeshletDraw meshlets;
+    uint32_t firstGroup = 0;
+    uint32_t groupCount = 0;
     uint32_t materialId = kNoneIndex;
     uint32_t firstVertex = 0;
     uint32_t vertexCount = 0;
@@ -87,6 +99,8 @@ struct GpuPrimitive
 {
     uint32_t firstMeshlet = 0;
     uint32_t meshletCount = 0;
+    uint32_t firstGroup = 0;
+    uint32_t groupCount = 0;
     // absolute row of the shared material table; kNoneIndex selects the default material, row 0
     uint32_t materialId = kNoneIndex;
     uint32_t firstVertex = 0;
@@ -94,7 +108,7 @@ struct GpuPrimitive
     uint32_t firstIndex = 0;
     uint32_t indexCount = 0;
 };
-static_assert(sizeof(GpuPrimitive) == 28);
+static_assert(sizeof(GpuPrimitive) == 36);
 
 // GPU mirror of NodeDraw, model-relative; read by culling and ray tracing, the raster path uses GpuNodeInstance
 struct GpuNode
@@ -120,7 +134,7 @@ struct GpuNodeInstance
     uint32_t entityIndex = 0;
     uint32_t modelIndex = 0;
     uint32_t nodeIndex = 0; // model-relative
-    uint32_t flags = 0;     // NodeFlag
+    uint32_t flags = 0; // NodeFlag
 };
 static_assert(sizeof(GpuNodeInstance) == 160);
 static_assert(offsetof(GpuNodeInstance, entityIndex) == 144);
@@ -130,7 +144,7 @@ struct GpuDrawRecord
 {
     uint32_t nodeInstanceIndex = 0;
     uint32_t primitiveIndex = 0; // absolute row of GpuFrameRoot.primitives
-    uint32_t meshletOffset = 0;  // first meshlet of the batch, relative to the primitive
+    uint32_t meshletOffset = 0; // first meshlet of the batch, relative to the primitive
     uint32_t pad0 = 0;
 };
 static_assert(sizeof(GpuDrawRecord) == 16);
@@ -193,7 +207,8 @@ struct AuxBlob
 };
 
 
-struct alignas(16) GpuCameraData {
+struct alignas(16) GpuCameraData
+{
     // Primary Matrices
     glm::mat4 view;
     glm::mat4 proj;
@@ -208,15 +223,15 @@ struct alignas(16) GpuCameraData {
     glm::mat4 prevViewProj;
 
     // Position & View Parameters
-    glm::vec3 cameraPos;       // World-space camera position (for specular/lighting calculations)
-    float nearZ;               // Near clipping plane
+    glm::vec3 cameraPos; // World-space camera position (for specular/lighting calculations)
+    float nearZ; // Near clipping plane
 
-    glm::vec2 renderTargetSize;// Width, Height in pixels
+    glm::vec2 renderTargetSize; // Width, Height in pixels
     glm::vec2 invRenderTargetSize; // 1.0 / Width, 1.0 / Height
 
-    glm::vec2 jitterOffset;    // TAA subpixel jitter offset
-    float farZ;                // Far clipping plane
-    float frameDeltaTime;      // Delta time in seconds
+    glm::vec2 jitterOffset; // TAA subpixel jitter offset
+    float farZ; // Far clipping plane
+    float frameDeltaTime; // Delta time in seconds
     glm::vec4 cameraParams; // reserved
 };
 static_assert(sizeof(GpuCameraData) == 512);
@@ -226,7 +241,8 @@ static_assert(offsetof(GpuCameraData, renderTargetSize) == 464);
 static_assert(offsetof(GpuCameraData, cameraParams) == 496);
 
 // one row per entity in the per-frame instance buffer
-struct alignas(16) GpuObjectUB {
+struct alignas(16) GpuObjectUB
+{
     glm::mat4 modelMatrix;
     // previous frame, for motion vectors
     glm::mat4 prevModelMatrix;
@@ -246,32 +262,45 @@ namespace GpuModelAttribute
 {
     inline constexpr uint32_t Normals = 1u << 0;
     inline constexpr uint32_t Tangents = 1u << 1;
-    inline constexpr uint32_t Uv1 = 1u << 2;
-    inline constexpr uint32_t Indices = 1u << 3;
+    inline constexpr uint32_t Uv0 = 1u << 2;
+    inline constexpr uint32_t Uv1 = 1u << 3;
+    inline constexpr uint32_t Colors = 1u << 4;
+    inline constexpr uint32_t Indices = 1u << 5;
+    inline constexpr uint32_t Uv0Float32 = 1u << 6; // uv0 stored as float2 (8 B) instead of packed half2 (4 B)
+    inline constexpr uint32_t Uv1Float32 = 1u << 7; // uv1 stored as float2 (8 B) instead of packed half2 (4 B)
 } // namespace GpuModelAttribute
 
 // slice addresses of one loaded model; data inside a slice is model-relative. 0 = stream absent
 struct GpuModel
 {
-    vk::DeviceAddress vertices = 0;
-    vk::DeviceAddress meshlets = 0;
-    vk::DeviceAddress meshletVertices = 0;
-    vk::DeviceAddress meshletTriangles = 0;
-    vk::DeviceAddress normals = 0;
-    vk::DeviceAddress tangents = 0;
-    vk::DeviceAddress uv1 = 0;
-    vk::DeviceAddress indices = 0;
-    vk::DeviceAddress nodes = 0;
+    vk::DeviceAddress positions = 0; // float3[vertexCount] (12 B, direct CLAS input)
+    vk::DeviceAddress meshlets = 0; // GpuMeshletDesc[] (32 B)
+    vk::DeviceAddress meshletVertices = 0; // uint32_t[]
+    vk::DeviceAddress meshletTriangles = 0; // uint8_t[]
+    vk::DeviceAddress meshletBounds = 0; // GpuMeshletBounds[] (32 B)
+    vk::DeviceAddress meshletGroups = 0; // GpuMeshletGroup[] (32 B)
+    vk::DeviceAddress normals = 0; // uint32_t oct16[] (4 B)
+    vk::DeviceAddress tangents = 0; // uint32_t oct16+sign[] (4 B)
+    vk::DeviceAddress uv0 = 0; // uint32_t half2[] (4 B) or float2[] (8 B) when Uv0Float32
+    vk::DeviceAddress uv1 = 0; // uint32_t half2[] (4 B) or float2[] (8 B) when Uv1Float32
+    vk::DeviceAddress colors = 0; // uint32_t unorm8x4[] (4 B, optional)
+    vk::DeviceAddress indices = 0; // uint32_t[]
+    vk::DeviceAddress nodes = 0; // GpuNode[nodeCount]
     uint32_t attributeMask = 0;
     uint32_t nodeCount = 0;
+    uint32_t meshletGroupCount = 0;
+    uint32_t pad0 = 0;
 };
-static_assert(sizeof(GpuModel) == 80);
-static_assert(offsetof(GpuModel, attributeMask) == 72);
+static_assert(sizeof(GpuModel) == 120);
+static_assert(offsetof(GpuModel, meshletBounds) == 32);
+static_assert(offsetof(GpuModel, meshletGroups) == 40);
+static_assert(offsetof(GpuModel, uv0) == 64);
+static_assert(offsetof(GpuModel, attributeMask) == 104);
 
 // per-frame debug visualization state packed into GpuFrameRoot; matches shaders/types.slang GpuDebugView
 struct GpuDebugView
 {
-    uint32_t mode = 0;  // DebugView id (0 = Lit)
+    uint32_t mode = 0; // DebugView id (0 = Lit)
     uint32_t flags = 0; // kDebugFlag* bits + DebugViewChannel in bits [4..7]
     float scale = 1.0f; // exposure / range / motion-vector / heatmap multiplier
     uint32_t param = 0; // view-specific index (mip level, bounce, cascade)

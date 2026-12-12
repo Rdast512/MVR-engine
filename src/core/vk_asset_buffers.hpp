@@ -20,26 +20,32 @@
 
 // Device-local SSBOs appended by flushGpuAssets, read by shaders via BDA (loaded once / rarely).
 // Order defines upload order and the kAssetBufferInfo table rows.
-enum class AssetBuffer : uint8_t {
-    Vertices,
-    Meshlets,         // GpuMeshletDesc[]
-    MeshletVertices,  // uint32_t[] remap
+enum class AssetBuffer : uint8_t
+{
+    Positions, // glm::vec3[] (12 B, direct CLAS input)
+    Meshlets, // GpuMeshletDesc[] (32 B)
+    MeshletVertices, // uint32_t[] remap
     MeshletTriangles, // uint8_t[] local corners
-    Normals,
-    Tangents,
-    Uv1,
+    MeshletBounds, // GpuMeshletBounds[] (32 B: tight AABB + normal cone + prim index)
+    MeshletGroups, // GpuMeshletGroup[] (32 B: <= 32 contiguous meshlets/group)
+    Normals, // uint32_t[] oct16 (4 B)
+    Tangents, // uint32_t[] oct16 + 1-bit handedness (4 B)
+    Uv0, // uint32_t[] half2 (4 B) or 2x uint32_t float2 fallback
+    Uv1, // uint32_t[] half2 (4 B) or 2x uint32_t float2 fallback
+    Colors, // uint32_t[] unorm8x4 (4 B, optional)
     Indices,
-    Materials,        // shared rows, MaterialStore ids; not sliced per model
-    PbrExt,           // sparse rows, indexed by GpuMaterial::extensionIndex; not sliced per model
-    Lights,           // per entity, rewritten from LightStore::uploaded; not sliced per model
-    Primitives,       // GpuPrimitive[], parallel to GeometryStore::primitiveDraws
-    Nodes,            // GpuNode[], parallel to GeometryStore::nodeDraws
+    Materials, // shared rows, MaterialStore ids; not sliced per model
+    PbrExt, // sparse rows, indexed by GpuMaterial::extensionIndex; not sliced per model
+    Lights, // per entity, rewritten from LightStore::uploaded; not sliced per model
+    Primitives, // GpuPrimitive[], parallel to GeometryStore::primitiveDraws
+    Nodes, // GpuNode[], parallel to GeometryStore::nodeDraws
     Count
 };
 inline constexpr size_t kAssetBufferCount = std::to_underlying(AssetBuffer::Count);
 
 // [first, first + count) in elements
-struct ElementRange {
+struct ElementRange
+{
     uint32_t first = 0;
     uint32_t count = 0;
 
@@ -55,11 +61,12 @@ struct ElementRange {
 // One uploaded model, shared by every entity loaded from the same file. Owns a contiguous slice of every
 // model-sliced asset buffer and catalog array; erasing its last entity drops the slices and shifts everything after
 // them. GPU data that points into other GPU data is relative to the model's slice, so compaction is a plain copy.
-struct ModelAllocation {
+struct ModelAllocation
+{
     std::array<ElementRange, kAssetBufferCount> gpu; // empty for buffers that are not model-sliced
-    ElementRange primitives;   // GeometryStore::primitiveDraws
-    ElementRange auxBlobs;     // GeometryStore::auxBlobs
-    ElementRange nodes;        // GeometryStore::nodeDraws
+    ElementRange primitives; // GeometryStore::primitiveDraws
+    ElementRange auxBlobs; // GeometryStore::auxBlobs
+    ElementRange nodes; // GeometryStore::nodeDraws
     // resolved model file (AssetsLoader::resolveModelPath), the cache key
     std::string key;
     // union over the model's primitives, copied into every instance
@@ -70,13 +77,16 @@ struct ModelAllocation {
     std::vector<GpuLight> lights;
     // one reference each, dropped with the model
     std::vector<uint32_t> materialRefs; // MaterialStore rows
-    std::vector<uint32_t> textureRefs;  // TextureManager heap indices
+    std::vector<uint32_t> textureRefs; // TextureManager heap indices
+    // GpuModelAttribute::Uv0Float32 / Uv1Float32 bits preserved across rebuildModelTable()
+    uint32_t extraAttributeMask = 0;
     // entities drawing the model
     uint32_t refCount = 0;
 };
 
 // Device-local GPU asset buffers (geometry, materials, lights, primitives, nodes) and the host-visible GpuModel table.
-class AssetBuffers {
+class AssetBuffers
+{
 public:
     AssetBuffers(const Device& deviceWrapper, const VkAllocator& allocator, FrameSync& frameSync,
                  GeometryStore& geometryStore, MaterialStore& materialStore, LightStore& lightStore,
@@ -102,10 +112,7 @@ public:
 
     void tracyPlotResources() const;
 
-    [[nodiscard]] const GpuBuffer& asset(AssetBuffer id) const noexcept
-    {
-        return assetBuffers[std::to_underlying(id)];
-    }
+    [[nodiscard]] const GpuBuffer& asset(AssetBuffer id) const noexcept { return assetBuffers[std::to_underlying(id)]; }
     [[nodiscard]] vk::DeviceAddress modelTableAddress() const noexcept { return modelTable.address; }
     // appends are exact, so used bytes / stride is the uploaded element count
     [[nodiscard]] uint32_t uploadedCount(AssetBuffer id) const noexcept;
@@ -122,13 +129,20 @@ public:
 
 private:
     // bytes written at dstOffset of an asset buffer; the buffer grows (x2) when the write passes its capacity
-    struct AssetUpload {
+    struct AssetUpload
+    {
         AssetBuffer id;
         std::span<const std::byte> bytes;
         vk::DeviceSize dstOffset;
     };
     // load rows packed from scratch into their GPU form
-    struct PackedScratch {
+    struct PackedScratch
+    {
+        std::vector<uint32_t> normals;
+        std::vector<uint32_t> tangents;
+        std::vector<uint32_t> uv0;
+        std::vector<uint32_t> uv1;
+        std::vector<uint32_t> colors;
         std::vector<GpuPrimitive> primitives;
         std::vector<GpuNode> nodes;
         PackedMaterialBatch materialBatch;

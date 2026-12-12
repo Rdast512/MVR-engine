@@ -6,13 +6,22 @@
 #include <string>
 #include <vector>
 
-// One primitive's meshlets before they are appended to the store: offsets are local to this build,
-// vertex ids are already scratch-absolute.
+// One primitive's meshlets and cluster groups before they are appended to the store:
+// offsets are local to this build, vertex ids are already scratch-absolute.
 struct MeshletBuild
 {
     std::vector<GpuMeshletDesc> meshlets;
+    std::vector<GpuMeshletBounds> bounds;
+    std::vector<GpuMeshletGroup> groups;
     std::vector<uint32_t> vertices;
     std::vector<uint8_t> triangles;
+};
+
+struct MeshletGroupRange
+{
+    MeshletDraw meshlets;
+    uint32_t firstGroup = 0;
+    uint32_t groupCount = 0;
 };
 
 // streams one primitive lacks and must get generated
@@ -35,10 +44,9 @@ public:
     std::vector<glm::vec4> colors;
     std::vector<uint32_t> indices;
 
-    // packed {pos, color.rgb, uv0} for the current mesh shader
-    std::vector<GpuVertex> vertices;
-
     std::vector<GpuMeshletDesc> meshlets;
+    std::vector<GpuMeshletBounds> meshletBounds;
+    std::vector<GpuMeshletGroup> meshletGroups;
     std::vector<uint32_t> meshletVertices;
     std::vector<uint8_t> meshletTriangles;
     std::vector<PrimitiveDraw> primitiveDraws;
@@ -60,7 +68,7 @@ public:
     uint32_t flushedAuxBlobCount = 0;
     uint32_t flushedNodeCount = 0;
 
-    // grow SoA + packed GpuVertex to newCount; new verts get default attrs
+    // grow SoA streams to newCount; new verts get default unit normal/tangent and white color
     void resizeVertices(uint32_t newCount);
     // capacity for extraVertices more in all per-vertex arrays, and extraIndices more indices
     void reserveGeometry(size_t extraVertices, size_t extraIndices);
@@ -70,26 +78,30 @@ public:
     // enclosing sphere of the node spheres [firstNode, +nodeCount); zero when empty
     [[nodiscard]] glm::vec4 nodeBoundingSphere(uint32_t firstNode, uint32_t nodeCount) const;
 
-    // pack vertices[v] from positions/colors/uv0
-    void packVertex(uint32_t v);
-
     // generates the requested streams for the last primitive's vertices [firstVertex, end). Vertices split on seams
-    // and unused ones drop, so localIndices are rewritten; returns the new vertex count. Call before packVertex
+    // and unused ones drop, so localIndices are rewritten; returns the new vertex count
     [[nodiscard]] uint32_t generateShadingAttributes(uint32_t firstVertex, std::vector<uint32_t>& localIndices,
                                                      const ShadingAttributeRequest& request);
 
-    // Reorder each primitive's vertices in final meshlet order (meshopt_optimizeVertexFetchRemap), compacting
+    // Reorder each primitive's vertices in final grouped meshlet order (meshopt_optimizeVertexFetchRemap), compacting
     // unreferenced vertices within each primitive and remapping meshletVertices, indices, and all CPU vertex streams.
     void optimizeVertexFetch(uint32_t firstPrimitive);
 
-    // Pure: only reads indices/vertices, so ranges may be built concurrently.
-    // indices in [firstIndex, +indexCount) must reference vertices in [firstVertex, +vertexCount)
+    // Pure: only reads indices/positions, so ranges may be built concurrently.
+    // Spatial 64V/126T meshlets -> level-1 optimize -> partitionClusters(24, max 32) -> AABBs + cones.
     [[nodiscard]] MeshletBuild buildMeshlets(uint32_t firstIndex, uint32_t indexCount, uint32_t firstVertex,
-                                             uint32_t vertexCount) const;
-    // rebases a build onto the meshlet arrays; call in primitive order for deterministic offsets
-    [[nodiscard]] MeshletDraw appendMeshlets(MeshletBuild&& build);
-    [[nodiscard]] MeshletDraw buildMeshletsForRange(uint32_t firstIndex, uint32_t indexCount, uint32_t firstVertex,
-                                                    uint32_t vertexCount);
+                                             uint32_t vertexCount, uint32_t primitiveLocalIndex = 0) const;
+    // rebases a build onto the meshlet/group arrays; call in primitive order for deterministic offsets
+    [[nodiscard]] MeshletGroupRange appendMeshlets(MeshletBuild&& build);
+    [[nodiscard]] MeshletGroupRange buildMeshletsForRange(uint32_t firstIndex, uint32_t indexCount,
+                                                          uint32_t firstVertex, uint32_t vertexCount,
+                                                          uint32_t primitiveLocalIndex = 0);
+
+    // quantized SoA stream packers for GPU upload (called by AssetBuffers::flushGpuAssets)
+    [[nodiscard]] std::vector<uint32_t> packQuantizedNormals() const;
+    [[nodiscard]] std::vector<uint32_t> packQuantizedTangents() const;
+    [[nodiscard]] static std::vector<uint32_t> packQuantizedUv(const std::vector<glm::vec2>& uvs, bool& outFloat32);
+    [[nodiscard]] std::vector<uint32_t> packQuantizedColors() const;
 
     // drop load scratch after GPU append; catalog (primitiveDraws, nodeDraws, aux) stays
     void clearScratch();

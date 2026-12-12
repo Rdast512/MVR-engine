@@ -36,10 +36,10 @@ void rasterMeshlet(
 
     for (uint vi = gtid; vi < vertCount; vi += kGroupSize)
     {
-        const GpuVertex v = loadMeshletCorner(draw, meshlet, vi);
-        verts[vi].pos = mul(mvp, float4(v.pos, 1.0));
-        verts[vi].fragColor = v.color;
-        verts[vi].fragTexCoord = v.texCoord;
+        const uint vertexIndex = loadMeshletVertexIndex(draw, meshlet, vi);
+        verts[vi].pos = mul(mvp, float4(loadPosition(draw.model, vertexIndex), 1.0));
+        verts[vi].fragColor = loadColor(draw.model, vertexIndex).rgb;
+        verts[vi].fragTexCoord = loadUv0(draw.model, vertexIndex);
     }
 
     for (uint ti = gtid; ti < primCount; ti += kGroupSize)

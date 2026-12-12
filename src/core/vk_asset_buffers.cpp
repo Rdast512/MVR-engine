@@ -32,7 +32,8 @@ namespace
         F onExit;
     };
 
-    struct AssetBufferInfo {
+    struct AssetBufferInfo
+    {
         const char* debugName;
         const char* tracyName;
         // Tracy keeps plot name pointers, so these must be literals
@@ -45,24 +46,32 @@ namespace
     // rows follow AssetBuffer order. Bulk geometry stays DeviceOnly for future async/GDeflate streaming;
     // small CPU-authored tables (Materials, PbrExt, Lights) live in ReBAR VRAM for direct zero-staging writes.
     constexpr std::array<AssetBufferInfo, kAssetBufferCount> kAssetBufferInfo{{
-        {"VertexBuffer", "GPU/Vertices", "Vulkan/VertexBytes", "Vulkan/VertexCapacityBytes", sizeof(GpuVertex),
+        {"PositionBuffer", "GPU/Positions", "Vulkan/PositionBytes", "Vulkan/PositionCapacityBytes", sizeof(glm::vec3),
          BufferMemoryMode::DeviceOnly},
-        {"MeshletBuffer", "GPU/Meshlets", "Vulkan/MeshletBytes", "Vulkan/MeshletCapacityBytes",
-         sizeof(GpuMeshletDesc), BufferMemoryMode::DeviceOnly},
-        {"MeshletVertexBuffer", "GPU/MeshletVertices", "Vulkan/MeshletVertexBytes",
-         "Vulkan/MeshletVertexCapacityBytes", sizeof(uint32_t), BufferMemoryMode::DeviceOnly},
+        {"MeshletBuffer", "GPU/Meshlets", "Vulkan/MeshletBytes", "Vulkan/MeshletCapacityBytes", sizeof(GpuMeshletDesc),
+         BufferMemoryMode::DeviceOnly},
+        {"MeshletVertexBuffer", "GPU/MeshletVertices", "Vulkan/MeshletVertexBytes", "Vulkan/MeshletVertexCapacityBytes",
+         sizeof(uint32_t), BufferMemoryMode::DeviceOnly},
         {"MeshletTriangleBuffer", "GPU/MeshletTriangles", "Vulkan/MeshletTriangleBytes",
          "Vulkan/MeshletTriangleCapacityBytes", sizeof(uint8_t), BufferMemoryMode::DeviceOnly},
-        {"NormalBuffer", "GPU/Normals", "Vulkan/NormalBytes", "Vulkan/NormalCapacityBytes", sizeof(glm::vec3),
+        {"MeshletBoundsBuffer", "GPU/MeshletBounds", "Vulkan/MeshletBoundsBytes", "Vulkan/MeshletBoundsCapacityBytes",
+         sizeof(GpuMeshletBounds), BufferMemoryMode::DeviceOnly},
+        {"MeshletGroupBuffer", "GPU/MeshletGroups", "Vulkan/MeshletGroupBytes", "Vulkan/MeshletGroupCapacityBytes",
+         sizeof(GpuMeshletGroup), BufferMemoryMode::DeviceOnly},
+        {"NormalBuffer", "GPU/Normals", "Vulkan/NormalBytes", "Vulkan/NormalCapacityBytes", sizeof(uint32_t),
          BufferMemoryMode::DeviceOnly},
-        {"TangentBuffer", "GPU/Tangents", "Vulkan/TangentBytes", "Vulkan/TangentCapacityBytes", sizeof(glm::vec4),
+        {"TangentBuffer", "GPU/Tangents", "Vulkan/TangentBytes", "Vulkan/TangentCapacityBytes", sizeof(uint32_t),
          BufferMemoryMode::DeviceOnly},
-        {"Uv1Buffer", "GPU/Uv1", "Vulkan/Uv1Bytes", "Vulkan/Uv1CapacityBytes", sizeof(glm::vec2),
+        {"Uv0Buffer", "GPU/Uv0", "Vulkan/Uv0Bytes", "Vulkan/Uv0CapacityBytes", sizeof(uint32_t),
+         BufferMemoryMode::DeviceOnly},
+        {"Uv1Buffer", "GPU/Uv1", "Vulkan/Uv1Bytes", "Vulkan/Uv1CapacityBytes", sizeof(uint32_t),
+         BufferMemoryMode::DeviceOnly},
+        {"ColorBuffer", "GPU/Colors", "Vulkan/ColorBytes", "Vulkan/ColorCapacityBytes", sizeof(uint32_t),
          BufferMemoryMode::DeviceOnly},
         {"IndexBuffer", "GPU/Indices", "Vulkan/IndexBytes", "Vulkan/IndexCapacityBytes", sizeof(uint32_t),
          BufferMemoryMode::DeviceOnly},
-        {"MaterialBuffer", "GPU/Materials", "Vulkan/MaterialBytes", "Vulkan/MaterialCapacityBytes",
-         sizeof(GpuMaterial), BufferMemoryMode::Rebar},
+        {"MaterialBuffer", "GPU/Materials", "Vulkan/MaterialBytes", "Vulkan/MaterialCapacityBytes", sizeof(GpuMaterial),
+         BufferMemoryMode::Rebar},
         {"PbrExtBuffer", "GPU/PbrExtensions", "Vulkan/PbrExtBytes", "Vulkan/PbrExtCapacityBytes",
          sizeof(GpuMaterialExtension), BufferMemoryMode::Rebar},
         {"LightBuffer", "GPU/Lights", "Vulkan/LightBytes", "Vulkan/LightCapacityBytes", sizeof(GpuLight),
@@ -117,9 +126,9 @@ namespace
 AssetBuffers::AssetBuffers(const Device& deviceWrapper, const VkAllocator& allocator, FrameSync& frameSync,
                            GeometryStore& geometryStoreIn, MaterialStore& materialStoreIn, LightStore& lightStoreIn,
                            ObjectStorage& objectStorageIn) :
-    allocator(allocator), device(deviceWrapper.vkdevice),
-    queueFamilyIndices(deviceWrapper.queueFamilyIndices), frameSync(frameSync), objectStorage(objectStorageIn),
-    geometryStore(geometryStoreIn), materialStore(materialStoreIn), lightStore(lightStoreIn)
+    allocator(allocator), device(deviceWrapper.vkdevice), queueFamilyIndices(deviceWrapper.queueFamilyIndices),
+    frameSync(frameSync), objectStorage(objectStorageIn), geometryStore(geometryStoreIn),
+    materialStore(materialStoreIn), lightStore(lightStoreIn)
 {
     logInfo("Initialized", "AssetBuffers");
 }
@@ -148,33 +157,41 @@ void AssetBuffers::rebuildModelTable()
     if (modelCount > modelTableCapacity || modelTable.memory == nullptr) {
         destroyHostBuffer(allocator.allocator, modelTable, kModelTableTracyName);
         modelTableCapacity = std::max({modelCount, modelTableCapacity * 2, 1u});
-        modelTable = createHostBuffer(sizeof(GpuModel) * static_cast<vk::DeviceSize>(modelTableCapacity),
-                                      allocator.allocator, device, queueFamilyIndices, "ModelTable",
-                                      kModelTableTracyName);
+        modelTable =
+            createHostBuffer(sizeof(GpuModel) * static_cast<vk::DeviceSize>(modelTableCapacity), allocator.allocator,
+                             device, queueFamilyIndices, "ModelTable", kModelTableTracyName);
     }
 
     auto* rows = static_cast<GpuModel*>(modelTable.mapped);
     for (ModelId id = 0; id < modelCount; ++id) {
         // a stream the model does not have stays 0
-        const auto slice = [&](AssetBuffer buffer) -> vk::DeviceAddress {
-            return modelAllocations[id].gpu[std::to_underlying(buffer)].count > 0 ? modelAssetAddress(buffer, id) : 0;
-        };
+        const auto slice = [&](AssetBuffer buffer) -> vk::DeviceAddress
+        { return modelAllocations[id].gpu[std::to_underlying(buffer)].count > 0 ? modelAssetAddress(buffer, id) : 0; };
         GpuModel model{
-            .vertices = slice(AssetBuffer::Vertices),
+            .positions = slice(AssetBuffer::Positions),
             .meshlets = slice(AssetBuffer::Meshlets),
             .meshletVertices = slice(AssetBuffer::MeshletVertices),
             .meshletTriangles = slice(AssetBuffer::MeshletTriangles),
+            .meshletBounds = slice(AssetBuffer::MeshletBounds),
+            .meshletGroups = slice(AssetBuffer::MeshletGroups),
             .normals = slice(AssetBuffer::Normals),
             .tangents = slice(AssetBuffer::Tangents),
+            .uv0 = slice(AssetBuffer::Uv0),
             .uv1 = slice(AssetBuffer::Uv1),
+            .colors = slice(AssetBuffer::Colors),
             .indices = slice(AssetBuffer::Indices),
             .nodes = slice(AssetBuffer::Nodes),
+            .attributeMask = modelAllocations[id].extraAttributeMask,
             .nodeCount = modelAllocations[id].nodes.count,
+            .meshletGroupCount = modelAllocations[id].gpu[std::to_underlying(AssetBuffer::MeshletGroups)].count,
+            .pad0 = 0,
         };
-        const std::array<std::pair<vk::DeviceAddress, uint32_t>, 4> streams{{
+        const std::array<std::pair<vk::DeviceAddress, uint32_t>, 6> streams{{
             {model.normals, GpuModelAttribute::Normals},
             {model.tangents, GpuModelAttribute::Tangents},
+            {model.uv0, GpuModelAttribute::Uv0},
             {model.uv1, GpuModelAttribute::Uv1},
+            {model.colors, GpuModelAttribute::Colors},
             {model.indices, GpuModelAttribute::Indices},
         }};
         for (const auto& [address, bit] : streams) {
@@ -185,7 +202,7 @@ void AssetBuffers::rebuildModelTable()
         rows[id] = model;
     }
     logInfo(std::format("model table: {} / {} rows bda=0x{:x}", modelCount, modelTableCapacity,
-                         static_cast<uint64_t>(modelTable.address)),
+                        static_cast<uint64_t>(modelTable.address)),
             "AssetBuffers");
 }
 
@@ -197,8 +214,8 @@ void AssetBuffers::destroyAssetBuffer(AssetBuffer id)
     }
     const AssetBufferInfo& info = kAssetBufferInfo[std::to_underlying(id)];
     logInfo(std::format("destroy {} (used {} / cap {} bda=0x{:x})", info.tracyName, formatBytes(target.usedBytes),
-                         formatBytes(target.capacityBytes), static_cast<uint64_t>(target.address)),
-             "AssetBuffers");
+                        formatBytes(target.capacityBytes), static_cast<uint64_t>(target.address)),
+            "AssetBuffers");
     destroyGpuBuffer(allocator.allocator, target, info.tracyName);
 }
 
@@ -282,7 +299,8 @@ void AssetBuffers::uploadAssetBuffers(std::span<const AssetUpload> uploads)
     }
     ZoneValue(static_cast<uint64_t>(totalUploadBytes));
 
-    struct Grown {
+    struct Grown
+    {
         AssetBuffer id;
         GpuBuffer buffer;
         vk::DeviceSize usedBytes = 0;
@@ -303,18 +321,20 @@ void AssetBuffers::uploadAssetBuffers(std::span<const AssetUpload> uploads)
     vk::raii::CommandBuffer& cmd = oneTime.cmd;
     bool isRecording = false;
     // staging declared before cleanup so cmd.reset() runs before ~StagingBuffer() on throw
-    const ScopeExit cleanup([&] {
-        if (isRecording) {
-            try {
-                cmd.reset();
-            } catch (const vk::SystemError& error) {
-                logError(std::format("upload command buffer reset failed: {}", error.what()), "AssetBuffers");
+    const ScopeExit cleanup(
+        [&]
+        {
+            if (isRecording) {
+                try {
+                    cmd.reset();
+                } catch (const vk::SystemError& error) {
+                    logError(std::format("upload command buffer reset failed: {}", error.what()), "AssetBuffers");
+                }
             }
-        }
-        for (Grown& next : grown) {
-            destroyGpuBuffer(allocator.allocator, next.buffer);
-        }
-    });
+            for (Grown& next : grown) {
+                destroyGpuBuffer(allocator.allocator, next.buffer);
+            }
+        });
 
     bool needsPriorCopy = false;
     for (size_t i = 0; i < kAssetBufferCount; ++i) {
@@ -328,12 +348,12 @@ void AssetBuffers::uploadAssetBuffers(std::span<const AssetUpload> uploads)
         const vk::DeviceSize newCapacity = nextCapacity(dst.capacityBytes, newUsed);
         const std::string_view debugName = kAssetBufferInfo[i].debugName;
         logInfo(std::format("{} {}: used {} -> {} (cap {} -> {})", dst.usedBytes == 0 ? "create" : "grow", debugName,
-                             formatBytes(dst.usedBytes), formatBytes(newUsed), formatBytes(dst.capacityBytes),
-                             formatBytes(newCapacity)),
-                 "AssetBuffers");
+                            formatBytes(dst.usedBytes), formatBytes(newUsed), formatBytes(dst.capacityBytes),
+                            formatBytes(newCapacity)),
+                "AssetBuffers");
         const bool copyPrior = dst.isValid() && dst.usedBytes > 0 && !fullyOverwritten[i];
-        Grown& next = grown.emplace_back(
-            Grown{.id = id, .buffer = createAssetBuffer(id, newCapacity), .usedBytes = newUsed, .copyPriorData = copyPrior});
+        Grown& next = grown.emplace_back(Grown{
+            .id = id, .buffer = createAssetBuffer(id, newCapacity), .usedBytes = newUsed, .copyPriorData = copyPrior});
         needsPriorCopy = needsPriorCopy || copyPrior;
         targetBuffers[i] = &next.buffer;
     }
@@ -347,18 +367,18 @@ void AssetBuffers::uploadAssetBuffers(std::span<const AssetUpload> uploads)
         const vk::DeviceSize srcBytes = upload.bytes.size_bytes();
         if (srcBytes == 0) {
             logInfo(std::format("skip {}: empty scratch (used {} / cap {})", debugName, formatBytes(dst.usedBytes),
-                                 formatBytes(dst.capacityBytes)),
-                     "AssetBuffers");
+                                formatBytes(dst.capacityBytes)),
+                    "AssetBuffers");
             continue;
         }
         const bool isInPlace = targetBuffers[idx] == &assetBuffers[idx];
         if (isInPlace) {
             pendingInPlaceUsed[idx] = std::max(pendingInPlaceUsed[idx], upload.dstOffset + srcBytes);
             logInfo(std::format("in place{} {}: {} at {} -> used {} (cap {})",
-                                 targetBuffers[idx]->isDirectWritable() ? " (rebar)" : "", debugName,
-                                 formatBytes(srcBytes), formatBytes(upload.dstOffset),
-                                 formatBytes(pendingInPlaceUsed[idx]), formatBytes(dst.capacityBytes)),
-                     "AssetBuffers");
+                                targetBuffers[idx]->isDirectWritable() ? " (rebar)" : "", debugName,
+                                formatBytes(srcBytes), formatBytes(upload.dstOffset),
+                                formatBytes(pendingInPlaceUsed[idx]), formatBytes(dst.capacityBytes)),
+                    "AssetBuffers");
         }
         if (!targetBuffers[idx]->isDirectWritable()) {
             stagedWrites.push_back(BufferCopyWrite{
@@ -383,8 +403,8 @@ void AssetBuffers::uploadAssetBuffers(std::span<const AssetUpload> uploads)
             recordCopyToCopyBarrier(cmd);
         }
         if (!stagedWrites.empty()) {
-            staging = recordStagedCopies(device, allocator.allocator, queueFamilyIndices, cmd, stagedWrites,
-                                         "AssetStaging");
+            staging =
+                recordStagedCopies(device, allocator.allocator, queueFamilyIndices, cmd, stagedWrites, "AssetStaging");
         }
         submitAndWait(cmd, oneTime.queue);
         isRecording = false;
@@ -426,26 +446,47 @@ void AssetBuffers::uploadAssetBuffers(std::span<const AssetUpload> uploads)
 std::span<const std::byte> AssetBuffers::scratchBytes(AssetBuffer id, const PackedScratch& packed) const
 {
     // absent optional streams are zero-filled in scratch; skipping them leaves the slice empty and the bit clear
-    const auto optionalStream = [this](const auto& column, uint32_t attribute) {
+    const auto optionalStream = [this](const auto& column, uint32_t attribute)
+    {
         return (geometryStore.presentStreams & attribute) != 0 ? std::as_bytes(std::span(column))
                                                                : std::span<const std::byte>{};
     };
     switch (id) {
-    case AssetBuffer::Vertices:         return std::as_bytes(std::span(geometryStore.vertices));
-    case AssetBuffer::Meshlets:         return std::as_bytes(std::span(geometryStore.meshlets));
-    case AssetBuffer::MeshletVertices:  return std::as_bytes(std::span(geometryStore.meshletVertices));
-    case AssetBuffer::MeshletTriangles: return std::as_bytes(std::span(geometryStore.meshletTriangles));
-    case AssetBuffer::Normals:          return optionalStream(geometryStore.normals, GpuModelAttribute::Normals);
-    case AssetBuffer::Tangents:         return optionalStream(geometryStore.tangents, GpuModelAttribute::Tangents);
-    case AssetBuffer::Uv1:              return optionalStream(geometryStore.uv1, GpuModelAttribute::Uv1);
-    case AssetBuffer::Indices:          return std::as_bytes(std::span(geometryStore.indices));
+    case AssetBuffer::Positions:
+        return std::as_bytes(std::span(geometryStore.positions));
+    case AssetBuffer::Meshlets:
+        return std::as_bytes(std::span(geometryStore.meshlets));
+    case AssetBuffer::MeshletVertices:
+        return std::as_bytes(std::span(geometryStore.meshletVertices));
+    case AssetBuffer::MeshletTriangles:
+        return std::as_bytes(std::span(geometryStore.meshletTriangles));
+    case AssetBuffer::MeshletBounds:
+        return std::as_bytes(std::span(geometryStore.meshletBounds));
+    case AssetBuffer::MeshletGroups:
+        return std::as_bytes(std::span(geometryStore.meshletGroups));
+    case AssetBuffer::Normals:
+        return optionalStream(packed.normals, GpuModelAttribute::Normals);
+    case AssetBuffer::Tangents:
+        return optionalStream(packed.tangents, GpuModelAttribute::Tangents);
+    case AssetBuffer::Uv0:
+        return optionalStream(packed.uv0, GpuModelAttribute::Uv0);
+    case AssetBuffer::Uv1:
+        return optionalStream(packed.uv1, GpuModelAttribute::Uv1);
+    case AssetBuffer::Colors:
+        return optionalStream(packed.colors, GpuModelAttribute::Colors);
+    case AssetBuffer::Indices:
+        return std::as_bytes(std::span(geometryStore.indices));
     // not model-sliced: appendMaterialUploads and uploadLights write them
     case AssetBuffer::Materials:
     case AssetBuffer::PbrExt:
-    case AssetBuffer::Lights:           return {};
-    case AssetBuffer::Primitives:       return std::as_bytes(std::span(packed.primitives));
-    case AssetBuffer::Nodes:            return std::as_bytes(std::span(packed.nodes));
-    case AssetBuffer::Count:            break;
+    case AssetBuffer::Lights:
+        return {};
+    case AssetBuffer::Primitives:
+        return std::as_bytes(std::span(packed.primitives));
+    case AssetBuffer::Nodes:
+        return std::as_bytes(std::span(packed.nodes));
+    case AssetBuffer::Count:
+        break;
     }
     return {};
 }
@@ -455,19 +496,21 @@ void AssetBuffers::remapScratchOffsets()
     ZoneScopedN("AssetBuffers::remapScratchOffsets");
     // GPU data stays model-relative (see ModelAllocation); only the CPU catalog becomes absolute
     GeometryStore& geometry = geometryStore;
-    const uint32_t vertexBase = uploadedCount(AssetBuffer::Vertices);
+    const uint32_t vertexBase = uploadedCount(AssetBuffer::Positions);
     const uint32_t meshletBase = uploadedCount(AssetBuffer::Meshlets);
+    const uint32_t groupBase = uploadedCount(AssetBuffer::MeshletGroups);
     const uint32_t indexBase = uploadedCount(AssetBuffer::Indices);
     const uint32_t newPrimitives =
         static_cast<uint32_t>(geometry.primitiveDraws.size()) - geometry.flushedPrimitiveCount;
-    logInfo(std::format("remap scratch: +{} prims onto gpu verts={} meshlets={} indices={}", newPrimitives, vertexBase,
-                         meshletBase, indexBase),
-             "AssetBuffers");
+    logInfo(std::format("remap scratch: +{} prims onto gpu verts={} meshlets={} groups={} indices={}", newPrimitives,
+                        vertexBase, meshletBase, groupBase, indexBase),
+            "AssetBuffers");
     for (uint32_t p = geometry.flushedPrimitiveCount; p < geometry.primitiveDraws.size(); ++p) {
         PrimitiveDraw& draw = geometry.primitiveDraws[p];
         draw.firstVertex += vertexBase;
         draw.firstIndex += indexBase;
         draw.meshlets.firstMeshlet += meshletBase;
+        draw.firstGroup += groupBase;
     }
     for (EntityId id = 0; id < objectStorage.size(); ++id) {
         if (objectStorage.firstPrimitives[id] >= geometry.flushedPrimitiveCount) {
@@ -488,6 +531,8 @@ std::vector<GpuPrimitive> AssetBuffers::packScratchPrimitives() const
         packed.push_back(GpuPrimitive{
             .firstMeshlet = draw.meshlets.firstMeshlet,
             .meshletCount = draw.meshlets.meshletCount,
+            .firstGroup = draw.firstGroup,
+            .groupCount = draw.groupCount,
             // material rows are shared, so the id is absolute
             .materialId = isDefaultMaterial ? kNoneIndex : draw.materialId,
             .firstVertex = draw.firstVertex,
@@ -524,8 +569,8 @@ std::vector<GpuLight> AssetBuffers::packScratchLights() const
     std::vector<GpuLight> packed;
     packed.reserve(lightStore.instances.size());
     logInfo(std::format("pack lights: {} defs {} instances (gpu already {})", lightStore.defs.size(),
-                         lightStore.instances.size(), lightStore.uploadedCount()),
-             "AssetBuffers");
+                        lightStore.instances.size(), lightStore.uploadedCount()),
+            "AssetBuffers");
     for (const LightInstance& instance : lightStore.instances) {
         GpuLight light{};
         light.position = instance.position;
@@ -548,15 +593,15 @@ void AssetBuffers::flushGpuAssets()
 {
     ZoneScopedN("AssetBuffers::flushGpuAssets");
     logInfo("flushGpuAssets() started", "AssetBuffers");
-    logInfo(std::format("cpu scratch: verts={} meshlets={} meshletVerts={} triCorners={} indices={} "
-                         "normals={} tangents={} uv1={} new materials={} lights={}/{} prims={} (flushed {})",
-                         geometryStore.vertices.size(), geometryStore.meshlets.size(),
-                         geometryStore.meshletVertices.size(), geometryStore.meshletTriangles.size(),
-                         geometryStore.indices.size(), geometryStore.normals.size(), geometryStore.tangents.size(),
-                         geometryStore.uv1.size(), materialStore.dirtyRows.size(), lightStore.defs.size(),
-                         lightStore.instances.size(), geometryStore.primitiveDraws.size(),
-                         geometryStore.flushedPrimitiveCount),
-             "AssetBuffers");
+    logInfo(std::format("cpu scratch: verts={} meshlets={} groups={} meshletVerts={} triCorners={} indices={} "
+                        "normals={} tangents={} uv1={} new materials={} lights={}/{} prims={} (flushed {})",
+                        geometryStore.positions.size(), geometryStore.meshlets.size(),
+                        geometryStore.meshletGroups.size(), geometryStore.meshletVertices.size(),
+                        geometryStore.meshletTriangles.size(), geometryStore.indices.size(),
+                        geometryStore.normals.size(), geometryStore.tangents.size(), geometryStore.uv1.size(),
+                        materialStore.dirtyRows.size(), lightStore.defs.size(), lightStore.instances.size(),
+                        geometryStore.primitiveDraws.size(), geometryStore.flushedPrimitiveCount),
+            "AssetBuffers");
 
     // one model per flush keeps every slice contiguous and its GPU data model-relative
     const auto pendingEntities = std::ranges::count(objectStorage.modelIds, kInvalidModelId);
@@ -576,7 +621,8 @@ void AssetBuffers::flushGpuAssets()
     ModelAllocation allocation{
         .gpu = {},
         .primitives = {geometryStore.flushedPrimitiveCount,
-                       static_cast<uint32_t>(geometryStore.primitiveDraws.size()) - geometryStore.flushedPrimitiveCount},
+                       static_cast<uint32_t>(geometryStore.primitiveDraws.size()) -
+                           geometryStore.flushedPrimitiveCount},
         .auxBlobs = {geometryStore.flushedAuxBlobCount,
                      static_cast<uint32_t>(geometryStore.auxBlobs.size()) - geometryStore.flushedAuxBlobCount},
         .nodes = {geometryStore.flushedNodeCount,
@@ -591,17 +637,39 @@ void AssetBuffers::flushGpuAssets()
     };
 
     allocation.localBounds = geometryStore.nodeBoundingSphere(allocation.nodes.first, allocation.nodes.count);
+    bool uv0Float32 = false;
+    bool uv1Float32 = false;
     PackedScratch packed{
+        .normals = (geometryStore.presentStreams & GpuModelAttribute::Normals) != 0
+            ? geometryStore.packQuantizedNormals()
+            : std::vector<uint32_t>{},
+        .tangents = (geometryStore.presentStreams & GpuModelAttribute::Tangents) != 0
+            ? geometryStore.packQuantizedTangents()
+            : std::vector<uint32_t>{},
+        .uv0 = (geometryStore.presentStreams & GpuModelAttribute::Uv0) != 0
+            ? GeometryStore::packQuantizedUv(geometryStore.uv0, uv0Float32)
+            : std::vector<uint32_t>{},
+        .uv1 = (geometryStore.presentStreams & GpuModelAttribute::Uv1) != 0
+            ? GeometryStore::packQuantizedUv(geometryStore.uv1, uv1Float32)
+            : std::vector<uint32_t>{},
+        .colors = (geometryStore.presentStreams & GpuModelAttribute::Colors) != 0 ? geometryStore.packQuantizedColors()
+                                                                                  : std::vector<uint32_t>{},
         .primitives = packScratchPrimitives(),
         .nodes = packScratchNodes(),
         .materialBatch = {},
     };
+    if (uv0Float32) {
+        allocation.extraAttributeMask |= GpuModelAttribute::Uv0Float32;
+    }
+    if (uv1Float32) {
+        allocation.extraAttributeMask |= GpuModelAttribute::Uv1Float32;
+    }
     remapScratchOffsets();
 
     logInfo(std::format("material cache: rows={} live={} new={} hits={} misses={}", materialStore.size(),
-                         materialStore.liveCount(), materialStore.dirtyRows.size(), materialStore.cacheHits,
-                         materialStore.cacheMisses),
-             "AssetBuffers");
+                        materialStore.liveCount(), materialStore.dirtyRows.size(), materialStore.cacheHits,
+                        materialStore.cacheMisses),
+            "AssetBuffers");
 
     std::array<uint32_t, kAssetBufferCount> firsts{};
     std::vector<AssetUpload> uploads;
@@ -637,22 +705,21 @@ void AssetBuffers::flushGpuAssets()
     mi_collect(true);
 #endif
 
-    logInfo(std::format("gpu catalog: verts={} meshlets={} meshletVerts={} triCorners={} indices={} "
-                         "materials={} lights={} prims={}",
-                         uploadedCount(AssetBuffer::Vertices), uploadedCount(AssetBuffer::Meshlets),
-                         uploadedCount(AssetBuffer::MeshletVertices), uploadedCount(AssetBuffer::MeshletTriangles),
-                         uploadedCount(AssetBuffer::Indices), materialStore.liveCount(), lightStore.uploadedCount(),
-                         geometryStore.primitiveDraws.size()),
-             "AssetBuffers");
+    logInfo(std::format("gpu catalog: verts={} meshlets={} groups={} meshletVerts={} triCorners={} indices={} "
+                        "materials={} lights={} prims={}",
+                        uploadedCount(AssetBuffer::Positions), uploadedCount(AssetBuffer::Meshlets),
+                        uploadedCount(AssetBuffer::MeshletGroups), uploadedCount(AssetBuffer::MeshletVertices),
+                        uploadedCount(AssetBuffer::MeshletTriangles), uploadedCount(AssetBuffer::Indices),
+                        materialStore.liveCount(), lightStore.uploadedCount(), geometryStore.primitiveDraws.size()),
+            "AssetBuffers");
     const auto [gpuAssetBytes, gpuAssetCapacity] = assetTotals();
-    logInfo(std::format("gpu ssbo total: used {} / cap {}", formatBytes(gpuAssetBytes),
-                         formatBytes(gpuAssetCapacity)),
-             "AssetBuffers");
+    logInfo(std::format("gpu ssbo total: used {} / cap {}", formatBytes(gpuAssetBytes), formatBytes(gpuAssetCapacity)),
+            "AssetBuffers");
 #ifdef TRACY_ENABLE
-    const std::string tracyMsg = std::format(
-        "flush gpu assets total={} verts={} meshlets={} materials={} lights={}", formatBytes(gpuAssetBytes),
-        uploadedCount(AssetBuffer::Vertices), uploadedCount(AssetBuffer::Meshlets), materialStore.liveCount(),
-        lightStore.uploadedCount());
+    const std::string tracyMsg =
+        std::format("flush gpu assets total={} verts={} meshlets={} materials={} lights={}", formatBytes(gpuAssetBytes),
+                    uploadedCount(AssetBuffer::Positions), uploadedCount(AssetBuffer::Meshlets),
+                    materialStore.liveCount(), lightStore.uploadedCount());
     TracyMessage(tracyMsg.c_str(), tracyMsg.size());
 #endif
     tracyPlotResources();
@@ -713,14 +780,14 @@ EntityId AssetBuffers::instantiateModel(ModelId modelId, const Transform& transf
 {
     ZoneScopedN("AssetBuffers::instantiateModel");
     const ModelAllocation& model = modelAllocations.at(modelId);
-    const EntityId entity = objectStorage.create(transform, model.meshletDraw, model.primitives.first,
-                                                 model.primitives.count, model.key);
+    const EntityId entity =
+        objectStorage.create(transform, model.meshletDraw, model.primitives.first, model.primitives.count, model.key);
     attachEntity(entity, modelId);
     materialStore.noteReuse(model.materialRefs);
     uploadLights();
     logInfo(std::format("instance entity {} of model {} '{}': {} entities share {} on GPU", entity, modelId, model.key,
-                         modelAllocations[modelId].refCount, formatBytes(modelGpuBytes(modelId))),
-             "AssetBuffers");
+                        modelAllocations[modelId].refCount, formatBytes(modelGpuBytes(modelId))),
+            "AssetBuffers");
     tracyPlotResources();
     return entity;
 }
@@ -756,8 +823,8 @@ std::vector<uint32_t> AssetBuffers::eraseEntity(EntityId id)
 
     const auto [gpuAssetBytes, gpuAssetCapacity] = assetTotals();
     logInfo(std::format("gpu ssbo total after erase: used {} / cap {}", formatBytes(gpuAssetBytes),
-                         formatBytes(gpuAssetCapacity)),
-             "AssetBuffers");
+                        formatBytes(gpuAssetCapacity)),
+            "AssetBuffers");
     tracyPlotResources();
     return releasedTextures;
 }
@@ -766,10 +833,10 @@ std::vector<uint32_t> AssetBuffers::eraseModel(ModelId modelId)
 {
     ZoneScopedN("AssetBuffers::eraseModel");
     logInfo(std::format("erase model {} '{}': {} on GPU, {} primitives, {} materials, {} textures", modelId,
-                         modelAllocations[modelId].key, formatBytes(modelGpuBytes(modelId)),
-                         modelAllocations[modelId].primitives.count, modelAllocations[modelId].materialRefs.size(),
-                         modelAllocations[modelId].textureRefs.size()),
-             "AssetBuffers");
+                        modelAllocations[modelId].key, formatBytes(modelGpuBytes(modelId)),
+                        modelAllocations[modelId].primitives.count, modelAllocations[modelId].materialRefs.size(),
+                        modelAllocations[modelId].textureRefs.size()),
+            "AssetBuffers");
     ModelAllocation removed = std::move(modelAllocations[modelId]);
     compactAssetBuffers(removed);
     rebaseCatalog(modelId, removed);
@@ -781,7 +848,8 @@ std::vector<uint32_t> AssetBuffers::eraseModel(ModelId modelId)
 void AssetBuffers::compactAssetBuffers(const ModelAllocation& removed)
 {
     ZoneScopedN("AssetBuffers::compactAssetBuffers");
-    struct Compacted {
+    struct Compacted
+    {
         AssetBuffer id;
         GpuBuffer buffer;
         vk::DeviceSize usedBytes = 0;
@@ -790,18 +858,20 @@ void AssetBuffers::compactAssetBuffers(const ModelAllocation& removed)
     const FrameSync::OneTimeCommands oneTime = frameSync.oneTimeCommands();
     vk::raii::CommandBuffer& cmd = oneTime.cmd;
     bool isRecording = false;
-    const ScopeExit cleanup([&] {
-        if (isRecording) {
-            try {
-                cmd.reset();
-            } catch (const vk::SystemError& error) {
-                logError(std::format("compact command buffer reset failed: {}", error.what()), "AssetBuffers");
+    const ScopeExit cleanup(
+        [&]
+        {
+            if (isRecording) {
+                try {
+                    cmd.reset();
+                } catch (const vk::SystemError& error) {
+                    logError(std::format("compact command buffer reset failed: {}", error.what()), "AssetBuffers");
+                }
             }
-        }
-        for (Compacted& next : compacted) {
-            destroyGpuBuffer(allocator.allocator, next.buffer);
-        }
-    });
+            for (Compacted& next : compacted) {
+                destroyGpuBuffer(allocator.allocator, next.buffer);
+            }
+        });
 
     for (size_t i = 0; i < kAssetBufferCount; ++i) {
         const auto id = static_cast<AssetBuffer>(i);
@@ -846,14 +916,14 @@ void AssetBuffers::rebaseCatalog(ModelId modelId, const ModelAllocation& removed
     ZoneScopedN("AssetBuffers::rebaseCatalog");
     const auto gpuRange = [&removed](AssetBuffer buffer) { return removed.gpu[std::to_underlying(buffer)]; };
     // references past a removed slice move down by its size; kNoneIndex stays
-    const auto shift = [](uint32_t& value, ElementRange cut) {
+    const auto shift = [](uint32_t& value, ElementRange cut)
+    {
         if (value != kNoneIndex && value >= cut.end()) {
             value -= cut.count;
         }
     };
-    const auto eraseSlice = [](auto& column, ElementRange cut) {
-        column.erase(column.begin() + cut.first, column.begin() + cut.end());
-    };
+    const auto eraseSlice = [](auto& column, ElementRange cut)
+    { column.erase(column.begin() + cut.first, column.begin() + cut.end()); };
 
     GeometryStore& geometry = geometryStore;
     eraseSlice(geometry.primitiveDraws, removed.primitives);
@@ -866,7 +936,8 @@ void AssetBuffers::rebaseCatalog(ModelId modelId, const ModelAllocation& removed
     // material ids are shared rows that never move
     for (PrimitiveDraw& draw : geometry.primitiveDraws) {
         shift(draw.meshlets.firstMeshlet, gpuRange(AssetBuffer::Meshlets));
-        shift(draw.firstVertex, gpuRange(AssetBuffer::Vertices));
+        shift(draw.firstGroup, gpuRange(AssetBuffer::MeshletGroups));
+        shift(draw.firstVertex, gpuRange(AssetBuffer::Positions));
         shift(draw.firstIndex, gpuRange(AssetBuffer::Indices));
     }
     for (NodeDraw& node : geometry.nodeDraws) {
@@ -898,9 +969,10 @@ void AssetBuffers::tracyPlotResources() const
 #ifdef TRACY_ENABLE
     TracyPlot("Vulkan/PrimitiveCount", static_cast<double>(geometryStore.primitiveDraws.size()));
     TracyPlot("Vulkan/MeshletCount", static_cast<double>(uploadedCount(AssetBuffer::Meshlets)));
+    TracyPlot("Vulkan/MeshletGroupCount", static_cast<double>(uploadedCount(AssetBuffer::MeshletGroups)));
     TracyPlot("Vulkan/MeshletVertexCount", static_cast<double>(uploadedCount(AssetBuffer::MeshletVertices)));
     TracyPlot("Vulkan/MeshletTriangleCorners", static_cast<double>(uploadedCount(AssetBuffer::MeshletTriangles)));
-    TracyPlot("Vulkan/VerticesInUse", static_cast<double>(uploadedCount(AssetBuffer::Vertices)));
+    TracyPlot("Vulkan/VerticesInUse", static_cast<double>(uploadedCount(AssetBuffer::Positions)));
     TracyPlot("Vulkan/IndexCount", static_cast<double>(uploadedCount(AssetBuffer::Indices)));
     TracyPlot("Vulkan/MaterialCount", static_cast<double>(materialStore.liveCount()));
     TracyPlot("Vulkan/MaterialCacheSize", static_cast<double>(materialStore.size()));
@@ -916,7 +988,7 @@ void AssetBuffers::tracyPlotResources() const
     TracyPlot("Vulkan/GpuAssetCapacityBytes", static_cast<double>(gpuAssetCapacity));
     TracyPlot("Vulkan/NodeCount", static_cast<double>(geometryStore.nodeDraws.size()));
     TracyPlot("Vulkan/MeshBdaReady",
-              static_cast<double>(asset(AssetBuffer::Vertices).address != 0 &&
+              static_cast<double>(asset(AssetBuffer::Positions).address != 0 &&
                                   asset(AssetBuffer::Meshlets).address != 0 &&
                                   asset(AssetBuffer::MeshletVertices).address != 0 &&
                                   asset(AssetBuffer::MeshletTriangles).address != 0));

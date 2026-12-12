@@ -47,19 +47,35 @@ struct GpuObjectUB
 };
 
 // slice addresses of one model; data inside a slice is model-relative
+// GpuModel.attributeMask bits; must match GpuModelAttribute in src/core/types.hpp
+static const uint kModelAttrNormals    = 1u << 0;
+static const uint kModelAttrTangents   = 1u << 1;
+static const uint kModelAttrUv0        = 1u << 2;
+static const uint kModelAttrUv1        = 1u << 3;
+static const uint kModelAttrColors     = 1u << 4;
+static const uint kModelAttrIndices    = 1u << 5;
+static const uint kModelAttrUv0Float32 = 1u << 6;
+static const uint kModelAttrUv1Float32 = 1u << 7;
+
 struct GpuModel
 {
-    uint64_t vertices;
-    uint64_t meshlets;
-    uint64_t meshletVertices;
-    uint64_t meshletTriangles;
-    uint64_t normals;
-    uint64_t tangents;
-    uint64_t uv1;
-    uint64_t indices;
-    uint64_t nodes;        // GpuNode[nodeCount]
+    uint64_t positions;        // float3[] (12 B)
+    uint64_t meshlets;         // GpuMeshletDesc[] (32 B)
+    uint64_t meshletVertices;  // uint[]
+    uint64_t meshletTriangles; // uint8_t[]
+    uint64_t meshletBounds;    // GpuMeshletBounds[] (32 B)
+    uint64_t meshletGroups;    // GpuMeshletGroup[] (32 B)
+    uint64_t normals;          // uint oct16[] (4 B)
+    uint64_t tangents;         // uint oct16+sign[] (4 B)
+    uint64_t uv0;              // uint half2[] or float2[] if kModelAttrUv0Float32
+    uint64_t uv1;              // uint half2[] or float2[] if kModelAttrUv1Float32
+    uint64_t colors;           // uint unorm8x4[] (4 B, optional)
+    uint64_t indices;          // uint[]
+    uint64_t nodes;            // GpuNode[nodeCount]
     uint attributeMask;
     uint nodeCount;
+    uint meshletGroupCount;
+    uint pad0;
 };
 
 static const uint kNodeFlagFlipWinding = 1u;
@@ -154,18 +170,13 @@ struct GpuPrimitive
 {
     uint firstMeshlet;
     uint meshletCount;
+    uint firstGroup;
+    uint groupCount;
     uint materialId; // absolute row of GpuFrameRoot.materials, kNoneIndex = default material (row 0)
     uint firstVertex;
     uint vertexCount;
     uint firstIndex;
     uint indexCount;
-};
-
-struct GpuVertex
-{
-    float3 pos;
-    float3 color;
-    float2 texCoord;
 };
 
 struct GpuMeshletDesc
@@ -175,6 +186,22 @@ struct GpuMeshletDesc
     uint vertexCount;
     uint triangleCount;
     float4 boundingSphere;
+};
+
+struct GpuMeshletBounds
+{
+    float3 aabbMin;
+    uint primitiveLocalIndex;
+    float3 aabbMax;
+    uint coneAxisCutoff; // 4x snorm8: coneAxis.xyz + coneCutoff (cutoff >= 127 disables cull)
+};
+
+struct GpuMeshletGroup
+{
+    float3 aabbMin;
+    uint firstMeshlet;
+    float3 aabbMax;
+    uint meshletCount; // <= 32
 };
 
 // GpuMaterial.flags; must match GpuMaterialFlag in src/core/pbr.hpp

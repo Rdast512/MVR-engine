@@ -589,6 +589,7 @@ void Device::createLogicalDevice()
                      // BC7/BC5 KTX2 textures from tools/gltf_ktx2
                      .textureCompressionBC = true,
                      .shaderInt64 = true,
+                     .shaderInt16 = true,
                  }},
             // vk::PhysicalDeviceVulkan11Features
             {
@@ -615,7 +616,7 @@ void Device::createLogicalDevice()
                 .runtimeDescriptorArray = true,
                 // Hi-Z min-reduction sampler
                 .samplerFilterMinmax = true,
-                // GpuVertex float3@0/12 packing with slang -fvk-use-scalar-layout
+                // SoA float3 / scalar BDA struct packing with slang -fvk-use-scalar-layout
                 .scalarBlockLayout = true,
                 .shaderSubgroupExtendedTypes = true,
                 .hostQueryReset = true,
