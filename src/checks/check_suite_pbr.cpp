@@ -359,6 +359,6 @@ namespace
         bool finished = false;
         bool ok = false;
     };
+    const CheckRunnerRegistrar kPbrSuiteRegistrar{"pbr_suite", []() -> std::unique_ptr<ICheckRunner>
+                                                  { return std::make_unique<PbrSuiteCheckRunner>(); }};
 } // namespace
-
-std::unique_ptr<ICheckRunner> createPbrSuiteRunner() { return std::make_unique<PbrSuiteCheckRunner>(); }

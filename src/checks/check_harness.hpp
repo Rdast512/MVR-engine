@@ -58,6 +58,16 @@ public:
     [[nodiscard]] virtual bool passed() const noexcept = 0;
 };
 
+using CheckRunnerFactory = std::unique_ptr<ICheckRunner> (*)();
+
+// Registers a named check runner plug-in into engine_checks without modifying check_harness.cpp.
+void registerCheckRunner(std::string_view name, CheckRunnerFactory factory);
+
+struct CheckRunnerRegistrar
+{
+    CheckRunnerRegistrar(std::string_view name, CheckRunnerFactory factory) { registerCheckRunner(name, factory); }
+};
+
 // Lifecycle coordinator invoked exclusively from Engine (engine_runtime) under #if ENGINE_BUILD_CHECKS.
 class CheckHarness
 {

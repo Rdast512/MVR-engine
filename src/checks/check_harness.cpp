@@ -8,11 +8,33 @@
 #include <string>
 #include <string_view>
 #include <utility>
-
-std::unique_ptr<ICheckRunner> createPbrSuiteRunner();
+#include <vector>
 
 namespace
 {
+    struct RunnerEntry
+    {
+        std::string_view name;
+        CheckRunnerFactory factory = nullptr;
+    };
+
+    [[nodiscard]] std::vector<RunnerEntry>& runnerRegistry()
+    {
+        static std::vector<RunnerEntry> entries;
+        return entries;
+    }
+
+    [[nodiscard]] std::string formatAvailableRunners()
+    {
+        std::string list;
+        for (const RunnerEntry& entry : runnerRegistry()) {
+            if (!list.empty()) {
+                list += ", ";
+            }
+            list += entry.name;
+        }
+        return list.empty() ? "(none)" : list;
+    }
     [[nodiscard]] uint32_t parseEnvUint(const char* name, uint32_t fallback)
     {
         const char* text = std::getenv(name);
@@ -94,17 +116,34 @@ namespace
         bool ok = false;
     };
 
+    const CheckRunnerRegistrar kSmokeRegistrar{"smoke", []() -> std::unique_ptr<ICheckRunner>
+                                               { return std::make_unique<SmokeCheckRunner>(); }};
+
     [[nodiscard]] std::unique_ptr<ICheckRunner> createRunner(std::string_view runnerName)
     {
-        if (runnerName == "smoke") {
-            return std::make_unique<SmokeCheckRunner>();
-        }
-        if (runnerName == "pbr_suite") {
-            return createPbrSuiteRunner();
+        for (const RunnerEntry& entry : runnerRegistry()) {
+            if (entry.name == runnerName && entry.factory != nullptr) {
+                return entry.factory();
+            }
         }
         return nullptr;
     }
 } // namespace
+
+void registerCheckRunner(std::string_view name, CheckRunnerFactory factory)
+{
+    if (name.empty() || factory == nullptr) {
+        return;
+    }
+    auto& entries = runnerRegistry();
+    for (RunnerEntry& entry : entries) {
+        if (entry.name == name) {
+            entry.factory = factory;
+            return;
+        }
+    }
+    entries.push_back(RunnerEntry{.name = name, .factory = factory});
+}
 
 CheckHarness::CheckHarness() = default;
 CheckHarness::~CheckHarness() = default;
@@ -132,7 +171,8 @@ void CheckHarness::afterInit(EngineCheckContext ctx)
 
     runner = createRunner(runnerName);
     if (!runner) {
-        logError(std::format("Unknown ENGINE_CHECK='{}' (available: smoke, pbr_suite)", runnerName), "Checks");
+        logError(std::format("Unknown ENGINE_CHECK='{}' (available: {})", runnerName, formatAvailableRunners()),
+                 "Checks");
         checkPassed = false;
         quitRequested = true;
         summaryLogged = true;

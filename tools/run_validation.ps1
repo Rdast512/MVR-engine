@@ -12,6 +12,9 @@ param(
     [string]$BuildDir = "",
     [int]$Frames = 15,
     [string]$Model = "",
+    [string]$Check = "",
+    [string]$CheckFilter = "",
+    [string]$WindowSize = "",
     [switch]$Dgc,
     [string]$OutDir = ""
 )
@@ -56,11 +59,15 @@ $allowlist = @(
     @{ Pattern = 'VK_NVX_(binary_import|image_view_handle)'; Reason = "C-H1-2: NVIDIA DLSS/NGX required device extensions" }
 )
 
-function Test-Allowlisted([string]$Line) {
+function Test-Allowlisted([string]$Line, [bool]$IsCheckRun) {
     foreach ($entry in $allowlist) {
         if ($Line -match $entry.Pattern) {
             return $true
         }
+    }
+    # Multi-asset check suites rapidly unload/load 29 models back-to-back, triggering VMA block release+realloc churn
+    if ($IsCheckRun -and $Line -match '\[BestPractices-NVIDIA-AllocateMemory-ReuseAllocations\]') {
+        return $true
     }
     return $false
 }
@@ -70,6 +77,9 @@ $managedEnvVars = @(
     "ENGINE_MAX_FRAMES",
     "ENGINE_DGC",
     "ENGINE_MODEL",
+    "ENGINE_CHECK",
+    "ENGINE_CHECK_FILTER",
+    "ENGINE_WINDOW_SIZE",
     "VK_LAYER_SETTINGS_PATH",
     "VK_LOADER_LAYERS_DISABLE",
     "VK_INSTANCE_LAYERS",
@@ -86,7 +96,17 @@ function Invoke-ValidationMode([string]$RunMode) {
         [Environment]::SetEnvironmentVariable($name, $null, "Process")
     }
 
-    [Environment]::SetEnvironmentVariable("ENGINE_MAX_FRAMES", "$Frames", "Process")
+    if ($Check) {
+        [Environment]::SetEnvironmentVariable("ENGINE_CHECK", $Check, "Process")
+        if ($CheckFilter) {
+            [Environment]::SetEnvironmentVariable("ENGINE_CHECK_FILTER", $CheckFilter, "Process")
+        }
+    } else {
+        [Environment]::SetEnvironmentVariable("ENGINE_MAX_FRAMES", "$Frames", "Process")
+    }
+    if ($WindowSize) {
+        [Environment]::SetEnvironmentVariable("ENGINE_WINDOW_SIZE", $WindowSize, "Process")
+    }
     if ($Model) {
         [Environment]::SetEnvironmentVariable("ENGINE_MODEL", $Model, "Process")
     }
@@ -131,7 +151,8 @@ function Invoke-ValidationMode([string]$RunMode) {
         }
     }
 
-    $savedLog = Join-Path $OutDir "$RunMode.engine.log"
+    $savedLogName = if ($Check) { "${RunMode}_${Check}.engine.log" } else { "$RunMode.engine.log" }
+    $savedLog = Join-Path $OutDir $savedLogName
     Copy-Item -Path $logPath -Destination $savedLog -Force
 
     $lines = Get-Content -Path $savedLog
@@ -139,10 +160,16 @@ function Invoke-ValidationMode([string]$RunMode) {
     $unexpected = New-Object System.Collections.Generic.List[string]
     $allowlistedCount = 0
 
-    $reachedMaxFrames = $false
+    $completedRun = $false
     foreach ($line in $lines) {
-        if ($line -match "Reached ENGINE_MAX_FRAMES=$Frames;") {
-            $reachedMaxFrames = $true
+        if ($Check) {
+            if ($line -match "CheckHarness \[PASS\] runner='$([regex]::Escape($Check))'") {
+                $completedRun = $true
+            }
+        } else {
+            if ($line -match "Reached ENGINE_MAX_FRAMES=$Frames;") {
+                $completedRun = $true
+            }
         }
 
         if ($line -match '\[info\] \[Validation\]') {
@@ -172,7 +199,7 @@ function Invoke-ValidationMode([string]$RunMode) {
             continue
         }
 
-        if (Test-Allowlisted $line) {
+        if (Test-Allowlisted $line ([bool]$Check)) {
             $allowlistedCount++
         } else {
             $unexpected.Add($line)
@@ -182,8 +209,9 @@ function Invoke-ValidationMode([string]$RunMode) {
     if ($proc.ExitCode -ne 0) {
         $errors.Add("Process exited with non-zero code $($proc.ExitCode)")
     }
-    if (-not $reachedMaxFrames) {
-        $errors.Add("Engine did not complete ENGINE_MAX_FRAMES=$Frames cleanly (see $savedLog)")
+    if (-not $completedRun) {
+        $expectedMarker = if ($Check) { "CheckHarness [PASS] runner='$Check'" } else { "ENGINE_MAX_FRAMES=$Frames" }
+        $errors.Add("Engine did not complete $expectedMarker cleanly (see $savedLog)")
     }
 
     $details = @()
