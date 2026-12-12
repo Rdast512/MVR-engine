@@ -315,7 +315,7 @@ int Engine::run()
             const EngineUi::PendingAction action =
                 ui->drawFrame({.fps = fps, .frameMs = frameMs}, renderer->debugView, renderer->availableDebugFeatures(),
                               renderer->cullingSettings(), renderer->cullingStats(), renderer->asyncComputeSettings(),
-                              renderer->asyncComputeStatus());
+                              renderer->asyncComputeStatus(), renderer->ptlasStats());
             if (action.unload) {
                 unloadModel(*action.unload);
             }

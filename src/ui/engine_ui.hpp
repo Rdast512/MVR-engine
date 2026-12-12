@@ -58,7 +58,7 @@ public:
     [[nodiscard]] PendingAction drawFrame(const FrameStats& stats, DebugViewSettings& debugView,
                                           uint32_t availableDebugFeatures, CullingSettings& cullingSettings,
                                           const CullingStats& cullingStats, AsyncComputeSettings& asyncSettings,
-                                          const AsyncComputeStatus& asyncStatus);
+                                          const AsyncComputeStatus& asyncStatus, const PtlasStats& ptlasStats);
     void setLoadStatus(std::string message, bool isError);
     void scanFolder();
 
@@ -71,7 +71,8 @@ private:
     void drawAssetsPanel() const;
     void drawDebugViewPanel(DebugViewSettings& debugView, uint32_t availableDebugFeatures);
     void drawCullingPanel(CullingSettings& cullingSettings, const CullingStats& cullingStats,
-                          AsyncComputeSettings& asyncSettings, const AsyncComputeStatus& asyncStatus) const;
+                          AsyncComputeSettings& asyncSettings, const AsyncComputeStatus& asyncStatus,
+                          const PtlasStats& ptlasStats) const;
 
     bool enabled = (ENGINE_ENABLE_IMGUI != 0);
     bool uiOpen = false;

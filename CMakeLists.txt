@@ -284,6 +284,7 @@ function(engine_add_slang_pass rel_path)
 endfunction()
 
 engine_add_slang_pass(passes/scene_update.slang ENTRIES sceneUpdateMain)
+engine_add_slang_pass(passes/ptlas_build_ops.slang ENTRIES ptlasBuildOpsMain)
 engine_add_slang_pass(passes/cull_instances.slang ENTRIES cullInstancesPhase1Main preparePhase1GroupDispatchMain cullInstancesPhase2Main preparePhase2GroupDispatchMain)
 engine_add_slang_pass(passes/cull_groups.slang ENTRIES cullGroupsPhase1Main)
 engine_add_slang_pass(passes/cull_clusters.slang ENTRIES cullClustersPhase2Main)

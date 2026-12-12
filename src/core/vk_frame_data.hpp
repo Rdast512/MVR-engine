@@ -32,7 +32,8 @@ public:
     void rebuildNodeInstanceLayout();
     // debugView: DebugViewSettings::packGpu() of the frame being recorded
     void updateFrame(uint32_t frameSlot, const GpuDebugView& debugView, vk::DeviceAddress visibleMeshletsAddress = 0,
-                     vk::DeviceAddress targetsAddress = 0, uint32_t frameIndex = 0);
+                     vk::DeviceAddress targetsAddress = 0, uint32_t frameIndex = 0, vk::DeviceAddress tlasAddress = 0,
+                     vk::DeviceAddress rayInstancesAddress = 0, uint32_t rayInstanceCount = 0);
 
     void tracyPlotResources() const;
 
@@ -55,7 +56,8 @@ private:
     void destroyInstanceUboBuffers();
     void destroyNodeInstanceBuffers();
     void writeFrameRoot(uint32_t frameSlot, const GpuDebugView& debugView, vk::DeviceAddress visibleMeshletsAddress,
-                        vk::DeviceAddress targetsAddress, uint32_t frameIndex);
+                        vk::DeviceAddress targetsAddress, uint32_t frameIndex, vk::DeviceAddress tlasAddress,
+                        vk::DeviceAddress rayInstancesAddress, uint32_t rayInstanceCount);
 
     const Device& device;
     const VkAllocator& allocator;

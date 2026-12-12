@@ -196,6 +196,26 @@ struct GpuDrawRecord
 };
 static_assert(sizeof(GpuDrawRecord) == 16);
 
+// GpuRayInstance::flags bits; mirrored in shaders/types.slang
+namespace GpuRayInstanceFlag
+{
+    inline constexpr uint32_t Active = 1u << 0;
+    inline constexpr uint32_t Opaque = 1u << 1;
+    inline constexpr uint32_t AlphaMask = 1u << 2;
+    inline constexpr uint32_t DoubleSided = 1u << 3;
+    inline constexpr uint32_t FlipWinding = 1u << 4;
+} // namespace GpuRayInstanceFlag
+
+// GPU-written metadata row per PTLAS instance (16 B); indexed by CommittedInstanceIndex()
+struct GpuRayInstance
+{
+    uint32_t nodeInstanceIndex = 0; // row in GpuFrameRoot::nodeInstances
+    uint32_t primitiveIndex = 0; // absolute row in GpuFrameRoot::primitives
+    uint32_t partitionIndex = 0; // assigned PTLAS partition (~0u = global)
+    uint32_t flags = 0; // GpuRayInstanceFlag bits
+};
+static_assert(sizeof(GpuRayInstance) == 16);
+
 struct LightDef
 {
     uint8_t type = 1;
@@ -422,17 +442,23 @@ struct GpuFrameRoot
     vk::DeviceAddress targets = 0;
     // GpuVisibleMeshlet[] written by GPU culling (0 when culling is inactive)
     vk::DeviceAddress visibleMeshlets = 0;
+    // GpuRayInstance[rayInstanceCount] written on GPU alongside PTLAS ops (0 when no RT instances)
+    vk::DeviceAddress rayInstances = 0;
     uint32_t lightCount = 0;
     uint32_t instanceCount = 0;
     uint32_t primitiveCount = 0;
     uint32_t nodeInstanceCount = 0;
+    uint32_t rayInstanceCount = 0;
     uint32_t frameIndex = 0;
     uint32_t pad0 = 0;
+    uint32_t pad1 = 0;
     GpuDebugView debugView{};
 };
-static_assert(sizeof(GpuFrameRoot) == 128);
+static_assert(sizeof(GpuFrameRoot) == 144);
 static_assert(offsetof(GpuFrameRoot, targets) == 72);
 static_assert(offsetof(GpuFrameRoot, visibleMeshlets) == 80);
-static_assert(offsetof(GpuFrameRoot, lightCount) == 88);
-static_assert(offsetof(GpuFrameRoot, frameIndex) == 104);
-static_assert(offsetof(GpuFrameRoot, debugView) == 112);
+static_assert(offsetof(GpuFrameRoot, rayInstances) == 88);
+static_assert(offsetof(GpuFrameRoot, lightCount) == 96);
+static_assert(offsetof(GpuFrameRoot, rayInstanceCount) == 112);
+static_assert(offsetof(GpuFrameRoot, frameIndex) == 116);
+static_assert(offsetof(GpuFrameRoot, debugView) == 128);

@@ -193,6 +193,22 @@ struct GpuDrawRecord
     uint pad0;
 };
 
+// GpuRayInstance.flags bits; must match GpuRayInstanceFlag in src/core/types.hpp
+static const uint kRayInstanceFlagActive      = 1u << 0;
+static const uint kRayInstanceFlagOpaque      = 1u << 1;
+static const uint kRayInstanceFlagAlphaMask   = 1u << 2;
+static const uint kRayInstanceFlagDoubleSided = 1u << 3;
+static const uint kRayInstanceFlagFlipWinding = 1u << 4;
+
+// GPU-written metadata row per PTLAS instance (16 B); indexed by CommittedInstanceIndex()
+struct GpuRayInstance
+{
+    uint nodeInstanceIndex;
+    uint primitiveIndex;
+    uint partitionIndex;
+    uint flags;
+};
+
 // GpuPrimitive.blasFlags bits; must match GpuPrimitiveBlasFlag in src/core/types.hpp
 static const uint kPrimBlasFlagOpaque      = 1u << 0;
 static const uint kPrimBlasFlagAlphaMask   = 1u << 1;
@@ -460,7 +476,7 @@ struct GpuTargets
     uint pad0;
 };
 
-// per-frame root, matches GpuFrameRoot in src/core/types.hpp (128 B)
+// per-frame root, matches GpuFrameRoot in src/core/types.hpp (144 B)
 struct GpuFrameRoot
 {
     uint64_t camera;
@@ -474,12 +490,15 @@ struct GpuFrameRoot
     uint64_t nodeInstances;   // GpuNodeInstance[nodeInstanceCount]
     uint64_t targets;         // GpuTargets (guide/composite heap indices + extents)
     uint64_t visibleMeshlets; // GpuVisibleMeshlet[] written by GPU culling
+    uint64_t rayInstances;    // GpuRayInstance[rayInstanceCount] written alongside PTLAS ops
     uint lightCount;
     uint instanceCount;
     uint primitiveCount;
     uint nodeInstanceCount;
+    uint rayInstanceCount;
     uint frameIndex;
     uint pad0;
+    uint pad1;
     GpuDebugView debugView;
 };
 

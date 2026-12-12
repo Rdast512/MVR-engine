@@ -134,7 +134,8 @@ void FrameData::rebuildNodeInstanceLayout()
 
 void FrameData::writeFrameRoot(uint32_t frameSlot, const GpuDebugView& debugView,
                                vk::DeviceAddress visibleMeshletsAddress, vk::DeviceAddress targetsAddress,
-                               uint32_t frameIndex)
+                               uint32_t frameIndex, vk::DeviceAddress tlasAddress,
+                               vk::DeviceAddress rayInstancesAddress, uint32_t rayInstanceCount)
 {
     *static_cast<GpuFrameRoot*>(frameRoots[frameSlot].mapped) = GpuFrameRoot{
         .camera = camera.cameraBufferAddresses[frameSlot],
@@ -144,26 +145,31 @@ void FrameData::writeFrameRoot(uint32_t frameSlot, const GpuDebugView& debugView
         .materials = assetBuffers.asset(AssetBuffer::Materials).address,
         .pbrExtensions = assetBuffers.asset(AssetBuffer::PbrExt).address,
         .lights = assetBuffers.asset(AssetBuffer::Lights).address,
-        .tlas = 0,
+        .tlas = tlasAddress,
         .nodeInstances = nodeInstanceAddresses[frameSlot],
         .targets = targetsAddress,
         .visibleMeshlets = visibleMeshletsAddress,
+        .rayInstances = rayInstancesAddress,
         .lightCount = lightStore.uploadedCount(),
         .instanceCount = objectStorage.size(),
         .primitiveCount = assetBuffers.uploadedCount(AssetBuffer::Primitives),
         .nodeInstanceCount = nodeInstanceCount,
+        .rayInstanceCount = rayInstanceCount,
         .frameIndex = frameIndex,
         .pad0 = 0,
+        .pad1 = 0,
         .debugView = debugView,
     };
 }
 
 void FrameData::updateFrame(uint32_t frameSlot, const GpuDebugView& debugView, vk::DeviceAddress visibleMeshletsAddress,
-                            vk::DeviceAddress targetsAddress, uint32_t frameIndex)
+                            vk::DeviceAddress targetsAddress, uint32_t frameIndex, vk::DeviceAddress tlasAddress,
+                            vk::DeviceAddress rayInstancesAddress, uint32_t rayInstanceCount)
 {
     ZoneScopedN("FrameData::updateFrame");
     ensureInstanceCapacity(objectStorage.size());
-    writeFrameRoot(frameSlot, debugView, visibleMeshletsAddress, targetsAddress, frameIndex);
+    writeFrameRoot(frameSlot, debugView, visibleMeshletsAddress, targetsAddress, frameIndex, tlasAddress,
+                   rayInstancesAddress, rayInstanceCount);
 
     // write-combined memory: whole rows, never read back; GPU scene_update expands into GpuNodeInstance[]
     auto* instances = static_cast<GpuObjectUB*>(instanceUbos[frameSlot].mapped);

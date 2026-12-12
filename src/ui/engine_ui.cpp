@@ -355,13 +355,11 @@ void EngineUi::setLoadStatus(std::string message, bool isError)
     isLoadStatusError = isError;
 }
 
-EngineUi::PendingAction EngineUi::drawFrame([[maybe_unused]] const FrameStats& stats,
-                                            [[maybe_unused]] DebugViewSettings& debugView,
-                                            [[maybe_unused]] uint32_t availableDebugFeatures,
-                                            [[maybe_unused]] CullingSettings& cullingSettings,
-                                            [[maybe_unused]] const CullingStats& cullingStats,
-                                            [[maybe_unused]] AsyncComputeSettings& asyncSettings,
-                                            [[maybe_unused]] const AsyncComputeStatus& asyncStatus)
+EngineUi::PendingAction EngineUi::drawFrame(
+    [[maybe_unused]] const FrameStats& stats, [[maybe_unused]] DebugViewSettings& debugView,
+    [[maybe_unused]] uint32_t availableDebugFeatures, [[maybe_unused]] CullingSettings& cullingSettings,
+    [[maybe_unused]] const CullingStats& cullingStats, [[maybe_unused]] AsyncComputeSettings& asyncSettings,
+    [[maybe_unused]] const AsyncComputeStatus& asyncStatus, [[maybe_unused]] const PtlasStats& ptlasStats)
 {
     PendingAction action{};
 #if ENGINE_ENABLE_IMGUI
@@ -387,7 +385,7 @@ EngineUi::PendingAction EngineUi::drawFrame([[maybe_unused]] const FrameStats& s
             drawLoadedModelsPanel();
             drawAssetsPanel();
             drawDebugViewPanel(debugView, availableDebugFeatures);
-            drawCullingPanel(cullingSettings, cullingStats, asyncSettings, asyncStatus);
+            drawCullingPanel(cullingSettings, cullingStats, asyncSettings, asyncStatus, ptlasStats);
         }
         ImGui::End();
     }
@@ -649,7 +647,8 @@ void EngineUi::drawDebugViewPanel([[maybe_unused]] DebugViewSettings& settings,
 void EngineUi::drawCullingPanel([[maybe_unused]] CullingSettings& cullingSettings,
                                 [[maybe_unused]] const CullingStats& cullingStats,
                                 [[maybe_unused]] AsyncComputeSettings& asyncSettings,
-                                [[maybe_unused]] const AsyncComputeStatus& asyncStatus) const
+                                [[maybe_unused]] const AsyncComputeStatus& asyncStatus,
+                                [[maybe_unused]] const PtlasStats& ptlasStats) const
 {
 #if ENGINE_ENABLE_IMGUI
     if (!ImGui::CollapsingHeader("Culling & Async")) {
@@ -665,6 +664,14 @@ void EngineUi::drawCullingPanel([[maybe_unused]] CullingSettings& cullingSetting
                         asyncStatus.activeThisFrame ? "Async Compute" : "Graphics (serial)",
                         static_cast<unsigned long long>(asyncStatus.timelineValue),
                         asyncStatus.occupancyPrioritySupported ? "on (0.25)" : "unsupported");
+    if (ptlasStats.valid) {
+        ImGui::TextDisabled("PTLAS: %u inst, %u part (global %u), %s | last ops: %u (%s)", ptlasStats.rayInstanceCount,
+                            ptlasStats.partitionCount, ptlasStats.globalPartitionCapacity,
+                            formatSize(ptlasStats.ptlasBytes).c_str(), ptlasStats.lastUpdatedOps,
+                            ptlasStats.lastBuildWasFull ? "full" : "in-place");
+    } else {
+        ImGui::TextDisabled("PTLAS: empty");
+    }
     ImGui::Separator();
 
     ImGui::Checkbox("Freeze culling", &cullingSettings.freezeCulling);

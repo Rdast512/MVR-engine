@@ -5,6 +5,7 @@ set(RENDER_SOURCES
     vk_hiz.cpp
     vk_renderer.cpp
     vk_shader_objects.cpp
+    ../rt/vk_ptlas.cpp
 )
 
 add_library(engine_render SHARED ${RENDER_SOURCES})

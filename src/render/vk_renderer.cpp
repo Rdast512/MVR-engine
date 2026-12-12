@@ -17,19 +17,21 @@
 #include <string_view>
 
 Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allocator, FrameSync& frameSync,
-                   const Scene& /*scene*/, const AssetBuffers& assetBuffers, FrameData& frameData,
+                   const Scene& scene, const AssetBuffers& assetBuffers, FrameData& frameData,
                    DescriptorManager& descriptorManager, ShaderObjects& shaderObjects, Camera& camera,
                    VkTracyContext* tracyContext, VkTracyContext* tracyComputeContext, bool imguiEnabled) :
-    device(device), swapChain(swapChain), allocator(allocator), frameSync(frameSync), assetBuffers(assetBuffers),
-    frameData(frameData), descriptorManager(descriptorManager), shaderObjects(shaderObjects), camera(camera),
-    dgc(device, allocator, descriptorManager, shaderObjects), hizPyramid(device, allocator, descriptorManager),
-    gpuCulling(device, allocator, descriptorManager), gbuffer(device, allocator, descriptorManager),
-    tracyContext(tracyContext), tracyComputeContext(tracyComputeContext), imguiEnabled(imguiEnabled)
+    device(device), swapChain(swapChain), allocator(allocator), frameSync(frameSync), scene(scene),
+    assetBuffers(assetBuffers), frameData(frameData), descriptorManager(descriptorManager),
+    shaderObjects(shaderObjects), camera(camera), dgc(device, allocator, descriptorManager, shaderObjects),
+    hizPyramid(device, allocator, descriptorManager), gpuCulling(device, allocator, descriptorManager),
+    gbuffer(device, allocator, descriptorManager), ptlas(device, allocator), tracyContext(tracyContext),
+    tracyComputeContext(tracyComputeContext), imguiEnabled(imguiEnabled)
 {
     dgc.init();
     hizPyramid.init(shaderObjects);
     gpuCulling.init(shaderObjects);
     gbuffer.init(shaderObjects);
+    ptlas.init(shaderObjects);
 
     if (const char* envAsync = std::getenv("ENGINE_ASYNC_COMPUTE"); envAsync != nullptr && *envAsync != '\0') {
         const std::string_view value(envAsync);
@@ -270,10 +272,12 @@ void Renderer::drawFrame()
     gpuCulling.beginFrame(currentFrame, camera, frameData, hizPyramid, swapChain.swapChainExtent);
     gbuffer.updateTargets(currentFrame, frameNumber, visBuffer.sampledHeapIndex, depthAttachment.sampledHeapIndex,
                           swapChain.swapChainExtent);
+    ptlas.beginFrame(currentFrame, frameData, scene, assetBuffers);
     {
         ZoneScopedN("UpdateUBO");
         frameData.updateFrame(currentFrame, debugView.packGpu(), gpuCulling.visibleMeshletsAddress(currentFrame),
-                              gbuffer.targetsAddress(currentFrame), frameNumber);
+                              gbuffer.targetsAddress(currentFrame), frameNumber, ptlas.tlasAddress(),
+                              ptlas.rayInstancesAddress(), ptlas.instanceCount());
     }
 
     asyncActiveThisFrame = asyncSettings.enabled && device.hasDedicatedComputeQueue() &&
@@ -707,13 +711,8 @@ void Renderer::recordAsyncComputePasses(const vk::raii::CommandBuffer& cmd, bool
 
     {
         ZoneScopedN("AsyncRtPrep");
-#ifdef TRACY_ENABLE
         VkTracyContext* activeCtx = onAsyncQueue ? tracyComputeContext : tracyContext;
-        const bool gpuTrace = activeCtx != nullptr && activeCtx->isActive();
-        TracyVkCtx const gpuCtx = gpuTrace ? activeCtx->getHandle() : nullptr;
-        TracyVkNamedZone(gpuCtx, gpuZoneAsyncRtPrep, *cmd, "GPU_AsyncRtPrep", gpuTrace);
-#endif
-        // M2.3+ PTLAS build and M3+ light-grid / env-map prep execute here on the async compute queue
+        ptlas.recordUpdate(cmd, currentFrame, frameData.frameRootAddress(currentFrame), activeCtx);
     }
 
     if (onAsyncQueue && tracyComputeContext) {

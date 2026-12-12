@@ -1,4 +1,5 @@
 #pragma once
+#include "../rt/vk_ptlas.hpp"
 #include "core/vk_allocator.hpp"
 #include "core/vk_asset_buffers.hpp"
 #include "core/vk_descriptors.hpp"
@@ -60,6 +61,8 @@ public:
     [[nodiscard]] const CullingStats& cullingStats() const noexcept { return gpuCulling.stats(); }
     [[nodiscard]] AsyncComputeSettings& asyncComputeSettings() noexcept { return asyncSettings; }
     [[nodiscard]] AsyncComputeStatus asyncComputeStatus() const noexcept;
+    [[nodiscard]] const PtlasStats& ptlasStats() const noexcept { return ptlas.stats(); }
+    [[nodiscard]] vk::DeviceAddress tlasAddress() const noexcept { return ptlas.tlasAddress(); }
     // one-shot copy of the next frame's resolved swapchain image into dstBuffer before present
     void requestSwapchainCopy(vk::Buffer dstBuffer) noexcept { pendingSwapchainCopyBuffer = dstBuffer; }
     // live bitmask of DebugViewFeature::* subsystems currently active
@@ -104,6 +107,7 @@ private:
     SwapChain& swapChain;
     const VkAllocator& allocator;
     FrameSync& frameSync;
+    const Scene& scene;
     const AssetBuffers& assetBuffers;
     FrameData& frameData;
     DescriptorManager& descriptorManager;
@@ -113,6 +117,7 @@ private:
     HiZPyramid hizPyramid;
     GpuCulling gpuCulling;
     GBuffer gbuffer;
+    PtlasScene ptlas;
     VkTracyContext* tracyContext = nullptr;
     VkTracyContext* tracyComputeContext = nullptr;
     // unused when imgui is compiled out
