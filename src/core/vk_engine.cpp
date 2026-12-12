@@ -162,13 +162,25 @@ void Engine::initialize()
                            tracySetupCommandBuffers.front(), "Graphics Queue");
     }
 
+    if (device->hasDedicatedComputeQueue()) {
+        tracyComputeContext = std::make_unique<VkTracyContext>();
+        const vk::CommandBufferAllocateInfo tracyComputeSetupInfo{
+            .commandPool = *frameSync->computeCommandPool,
+            .level = vk::CommandBufferLevel::ePrimary,
+            .commandBufferCount = 1,
+        };
+        vk::raii::CommandBuffers tracyComputeSetupCmds(device->vkdevice, tracyComputeSetupInfo);
+        tracyComputeContext->init(device->instance, device->physicalDevice, device->vkdevice, device->computeQueue,
+                                  tracyComputeSetupCmds.front(), "Async Compute Queue");
+    }
+
     shaderObjects = std::make_unique<ShaderObjects>(device->vkdevice);
     shaderObjects->init();
 
     constexpr bool kImGuiEnabled = (ENGINE_ENABLE_IMGUI != 0);
-    renderer =
-        std::make_unique<Renderer>(*device, *swapChain, *allocator, *frameSync, *scene, *assetBuffers, *frameData,
-                                   *descriptorManager, *shaderObjects, *camera, tracyContext.get(), kImGuiEnabled);
+    renderer = std::make_unique<Renderer>(*device, *swapChain, *allocator, *frameSync, *scene, *assetBuffers,
+                                          *frameData, *descriptorManager, *shaderObjects, *camera, tracyContext.get(),
+                                          tracyComputeContext.get(), kImGuiEnabled);
     renderer->rebuildSwapchainResources();
 
     ui = std::make_unique<EngineUi>(window, *device, *swapChain, *scene, *assetBuffers, *textureManager);
@@ -302,7 +314,8 @@ int Engine::run()
         if (ui->isEnabled() && !checkActive) {
             const EngineUi::PendingAction action =
                 ui->drawFrame({.fps = fps, .frameMs = frameMs}, renderer->debugView, renderer->availableDebugFeatures(),
-                              renderer->cullingSettings(), renderer->cullingStats());
+                              renderer->cullingSettings(), renderer->cullingStats(), renderer->asyncComputeSettings(),
+                              renderer->asyncComputeStatus());
             if (action.unload) {
                 unloadModel(*action.unload);
             }
@@ -504,6 +517,10 @@ void Engine::cleanup()
     checkHarness.reset();
 #endif
 
+    if (tracyComputeContext) {
+        tracyComputeContext->shutdown();
+        tracyComputeContext.reset();
+    }
     if (tracyContext) {
         tracyContext->shutdown();
         tracyContext.reset();
@@ -518,7 +535,9 @@ void Engine::cleanup()
     // command buffers go before the resources they reference
     if (frameSync) {
         frameSync->commandBuffers.clear();
+        frameSync->postRtCommandBuffers.clear();
         frameSync->transferCommandBuffer.clear();
+        frameSync->computeCommandBuffers.clear();
     }
 
     renderer.reset();

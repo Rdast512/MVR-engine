@@ -1,15 +1,19 @@
 #pragma once
+#include "Constants.h"
 #include "vk_device.hpp"
 
+#include <array>
 #include <cstdint>
 #include <vector>
 #include <vulkan/vulkan_raii.hpp>
 
-// fences, semaphores and command buffers of the frame slots, plus the command buffer for load-time work
-class FrameSync {
+// Fences, binary & timeline semaphores, and graphics / transfer / async-compute command buffers.
+class FrameSync
+{
 public:
     // command buffer and the queue it is submitted to
-    struct OneTimeCommands {
+    struct OneTimeCommands
+    {
         vk::raii::CommandBuffer& cmd;
         const vk::raii::Queue& queue;
     };
@@ -21,8 +25,10 @@ public:
     FrameSync(FrameSync&&) = delete;
     FrameSync& operator=(FrameSync&&) = delete;
 
-    // device idle: recreates every fence (signaled) and semaphore; one present signal per swapchain image
+    // device idle: recreates every fence (signaled), binary semaphore, and timeline semaphore (value = 0)
     void recreate(uint32_t swapChainImageCount);
+    // blocks host until rtTimelineSemaphore reaches value (no-op when value == 0)
+    void waitRtTimeline(uint64_t value) const;
     // load-time copies: the transfer pool when a transfer family exists, frame slot 0's buffer otherwise
     [[nodiscard]] OneTimeCommands oneTimeCommands();
 
@@ -30,11 +36,23 @@ public:
     std::vector<vk::raii::Semaphore> presentCompleteSemaphore;
     std::vector<vk::raii::Semaphore> renderFinishedSemaphore;
     std::vector<vk::raii::Fence> inFlightFences;
+
+    // Vulkan 1.4 timeline semaphore coordinating async compute (PTLAS/lights) <-> graphics
+    vk::raii::Semaphore rtTimelineSemaphore = nullptr;
+    uint64_t rtTimelineValue = 0;
+    uint64_t lastGfxRtDoneValue = 0;
+    std::array<uint64_t, MAX_FRAMES_IN_FLIGHT> slotAsyncDoneValue{};
+
     // declared before the buffers: destroyed after them
     vk::raii::CommandPool commandPool = nullptr;
     vk::raii::CommandPool transferCommandPool = nullptr;
+    vk::raii::CommandPool computeCommandPool = nullptr;
+    // graphics Pre-RT (or full frame when async compute is off)
     std::vector<vk::raii::CommandBuffer> commandBuffers;
+    // graphics Post-RT (waits on rtTimelineSemaphore + presentCompleteSemaphore when async compute is on)
+    std::vector<vk::raii::CommandBuffer> postRtCommandBuffers;
     std::vector<vk::raii::CommandBuffer> transferCommandBuffer;
+    std::vector<vk::raii::CommandBuffer> computeCommandBuffers;
 
 private:
     void createCommandPool();

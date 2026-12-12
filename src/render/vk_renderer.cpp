@@ -19,17 +19,30 @@
 Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allocator, FrameSync& frameSync,
                    const Scene& /*scene*/, const AssetBuffers& assetBuffers, FrameData& frameData,
                    DescriptorManager& descriptorManager, ShaderObjects& shaderObjects, Camera& camera,
-                   VkTracyContext* tracyContext, bool imguiEnabled) :
+                   VkTracyContext* tracyContext, VkTracyContext* tracyComputeContext, bool imguiEnabled) :
     device(device), swapChain(swapChain), allocator(allocator), frameSync(frameSync), assetBuffers(assetBuffers),
     frameData(frameData), descriptorManager(descriptorManager), shaderObjects(shaderObjects), camera(camera),
     dgc(device, allocator, descriptorManager, shaderObjects), hizPyramid(device, allocator, descriptorManager),
     gpuCulling(device, allocator, descriptorManager), gbuffer(device, allocator, descriptorManager),
-    tracyContext(tracyContext), imguiEnabled(imguiEnabled)
+    tracyContext(tracyContext), tracyComputeContext(tracyComputeContext), imguiEnabled(imguiEnabled)
 {
     dgc.init();
     hizPyramid.init(shaderObjects);
     gpuCulling.init(shaderObjects);
     gbuffer.init(shaderObjects);
+
+    if (const char* envAsync = std::getenv("ENGINE_ASYNC_COMPUTE"); envAsync != nullptr && *envAsync != '\0') {
+        const std::string_view value(envAsync);
+        if (value == "0" || value == "false" || value == "off") {
+            asyncSettings.enabled = false;
+        } else if (value == "1" || value == "true" || value == "on") {
+            asyncSettings.enabled = true;
+        }
+    }
+    logInfo(std::format("Async compute for RT/lights: {} (dedicatedComputeQueue={} family={}, occupancyPriority={})",
+                        asyncSettings.enabled ? "ON" : "OFF", device.hasDedicatedComputeQueue(), device.computeIndex,
+                        device.capabilities.hasComputeOccupancyPriority),
+            "Renderer");
 
     // ENGINE_DEBUG_VIEW=<name> selects an initial debug view for captures and automated runs
     if (const char* envView = std::getenv("ENGINE_DEBUG_VIEW"); envView != nullptr && *envView != '\0') {
@@ -68,6 +81,22 @@ Renderer::~Renderer()
 }
 
 void Renderer::setTracyContext(VkTracyContext* tracyContextIn) { tracyContext = tracyContextIn; }
+
+void Renderer::setTracyComputeContext(VkTracyContext* tracyComputeContextIn)
+{
+    tracyComputeContext = tracyComputeContextIn;
+}
+
+AsyncComputeStatus Renderer::asyncComputeStatus() const noexcept
+{
+    return AsyncComputeStatus{
+        .dedicatedQueueAvailable = device.hasDedicatedComputeQueue(),
+        .computeQueueFamily = device.computeIndex,
+        .occupancyPrioritySupported = device.capabilities.hasComputeOccupancyPriority,
+        .activeThisFrame = asyncActiveThisFrame,
+        .timelineValue = frameSync.rtTimelineValue,
+    };
+}
 
 bool Renderer::hasStencilComponent(vk::Format format) noexcept
 {
@@ -178,6 +207,8 @@ void Renderer::createDepthResources()
 void Renderer::rebuildSwapchainResources()
 {
     frameSync.recreate(static_cast<uint32_t>(swapChain.swapChainImages.size()));
+    asyncActiveThisFrame = false;
+    wasAsyncActive = false;
     createVisResources();
     createDepthResources();
     hizPyramid.recreate(swapChain.swapChainExtent);
@@ -201,12 +232,13 @@ void Renderer::drawFrame()
     auto& swapChainKHR = swapChain.swapChain;
     auto& fence = *frameSync.inFlightFences[currentFrame];
     auto& presentSemaphore = *frameSync.presentCompleteSemaphore[currentFrame];
-    auto& commandBuffer = frameSync.commandBuffers[currentFrame];
+    auto& preCmd = frameSync.commandBuffers[currentFrame];
 
     {
         ZoneScopedN("FenceWait");
         while (vk::Result::eTimeout == deviceRef.waitForFences(fence, vk::True, UINT64_MAX))
             ;
+        frameSync.waitRtTimeline(frameSync.slotAsyncDoneValue[currentFrame]);
     }
 
     // after the fence: this slot's camera buffer is no longer read by the GPU
@@ -244,33 +276,149 @@ void Renderer::drawFrame()
                               gbuffer.targetsAddress(currentFrame), frameNumber);
     }
 
-    deviceRef.resetFences(fence);
-    commandBuffer.reset();
-    {
-        ZoneScopedN("RecordCommandBuffer");
-        recordCommandBuffer(imageIndex);
+    asyncActiveThisFrame = asyncSettings.enabled && device.hasDedicatedComputeQueue() &&
+        !frameSync.computeCommandBuffers.empty() && !frameSync.postRtCommandBuffers.empty() &&
+        (*frameSync.rtTimelineSemaphore != nullptr);
+
+    // drain any in-flight async work from the other frame slot before switching to serial graphics execution
+    if (!asyncActiveThisFrame && wasAsyncActive) {
+        frameSync.waitRtTimeline(frameSync.rtTimelineValue);
     }
 
-    const vk::SemaphoreSubmitInfo waitSemaphoreInfo = {.semaphore = presentSemaphore,
-                                                       .stageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput};
-
-    const vk::CommandBufferSubmitInfo commandBufferInfo = {.commandBuffer = *commandBuffer};
+    deviceRef.resetFences(fence);
 
     auto& renderSemaphore = *frameSync.renderFinishedSemaphore[imageIndex];
-    // eAllCommands covers TransitionToPresent's dstStage=eNone layout transition before present
-    const vk::SemaphoreSubmitInfo signalSemaphoreInfo = {.semaphore = renderSemaphore,
-                                                         .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
+    if (asyncActiveThisFrame) {
+        auto& computeCmd = frameSync.computeCommandBuffers[currentFrame];
+        auto& postCmd = frameSync.postRtCommandBuffers[currentFrame];
+        computeCmd.reset();
+        preCmd.reset();
+        postCmd.reset();
 
-    const vk::SubmitInfo2 submitInfo{.waitSemaphoreInfoCount = 1,
-                                     .pWaitSemaphoreInfos = &waitSemaphoreInfo,
-                                     .commandBufferInfoCount = 1,
-                                     .pCommandBufferInfos = &commandBufferInfo,
-                                     .signalSemaphoreInfoCount = 1,
-                                     .pSignalSemaphoreInfos = &signalSemaphoreInfo};
-    {
-        ZoneScopedN("QueueSubmit");
-        graphicsQueue.submit2(submitInfo, fence);
+        {
+            ZoneScopedN("RecordCommandBuffers");
+            computeCmd.begin({});
+            recordAsyncComputePasses(computeCmd, true);
+            computeCmd.end();
+
+            preCmd.begin({});
+            recordPreRtPasses(preCmd);
+            preCmd.end();
+
+            postCmd.begin({});
+            recordPostRtPasses(postCmd, imageIndex);
+            postCmd.end();
+        }
+
+        const uint64_t asyncWaitValue = frameSync.lastGfxRtDoneValue;
+        const uint64_t rtReadyValue = ++frameSync.rtTimelineValue;
+        const uint64_t gfxDoneValue = ++frameSync.rtTimelineValue;
+        frameSync.slotAsyncDoneValue[currentFrame] = rtReadyValue;
+        frameSync.lastGfxRtDoneValue = gfxDoneValue;
+
+        const vk::SemaphoreSubmitInfo asyncWaitInfo{
+            .semaphore = *frameSync.rtTimelineSemaphore,
+            .value = asyncWaitValue,
+            .stageMask =
+                vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
+        };
+        const vk::CommandBufferSubmitInfo computeCmdInfo{.commandBuffer = *computeCmd};
+        const vk::SemaphoreSubmitInfo asyncSignalInfo{
+            .semaphore = *frameSync.rtTimelineSemaphore,
+            .value = rtReadyValue,
+            .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        };
+        const vk::SubmitInfo2 asyncSubmitInfo{
+            .waitSemaphoreInfoCount = asyncWaitValue > 0u ? 1u : 0u,
+            .pWaitSemaphoreInfos = asyncWaitValue > 0u ? &asyncWaitInfo : nullptr,
+            .commandBufferInfoCount = 1u,
+            .pCommandBufferInfos = &computeCmdInfo,
+            .signalSemaphoreInfoCount = 1u,
+            .pSignalSemaphoreInfos = &asyncSignalInfo,
+        };
+
+        // Pre-RT runs with zero waits to overlap async compute and swapchain acquire; Post-RT joins both
+        const vk::CommandBufferSubmitInfo preCmdInfo{.commandBuffer = *preCmd};
+        const vk::CommandBufferSubmitInfo postCmdInfo{.commandBuffer = *postCmd};
+        const std::array<vk::SemaphoreSubmitInfo, 2> postWaitInfos = {
+            vk::SemaphoreSubmitInfo{
+                .semaphore = *frameSync.rtTimelineSemaphore,
+                .value = rtReadyValue,
+                .stageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            },
+            vk::SemaphoreSubmitInfo{
+                .semaphore = presentSemaphore,
+                .stageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+            },
+        };
+        // eAllCommands covers TransitionToPresent's dstStage=eNone layout transition and releases RT resources
+        const std::array<vk::SemaphoreSubmitInfo, 2> postSignalInfos = {
+            vk::SemaphoreSubmitInfo{
+                .semaphore = renderSemaphore,
+                .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            },
+            vk::SemaphoreSubmitInfo{
+                .semaphore = *frameSync.rtTimelineSemaphore,
+                .value = gfxDoneValue,
+                .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            },
+        };
+        const std::array<vk::SubmitInfo2, 2> gfxSubmits = {
+            vk::SubmitInfo2{
+                .commandBufferInfoCount = 1u,
+                .pCommandBufferInfos = &preCmdInfo,
+            },
+            vk::SubmitInfo2{
+                .waitSemaphoreInfoCount = static_cast<uint32_t>(postWaitInfos.size()),
+                .pWaitSemaphoreInfos = postWaitInfos.data(),
+                .commandBufferInfoCount = 1u,
+                .pCommandBufferInfos = &postCmdInfo,
+                .signalSemaphoreInfoCount = static_cast<uint32_t>(postSignalInfos.size()),
+                .pSignalSemaphoreInfos = postSignalInfos.data(),
+            },
+        };
+
+        {
+            ZoneScopedN("QueueSubmit");
+            device.computeQueue.submit2(asyncSubmitInfo, nullptr);
+            graphicsQueue.submit2(gfxSubmits, fence);
+        }
+    } else {
+        preCmd.reset();
+        {
+            ZoneScopedN("RecordCommandBuffer");
+            preCmd.begin({});
+            recordPreRtPasses(preCmd);
+            recordAsyncComputePasses(preCmd, false);
+            recordPostRtPasses(preCmd, imageIndex);
+            preCmd.end();
+        }
+        frameSync.slotAsyncDoneValue[currentFrame] = 0;
+
+        const vk::SemaphoreSubmitInfo waitSemaphoreInfo = {
+            .semaphore = presentSemaphore,
+            .stageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+        };
+        const vk::CommandBufferSubmitInfo commandBufferInfo = {.commandBuffer = *preCmd};
+        // eAllCommands covers TransitionToPresent's dstStage=eNone layout transition before present
+        const vk::SemaphoreSubmitInfo signalSemaphoreInfo = {
+            .semaphore = renderSemaphore,
+            .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        };
+        const vk::SubmitInfo2 submitInfo{
+            .waitSemaphoreInfoCount = 1u,
+            .pWaitSemaphoreInfos = &waitSemaphoreInfo,
+            .commandBufferInfoCount = 1u,
+            .pCommandBufferInfos = &commandBufferInfo,
+            .signalSemaphoreInfoCount = 1u,
+            .pSignalSemaphoreInfos = &signalSemaphoreInfo,
+        };
+        {
+            ZoneScopedN("QueueSubmit");
+            graphicsQueue.submit2(submitInfo, fence);
+        }
     }
+    wasAsyncActive = asyncActiveThisFrame;
 
     const vk::PresentInfoKHR presentInfoKHR{.waitSemaphoreCount = 1,
                                             .pWaitSemaphores = &renderSemaphore,
@@ -292,17 +440,13 @@ void Renderer::drawFrame()
     currentFrame = (currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
 }
 
-void Renderer::recordCommandBuffer(uint32_t imageIndex)
+void Renderer::recordPreRtPasses(const vk::raii::CommandBuffer& cmd)
 {
     ZoneScoped;
-    auto& cmd = frameSync.commandBuffers[currentFrame];
-
 #ifdef TRACY_ENABLE
     const bool gpuTrace = tracyContext != nullptr && tracyContext->isActive();
     TracyVkCtx const gpuCtx = gpuTrace ? tracyContext->getHandle() : nullptr;
 #endif
-
-    cmd.begin({});
 
     const vk::ImageSubresourceRange colorRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
     vk::ImageAspectFlags depthBarrierAspect = vk::ImageAspectFlagBits::eDepth;
@@ -320,23 +464,13 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
         gpuCulling.recordSceneUpdate(cmd, currentFrame, frameData);
     }
 
-    // 2. Prepare shared 1x visBuffer (eDontCare), 1x depthAttachment (eClear), and swapchain image
+    // 2. Prepare shared 1x visBuffer (eDontCare) and 1x depthAttachment (eClear); swapchain waits for Post-RT
     {
         ZoneScopedN("TransitionToRender");
 #ifdef TRACY_ENABLE
         TracyVkNamedZone(gpuCtx, gpuZoneTransitionToRender, *cmd, "GPU_TransitionToRender", gpuTrace);
 #endif
-        const std::array<vk::ImageMemoryBarrier2, 3> preRenderBarriers = {
-            vk::ImageMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                                    .srcAccessMask = vk::AccessFlagBits2::eNone,
-                                    .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                                    .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-                                    .oldLayout = vk::ImageLayout::eUndefined,
-                                    .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
-                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                    .image = swapChain.swapChainImages[imageIndex],
-                                    .subresourceRange = colorRange},
+        const std::array<vk::ImageMemoryBarrier2, 2> preRenderBarriers = {
             vk::ImageMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eFragmentShader |
                                         vk::PipelineStageFlagBits2::eComputeShader |
                                         vk::PipelineStageFlagBits2::eColorAttachmentOutput,
@@ -374,7 +508,6 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
     const bool useDgc = gpuCulling.isUsingDgcThisFrame();
     const bool runPhase2 = gpuCulling.shouldRunPhase2();
     const bool rebuildHiZ = gpuCulling.shouldRebuildHiZ();
-    const bool isHiZDebug = (debugView.view == DebugView::HiZPyramid);
     const vk::Viewport viewport(0.0f, 0.0f, static_cast<float>(swapChain.swapChainExtent.width),
                                 static_cast<float>(swapChain.swapChainExtent.height), 0.0f, 1.0f);
     const vk::Rect2D scissor(vk::Offset2D(0, 0), swapChain.swapChainExtent);
@@ -559,8 +692,64 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
         gbuffer.recordResolve(cmd, frameNumber, frameData.frameRootAddress(currentFrame), *visBuffer.image,
                               *depthAttachment.image);
     }
+}
 
-    // 8. Fullscreen composite / Hi-Z debug + 1x ImGui directly into swapchain image
+void Renderer::recordAsyncComputePasses(const vk::raii::CommandBuffer& cmd, bool onAsyncQueue)
+{
+    ZoneScoped;
+    if (onAsyncQueue && device.capabilities.hasComputeOccupancyPriority) {
+        // yield SMs to overlapping graphics VisRaster/VisResolve work on the graphics queue
+        cmd.setComputeOccupancyPriorityNV(vk::ComputeOccupancyPriorityParametersNV{
+            .occupancyPriority = asyncSettings.occupancyPriority,
+            .occupancyThrottling = 0.0f,
+        });
+    }
+
+    {
+        ZoneScopedN("AsyncRtPrep");
+#ifdef TRACY_ENABLE
+        VkTracyContext* activeCtx = onAsyncQueue ? tracyComputeContext : tracyContext;
+        const bool gpuTrace = activeCtx != nullptr && activeCtx->isActive();
+        TracyVkCtx const gpuCtx = gpuTrace ? activeCtx->getHandle() : nullptr;
+        TracyVkNamedZone(gpuCtx, gpuZoneAsyncRtPrep, *cmd, "GPU_AsyncRtPrep", gpuTrace);
+#endif
+        // M2.3+ PTLAS build and M3+ light-grid / env-map prep execute here on the async compute queue
+    }
+
+    if (onAsyncQueue && tracyComputeContext) {
+        ZoneScopedN("TracyVkCollectCompute");
+        tracyComputeContext->collect(cmd);
+    }
+}
+
+void Renderer::recordPostRtPasses(vk::raii::CommandBuffer& cmd, uint32_t imageIndex)
+{
+    ZoneScoped;
+#ifdef TRACY_ENABLE
+    const bool gpuTrace = tracyContext != nullptr && tracyContext->isActive();
+    TracyVkCtx const gpuCtx = gpuTrace ? tracyContext->getHandle() : nullptr;
+#endif
+
+    const vk::ImageSubresourceRange colorRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+    const bool isHiZDebug = (debugView.view == DebugView::HiZPyramid);
+    const vk::Viewport viewport(0.0f, 0.0f, static_cast<float>(swapChain.swapChainExtent.width),
+                                static_cast<float>(swapChain.swapChainExtent.height), 0.0f, 1.0f);
+    const vk::Rect2D scissor(vk::Offset2D(0, 0), swapChain.swapChainExtent);
+
+    // 8. Transition acquired swapchain image for final composite + ImGui
+    {
+        ZoneScopedN("TransitionSwapchain");
+#ifdef TRACY_ENABLE
+        TracyVkNamedZone(gpuCtx, gpuZoneTransitionSwapchain, *cmd, "GPU_TransitionSwapchain", gpuTrace);
+#endif
+        transitionImageLayout(&cmd, swapChain.swapChainImages[imageIndex], vk::ImageLayout::eUndefined,
+                              vk::ImageLayout::eColorAttachmentOptimal, colorRange, VK_QUEUE_FAMILY_IGNORED,
+                              VK_QUEUE_FAMILY_IGNORED, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                              vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::AccessFlagBits2::eNone,
+                              vk::AccessFlagBits2::eColorAttachmentWrite);
+    }
+
+    // 9. Fullscreen composite / Hi-Z debug + 1x ImGui directly into swapchain image (M2.3+ RT runs prior)
     {
         ZoneScopedN("VisComposite");
 #ifdef TRACY_ENABLE
@@ -610,7 +799,7 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
         cmd.endRendering();
     }
 
-    // 8. Transition swapchain image to present (or copy for automated checks first)
+    // 10. Transition swapchain image to present (or copy for automated checks first)
     {
         ZoneScopedN("TransitionToPresent");
 #ifdef TRACY_ENABLE
@@ -655,8 +844,6 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
         ZoneScopedN("TracyVkCollect");
         tracyContext->collect(cmd);
     }
-
-    cmd.end();
 }
 
 void Renderer::waitIdle() const { device.vkdevice.waitIdle(); }

@@ -121,10 +121,10 @@ public:
     uint32_t presentIndex = 0; ///< Queue family index of the present queue.
 
     /// True when transfer work has its own queue family (separate pool / command buffers).
-    [[nodiscard]] bool hasDedicatedTransferQueue() const noexcept
-    {
-        return transferIndex != graphicsIndex;
-    }
+    [[nodiscard]] bool hasDedicatedTransferQueue() const noexcept { return transferIndex != graphicsIndex; }
+
+    /// True when async compute work has its own queue family (separate pool / command buffers).
+    [[nodiscard]] bool hasDedicatedComputeQueue() const noexcept { return computeIndex != graphicsIndex; }
 
     HardwareCapabilities capabilities =
         HardwareCapabilities{}; ///< Cached hardware capability support flags (e.g., ray-tracing, mesh shaders).

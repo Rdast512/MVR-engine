@@ -15,13 +15,29 @@
 
 class VkTracyContext;
 
+struct AsyncComputeSettings
+{
+    bool enabled = true;
+    float occupancyPriority = VK_COMPUTE_OCCUPANCY_PRIORITY_LOW_NV;
+};
+
+struct AsyncComputeStatus
+{
+    bool dedicatedQueueAvailable = false;
+    uint32_t computeQueueFamily = 0;
+    bool occupancyPrioritySupported = false;
+    bool activeThisFrame = false;
+    uint64_t timelineValue = 0;
+};
+
 class Renderer
 {
 public:
     Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allocator, FrameSync& frameSync,
              const Scene& scene, const AssetBuffers& assetBuffers, FrameData& frameData,
              DescriptorManager& descriptorManager, ShaderObjects& shaderObjects, Camera& camera,
-             VkTracyContext* tracyContext = nullptr, bool imguiEnabled = false);
+             VkTracyContext* tracyContext = nullptr, VkTracyContext* tracyComputeContext = nullptr,
+             bool imguiEnabled = false);
     ~Renderer();
 
     Renderer(const Renderer&) = delete;
@@ -30,6 +46,7 @@ public:
     Renderer& operator=(Renderer&&) = delete;
 
     void setTracyContext(VkTracyContext* tracyContextIn);
+    void setTracyComputeContext(VkTracyContext* tracyComputeContextIn);
     void rebuildSwapchainResources();
     void drawFrame();
     void waitIdle() const;
@@ -41,6 +58,8 @@ public:
     [[nodiscard]] uint32_t depthSampledHeapIndex() const noexcept { return depthAttachment.sampledHeapIndex; }
     [[nodiscard]] CullingSettings& cullingSettings() noexcept { return gpuCulling.settings; }
     [[nodiscard]] const CullingStats& cullingStats() const noexcept { return gpuCulling.stats(); }
+    [[nodiscard]] AsyncComputeSettings& asyncComputeSettings() noexcept { return asyncSettings; }
+    [[nodiscard]] AsyncComputeStatus asyncComputeStatus() const noexcept;
     // one-shot copy of the next frame's resolved swapchain image into dstBuffer before present
     void requestSwapchainCopy(vk::Buffer dstBuffer) noexcept { pendingSwapchainCopyBuffer = dstBuffer; }
     // live bitmask of DebugViewFeature::* subsystems currently active
@@ -71,7 +90,9 @@ private:
         const char* debugName;
     };
 
-    void recordCommandBuffer(uint32_t imageIndex);
+    void recordPreRtPasses(const vk::raii::CommandBuffer& cmd);
+    void recordAsyncComputePasses(const vk::raii::CommandBuffer& cmd, bool onAsyncQueue);
+    void recordPostRtPasses(vk::raii::CommandBuffer& cmd, uint32_t imageIndex);
     void createVisResources();
     void createDepthResources();
     void createAttachment(AttachmentImage& target, const AttachmentDesc& desc);
@@ -93,8 +114,13 @@ private:
     GpuCulling gpuCulling;
     GBuffer gbuffer;
     VkTracyContext* tracyContext = nullptr;
+    VkTracyContext* tracyComputeContext = nullptr;
     // unused when imgui is compiled out
     [[maybe_unused]] bool imguiEnabled = false;
+
+    AsyncComputeSettings asyncSettings;
+    bool asyncActiveThisFrame = false;
+    bool wasAsyncActive = false;
 
     uint32_t frameNumber = 0;
     uint32_t lastSwapchainImageIndex = 0;

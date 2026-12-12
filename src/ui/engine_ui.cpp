@@ -359,7 +359,9 @@ EngineUi::PendingAction EngineUi::drawFrame([[maybe_unused]] const FrameStats& s
                                             [[maybe_unused]] DebugViewSettings& debugView,
                                             [[maybe_unused]] uint32_t availableDebugFeatures,
                                             [[maybe_unused]] CullingSettings& cullingSettings,
-                                            [[maybe_unused]] const CullingStats& cullingStats)
+                                            [[maybe_unused]] const CullingStats& cullingStats,
+                                            [[maybe_unused]] AsyncComputeSettings& asyncSettings,
+                                            [[maybe_unused]] const AsyncComputeStatus& asyncStatus)
 {
     PendingAction action{};
 #if ENGINE_ENABLE_IMGUI
@@ -385,7 +387,7 @@ EngineUi::PendingAction EngineUi::drawFrame([[maybe_unused]] const FrameStats& s
             drawLoadedModelsPanel();
             drawAssetsPanel();
             drawDebugViewPanel(debugView, availableDebugFeatures);
-            drawCullingPanel(cullingSettings, cullingStats);
+            drawCullingPanel(cullingSettings, cullingStats, asyncSettings, asyncStatus);
         }
         ImGui::End();
     }
@@ -645,12 +647,25 @@ void EngineUi::drawDebugViewPanel([[maybe_unused]] DebugViewSettings& settings,
 }
 
 void EngineUi::drawCullingPanel([[maybe_unused]] CullingSettings& cullingSettings,
-                                [[maybe_unused]] const CullingStats& cullingStats) const
+                                [[maybe_unused]] const CullingStats& cullingStats,
+                                [[maybe_unused]] AsyncComputeSettings& asyncSettings,
+                                [[maybe_unused]] const AsyncComputeStatus& asyncStatus) const
 {
 #if ENGINE_ENABLE_IMGUI
-    if (!ImGui::CollapsingHeader("Culling")) {
+    if (!ImGui::CollapsingHeader("Culling & Async")) {
         return;
     }
+
+    ImGui::BeginDisabled(!asyncStatus.dedicatedQueueAvailable);
+    ImGui::Checkbox("Async compute for RT/lights", &asyncSettings.enabled);
+    ImGui::EndDisabled();
+    ImGui::SetItemTooltip("Runs PTLAS updates and light prep on the dedicated compute queue overlapping stages 1-9; "
+                          "OFF runs serially on the graphics queue for A/B profiling");
+    ImGui::TextDisabled("Queue: %s | Timeline: %llu | NV occupancy priority: %s",
+                        asyncStatus.activeThisFrame ? "Async Compute" : "Graphics (serial)",
+                        static_cast<unsigned long long>(asyncStatus.timelineValue),
+                        asyncStatus.occupancyPrioritySupported ? "on (0.25)" : "unsupported");
+    ImGui::Separator();
 
     ImGui::Checkbox("Freeze culling", &cullingSettings.freezeCulling);
     ImGui::SetItemTooltip("Freezes culling frustum/camera and pauses Hi-Z rebuilds so you can fly around and inspect");

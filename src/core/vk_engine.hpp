@@ -36,6 +36,7 @@ class Engine
     std::unique_ptr<AssetBuffers> assetBuffers;
     std::unique_ptr<FrameData> frameData;
     std::unique_ptr<VkTracyContext> tracyContext;
+    std::unique_ptr<VkTracyContext> tracyComputeContext;
     std::unique_ptr<TextureManager> textureManager;
     std::unique_ptr<DescriptorManager> descriptorManager;
     std::unique_ptr<Camera> camera;

@@ -18,6 +18,10 @@ void FrameSync::recreate(uint32_t swapChainImageCount)
     presentCompleteSemaphore.clear();
     renderFinishedSemaphore.clear();
     inFlightFences.clear();
+    rtTimelineSemaphore = nullptr;
+    rtTimelineValue = 0;
+    lastGfxRtDoneValue = 0;
+    slotAsyncDoneValue.fill(0);
 
     // acquire semaphore and fence per frame-in-flight
     for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
@@ -28,6 +32,29 @@ void FrameSync::recreate(uint32_t swapChainImageCount)
     for (size_t i = 0; i < swapChainImageCount; i++) {
         renderFinishedSemaphore.emplace_back(vkDevice, vk::SemaphoreCreateInfo());
     }
+
+    // Vulkan 1.4 timeline semaphore for async compute <-> graphics synchronization
+    const vk::SemaphoreTypeCreateInfo timelineTypeInfo{
+        .semaphoreType = vk::SemaphoreType::eTimeline,
+        .initialValue = 0,
+    };
+    rtTimelineSemaphore = vk::raii::Semaphore(vkDevice, vk::SemaphoreCreateInfo{.pNext = &timelineTypeInfo});
+    setDebugName(vkDevice, rtTimelineSemaphore, "RtTimelineSemaphore");
+}
+
+void FrameSync::waitRtTimeline(uint64_t value) const
+{
+    if (value == 0 || *rtTimelineSemaphore == nullptr) {
+        return;
+    }
+    const vk::Semaphore sem = *rtTimelineSemaphore;
+    const vk::SemaphoreWaitInfo waitInfo{
+        .semaphoreCount = 1u,
+        .pSemaphores = &sem,
+        .pValues = &value,
+    };
+    while (vk::Result::eTimeout == device.vkdevice.waitSemaphores(waitInfo, UINT64_MAX))
+        ;
 }
 
 FrameSync::OneTimeCommands FrameSync::oneTimeCommands()
@@ -42,15 +69,23 @@ void FrameSync::createCommandPool()
 {
     logInfo("createCommandPool() started", "FrameSync");
     const vk::raii::Device& vkDevice = device.vkdevice;
-    vk::CommandPoolCreateInfo poolInfo{.flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
-                                       .queueFamilyIndex = device.graphicsIndex};
+    const vk::CommandPoolCreateInfo poolInfo{.flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
+                                             .queueFamilyIndex = device.graphicsIndex};
     commandPool = vk::raii::CommandPool(vkDevice, poolInfo);
     setDebugName(vkDevice, commandPool, "GraphicsCommandPool");
+
     if (device.hasDedicatedTransferQueue()) {
-        vk::CommandPoolCreateInfo transferPoolInfo{.flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
-                                                   .queueFamilyIndex = device.transferIndex};
+        const vk::CommandPoolCreateInfo transferPoolInfo{.flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
+                                                         .queueFamilyIndex = device.transferIndex};
         transferCommandPool = vk::raii::CommandPool(vkDevice, transferPoolInfo);
         setDebugName(vkDevice, transferCommandPool, "TransferCommandPool");
+    }
+
+    if (device.hasDedicatedComputeQueue()) {
+        const vk::CommandPoolCreateInfo computePoolInfo{.flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
+                                                        .queueFamilyIndex = device.computeIndex};
+        computeCommandPool = vk::raii::CommandPool(vkDevice, computePoolInfo);
+        setDebugName(vkDevice, computeCommandPool, "AsyncComputeCommandPool");
     }
 }
 
@@ -59,22 +94,41 @@ void FrameSync::createCommandBuffers()
     logInfo("createCommandBuffers() started", "FrameSync");
     const vk::raii::Device& vkDevice = device.vkdevice;
     commandBuffers.clear();
-    vk::CommandBufferAllocateInfo allocInfo{.commandPool = commandPool,
-                                            .level = vk::CommandBufferLevel::ePrimary,
-                                            .commandBufferCount = MAX_FRAMES_IN_FLIGHT};
+    postRtCommandBuffers.clear();
+    transferCommandBuffer.clear();
+    computeCommandBuffers.clear();
+
+    const vk::CommandBufferAllocateInfo allocInfo{.commandPool = commandPool,
+                                                  .level = vk::CommandBufferLevel::ePrimary,
+                                                  .commandBufferCount = MAX_FRAMES_IN_FLIGHT};
     commandBuffers = vk::raii::CommandBuffers(vkDevice, allocInfo);
-    for (size_t i = 0; i < commandBuffers.size(); ++i) {
+    postRtCommandBuffers = vk::raii::CommandBuffers(vkDevice, allocInfo);
+    for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
         setDebugName(vkDevice, commandBuffers[i], std::format("GraphicsCommandBuffer_{}", i));
+        setDebugName(vkDevice, postRtCommandBuffers[i], std::format("GraphicsPostRtCommandBuffer_{}", i));
     }
+
     if (device.hasDedicatedTransferQueue()) {
-        vk::CommandBufferAllocateInfo transferAllocInfo{.commandPool = transferCommandPool,
-                                                        .level = vk::CommandBufferLevel::ePrimary,
-                                                        .commandBufferCount = MAX_FRAMES_IN_FLIGHT};
+        const vk::CommandBufferAllocateInfo transferAllocInfo{.commandPool = transferCommandPool,
+                                                              .level = vk::CommandBufferLevel::ePrimary,
+                                                              .commandBufferCount = MAX_FRAMES_IN_FLIGHT};
         transferCommandBuffer = vk::raii::CommandBuffers(vkDevice, transferAllocInfo);
         for (size_t i = 0; i < transferCommandBuffer.size(); ++i) {
             setDebugName(vkDevice, transferCommandBuffer[i], std::format("TransferCommandBuffer_{}", i));
         }
     }
-    logInfo(std::format("Command buffers allocated: {}", commandBuffers.size()), "FrameSync");
-    logInfo(std::format("Transfer command buffers allocated: {}", transferCommandBuffer.size()), "FrameSync");
+
+    if (device.hasDedicatedComputeQueue()) {
+        const vk::CommandBufferAllocateInfo computeAllocInfo{.commandPool = computeCommandPool,
+                                                             .level = vk::CommandBufferLevel::ePrimary,
+                                                             .commandBufferCount = MAX_FRAMES_IN_FLIGHT};
+        computeCommandBuffers = vk::raii::CommandBuffers(vkDevice, computeAllocInfo);
+        for (size_t i = 0; i < computeCommandBuffers.size(); ++i) {
+            setDebugName(vkDevice, computeCommandBuffers[i], std::format("AsyncComputeCommandBuffer_{}", i));
+        }
+    }
+
+    logInfo(std::format("Command buffers allocated: gfx={} postRt={} transfer={} compute={}", commandBuffers.size(),
+                        postRtCommandBuffers.size(), transferCommandBuffer.size(), computeCommandBuffers.size()),
+            "FrameSync");
 }
