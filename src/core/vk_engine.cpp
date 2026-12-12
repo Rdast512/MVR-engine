@@ -44,6 +44,13 @@ namespace
         const char* text = std::getenv("ENGINE_FULLSCREEN");
         return text != nullptr && *text != '\0' && std::string_view(text) != "0";
     }
+
+    // ENGINE_VALIDATION=1: requests VK_LAYER_KHRONOS_validation directly from the engine
+    [[nodiscard]] bool isValidationRequested()
+    {
+        const char* text = std::getenv("ENGINE_VALIDATION");
+        return text != nullptr && *text != '\0' && std::string_view(text) != "0";
+    }
 } // namespace
 
 Engine::~Engine() { cleanup(); }
@@ -65,7 +72,7 @@ void Engine::initialize()
 
     SDL_SetWindowRelativeMouseMode(window, true);
 
-    device = std::make_unique<Device>(window, false);
+    device = std::make_unique<Device>(window, isValidationRequested());
     device->init();
 
     allocator = std::make_unique<VkAllocator>(*device);

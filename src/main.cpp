@@ -53,8 +53,12 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
 {
 #if ENGINE_LOG_TO_FILE
     // before anything prints and before vkCreateInstance loads the layers
-    if (!redirectStdStreamsToLogFile()) {
+    if (!initLogging(LogOutputMode::FileOnly)) {
         std::cerr << "could not open logs/engine.log, logging to the console\n";
+    }
+#elif ENGINE_LOG_TEE_FILE
+    if (!initLogging(LogOutputMode::ConsoleAndFile)) {
+        std::cerr << "could not open logs/engine.log, logging to the console only\n";
     }
 #endif
 #if ENGINE_USE_MIMALLOC
@@ -87,8 +91,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         Engine engine;
         engine.run();
     } catch (const std::exception& e) {
-        std::cout << "Engine ended. Exception: " << e.what() << '\n';
-        std::cerr << e.what() << '\n';
+        logError(std::string("Engine ended. Exception: ") + e.what(), "Main");
         return EXIT_FAILURE;
     }
 

@@ -86,8 +86,11 @@ else ()
 endif ()
 
 add_compile_definitions($<$<NOT:$<CONFIG:Debug>>:NDEBUG>)
-# Release writes stdout and stderr (engine logs, validation layers) to logs/engine.log next to the executable
-add_compile_definitions($<$<CONFIG:Release>:ENGINE_LOG_TO_FILE=1>)
+# Debug logs to both console and logs/engine.log; Release/RelWithDebInfo log to logs/engine.log only
+add_compile_definitions(
+    $<$<CONFIG:Debug>:ENGINE_LOG_TEE_FILE=1>
+    $<$<NOT:$<CONFIG:Debug>>:ENGINE_LOG_TO_FILE=1>
+)
 
 # ccache can only cache PCH users when the PCH carries no timestamp
 if (CCACHE_PROGRAM)

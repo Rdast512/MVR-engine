@@ -161,6 +161,35 @@ void logQueueFamilies(std::span<const QueueFamilyChain> chains)
                  "Device");
     }
 }
+    static VKAPI_ATTR vk::Bool32 VKAPI_CALL debugCallback(vk::DebugUtilsMessageSeverityFlagBitsEXT severity,
+                                                          vk::DebugUtilsMessageTypeFlagsEXT type,
+                                                          const vk::DebugUtilsMessengerCallbackDataEXT* pCallbackData,
+                                                          void*)
+    {
+        const char* message =
+            (pCallbackData != nullptr && pCallbackData->pMessage != nullptr) ? pCallbackData->pMessage : "(null)";
+        const std::string text = std::format("[{}] {}", vk::to_string(type), message);
+        if (severity == vk::DebugUtilsMessageSeverityFlagBitsEXT::eError) {
+            logError(text, "Validation");
+        } else if (severity == vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning) {
+            logWarn(text, "Validation");
+        } else {
+            logDebug(text, "Validation");
+        }
+        return vk::False;
+    }
+
+    [[nodiscard]] vk::DebugUtilsMessengerCreateInfoEXT makeDebugMessengerCreateInfo()
+    {
+        // all severities excluding eInfo, all message categories
+        constexpr vk::DebugUtilsMessageSeverityFlagsEXT severityFlags =
+            vk::DebugUtilsMessageSeverityFlagBitsEXT::eVerbose | vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning |
+            vk::DebugUtilsMessageSeverityFlagBitsEXT::eError;
+        constexpr vk::DebugUtilsMessageTypeFlagsEXT messageTypeFlags =
+            vk::DebugUtilsMessageTypeFlagBitsEXT::eGeneral | vk::DebugUtilsMessageTypeFlagBitsEXT::ePerformance |
+            vk::DebugUtilsMessageTypeFlagBitsEXT::eValidation;
+        return {.messageSeverity = severityFlags, .messageType = messageTypeFlags, .pfnUserCallback = &debugCallback};
+    }
 } // namespace
 
 
@@ -233,7 +262,9 @@ void Device::createInstance()
     }
 
 
-    vk::InstanceCreateInfo createInfo{.pApplicationInfo = &appInfo,
+    const vk::DebugUtilsMessengerCreateInfoEXT instanceDebugInfo = makeDebugMessengerCreateInfo();
+    vk::InstanceCreateInfo createInfo{.pNext = &instanceDebugInfo,
+                                      .pApplicationInfo = &appInfo,
                                       .enabledLayerCount = static_cast<uint32_t>(requiredLayers.size()),
                                       .ppEnabledLayerNames = requiredLayers.data(),
                                       .enabledExtensionCount = static_cast<uint32_t>(extensions.size()),
@@ -246,42 +277,11 @@ void Device::createInstance()
     }
 }
 
-/**
- * @brief VK_EXT_debug_utils message callback.
- *
- * Prints all validation/performance/general messages from enabled layers to stderr.
- * Returning VK_FALSE tells the driver that the Vulkan call that triggered the
- * message should NOT be aborted (returning VK_TRUE would only be appropriate for
- * testing layer behaviour itself).
- *
- * @param type      Message category (general / validation / performance).
- * @param pCallbackData  Structured message payload including pMessage string.
- * @return vk::False – do not abort the triggering Vulkan call.
- */
-static VKAPI_ATTR vk::Bool32 VKAPI_CALL debugCallback(vk::DebugUtilsMessageSeverityFlagBitsEXT,
-                                                      vk::DebugUtilsMessageTypeFlagsEXT type,
-                                                      const vk::DebugUtilsMessengerCallbackDataEXT* pCallbackData,
-                                                      void*)
-{
-    std::cerr << "validation layer: type " << to_string(type) << " msg: " << pCallbackData->pMessage << '\n';
-    return vk::False;
-}
-
-
 void Device::setupDebugMessenger()
 {
-    if (!enableValidationLayers)
-        return;
-
-    // everything but info severity, all categories
-    constexpr vk::DebugUtilsMessageSeverityFlagsEXT severityFlags =
-        vk::DebugUtilsMessageSeverityFlagBitsEXT::eVerbose | vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning |
-        vk::DebugUtilsMessageSeverityFlagBitsEXT::eError;
-    constexpr vk::DebugUtilsMessageTypeFlagsEXT messageTypeFlags = vk::DebugUtilsMessageTypeFlagBitsEXT::eGeneral |
-        vk::DebugUtilsMessageTypeFlagBitsEXT::ePerformance | vk::DebugUtilsMessageTypeFlagBitsEXT::eValidation;
-    const vk::DebugUtilsMessengerCreateInfoEXT createInfo{
-        .messageSeverity = severityFlags, .messageType = messageTypeFlags, .pfnUserCallback = &debugCallback};
-    debugMessenger = instance.createDebugUtilsMessengerEXT(createInfo);
+    // VK_EXT_debug_utils is always enabled; attach unconditionally so externally enabled layers (VK_INSTANCE_LAYERS /
+    // vkconfig) also route into the engine logger (zero cost when no layer emits messages)
+    debugMessenger = instance.createDebugUtilsMessengerEXT(makeDebugMessengerCreateInfo());
 }
 
 
@@ -391,9 +391,9 @@ void Device::queryCapabilities()
     constexpr vk::DeviceSize kSmallBarThreshold = vk::DeviceSize{256} << 20;
     const double rebarGiB = static_cast<double>(maxRebarHeapBytes) / static_cast<double>(vk::DeviceSize{1} << 30);
     if (maxRebarHeapBytes <= kSmallBarThreshold) {
-        logError(std::format("ReBAR heap is {:.2f} GiB (<= 256 MiB); enable Resizable BAR in BIOS for full VRAM writes",
-                             rebarGiB),
-                 "Device");
+        logWarn(std::format("ReBAR heap is {:.2f} GiB (<= 256 MiB); enable Resizable BAR in BIOS for full VRAM writes",
+                            rebarGiB),
+                "Device");
     } else {
         logInfo(std::format("ReBAR heap: {:.2f} GiB (DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT)", rebarGiB), "Device");
     }
