@@ -95,6 +95,13 @@ struct NodeDraw
 };
 
 // GPU mirror of one primitive. Values are relative to the owning model's slices (GpuModel)
+namespace GpuPrimitiveBlasFlag
+{
+    inline constexpr uint32_t Opaque = 1u << 0;
+    inline constexpr uint32_t AlphaMask = 1u << 1;
+    inline constexpr uint32_t DoubleSided = 1u << 2;
+} // namespace GpuPrimitiveBlasFlag
+
 struct GpuPrimitive
 {
     uint32_t firstMeshlet = 0;
@@ -107,8 +114,12 @@ struct GpuPrimitive
     uint32_t vertexCount = 0;
     uint32_t firstIndex = 0;
     uint32_t indexCount = 0;
+    uint32_t blasFlags = 0; // GpuPrimitiveBlasFlag bits
+    vk::DeviceAddress blasDeviceAddress = 0; // cluster BLAS BDA (0 when empty)
 };
-static_assert(sizeof(GpuPrimitive) == 36);
+static_assert(sizeof(GpuPrimitive) == 48);
+static_assert(offsetof(GpuPrimitive, blasFlags) == 36);
+static_assert(offsetof(GpuPrimitive, blasDeviceAddress) == 40);
 
 // GPU mirror of NodeDraw, model-relative; read by culling and ray tracing, the raster path uses GpuNodeInstance
 struct GpuNode

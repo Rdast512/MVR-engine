@@ -9,6 +9,7 @@
 #include <vector>
 #include <vulkan/vulkan_raii.hpp>
 #include "../core/types.hpp"
+#include "../rt/vk_mega_geometry.hpp"
 #include "../util/vk_utils.hpp"
 #include "geometry_store.hpp"
 #include "light_store.hpp"
@@ -82,6 +83,8 @@ struct ModelAllocation
     uint32_t extraAttributeMask = 0;
     // entities drawing the model
     uint32_t refCount = 0;
+    // compacted CLAS + cluster BLAS pools freed automatically on model unload
+    ModelMegaGeometry megaGeometry;
 };
 
 // Device-local GPU asset buffers (geometry, materials, lights, primitives, nodes) and the host-visible GpuModel table.
@@ -179,6 +182,7 @@ private:
     // model-space light template; attachEntity sets the owner per instance
     [[nodiscard]] std::vector<GpuLight> packScratchLights() const;
 
+    const Device& deviceWrapper;
     const VkAllocator& allocator;
     const vk::raii::Device& device;
     const std::vector<uint32_t>& queueFamilyIndices;

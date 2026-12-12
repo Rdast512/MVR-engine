@@ -56,6 +56,7 @@ $allowlist = @(
     @{ Pattern = '\[BestPractices-vkBind(Image|Buffer)Memory-small-dedicated-allocation\]'; Reason = "Third-party imgui_impl_vulkan small dedicated allocations" }
     @{ Pattern = '\[BestPractices-NVIDIA-BindMemory-NoPriority\]'; Reason = "Third-party imgui_impl_vulkan allocations without memory priority" }
     @{ Pattern = '\[BestPractices-NVIDIA-CreateImage-Depth32Format\]'; Reason = "Reverse-Z D32_SFLOAT depth precision (M1+)" }
+    @{ Pattern = '\[BestPractices-NVIDIA-AllocateMemory-ReuseAllocations\]'; Reason = "VMA releases transient load/staging/CLAS implicit-build blocks right after compaction or model unload" }
     @{ Pattern = 'VK_NVX_(binary_import|image_view_handle)'; Reason = "C-H1-2: NVIDIA DLSS/NGX required device extensions" }
 )
 
@@ -64,10 +65,6 @@ function Test-Allowlisted([string]$Line, [bool]$IsCheckRun) {
         if ($Line -match $entry.Pattern) {
             return $true
         }
-    }
-    # Multi-asset check suites rapidly unload/load 29 models back-to-back, triggering VMA block release+realloc churn
-    if ($IsCheckRun -and $Line -match '\[BestPractices-NVIDIA-AllocateMemory-ReuseAllocations\]') {
-        return $true
     }
     return $false
 }

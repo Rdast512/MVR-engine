@@ -193,7 +193,12 @@ struct GpuDrawRecord
     uint pad0;
 };
 
-// values are relative to the owning model's slices
+// GpuPrimitive.blasFlags bits; must match GpuPrimitiveBlasFlag in src/core/types.hpp
+static const uint kPrimBlasFlagOpaque      = 1u << 0;
+static const uint kPrimBlasFlagAlphaMask   = 1u << 1;
+static const uint kPrimBlasFlagDoubleSided = 1u << 2;
+
+// values are relative to the owning model's slices (48 B)
 struct GpuPrimitive
 {
     uint firstMeshlet;
@@ -205,6 +210,8 @@ struct GpuPrimitive
     uint vertexCount;
     uint firstIndex;
     uint indexCount;
+    uint blasFlags;
+    uint64_t blasDeviceAddress;
 };
 
 struct GpuMeshletDesc

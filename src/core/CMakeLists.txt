@@ -10,6 +10,7 @@ set(CORE_SOURCES
     vk_frame_sync.cpp
     vk_swapchain.cpp
     object_storage.cpp
+    ../rt/vk_mega_geometry.cpp
 )
 
 find_package(Threads REQUIRED)

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <concepts>
 #include <cstddef>
+#include <filesystem>
 #include <format>
 #include <span>
 #include <stdexcept>
@@ -123,12 +124,12 @@ namespace
     }
 } // namespace
 
-AssetBuffers::AssetBuffers(const Device& deviceWrapper, const VkAllocator& allocator, FrameSync& frameSync,
+AssetBuffers::AssetBuffers(const Device& deviceWrapperIn, const VkAllocator& allocator, FrameSync& frameSync,
                            GeometryStore& geometryStoreIn, MaterialStore& materialStoreIn, LightStore& lightStoreIn,
                            ObjectStorage& objectStorageIn) :
-    allocator(allocator), device(deviceWrapper.vkdevice), queueFamilyIndices(deviceWrapper.queueFamilyIndices),
-    frameSync(frameSync), objectStorage(objectStorageIn), geometryStore(geometryStoreIn),
-    materialStore(materialStoreIn), lightStore(lightStoreIn)
+    deviceWrapper(deviceWrapperIn), allocator(allocator), device(deviceWrapperIn.vkdevice),
+    queueFamilyIndices(deviceWrapperIn.queueFamilyIndices), frameSync(frameSync), objectStorage(objectStorageIn),
+    geometryStore(geometryStoreIn), materialStore(materialStoreIn), lightStore(lightStoreIn)
 {
     logInfo("Initialized", "AssetBuffers");
 }
@@ -136,6 +137,7 @@ AssetBuffers::AssetBuffers(const Device& deviceWrapper, const VkAllocator& alloc
 AssetBuffers::~AssetBuffers()
 {
     logInfo("Destructor called", "AssetBuffers");
+    modelAllocations.clear();
     destroyHostBuffer(allocator.allocator, modelTable, kModelTableTracyName);
     for (size_t i = 0; i < kAssetBufferCount; ++i) {
         destroyAssetBuffer(static_cast<AssetBuffer>(i));
@@ -236,6 +238,7 @@ vk::DeviceSize AssetBuffers::modelGpuBytes(ModelId modelId) const noexcept
     for (size_t i = 0; i < kAssetBufferCount; ++i) {
         bytes += modelAllocations[modelId].gpu[i].count * kAssetBufferInfo[i].stride;
     }
+    bytes += modelAllocations[modelId].megaGeometry.totalGpuBytes();
     return bytes;
 }
 
@@ -262,7 +265,12 @@ std::pair<vk::DeviceSize, vk::DeviceSize> AssetBuffers::assetTotals() const noex
 GpuBuffer AssetBuffers::createAssetBuffer(AssetBuffer id, vk::DeviceSize capacity) const
 {
     const AssetBufferInfo& info = kAssetBufferInfo[std::to_underlying(id)];
-    return createGpuBuffer(capacity, info.memoryMode, allocator.allocator, device, queueFamilyIndices, info.debugName);
+    vk::BufferUsageFlags2 extraUsage{};
+    if (id == AssetBuffer::MeshletTriangles || id == AssetBuffer::Positions) {
+        extraUsage |= vk::BufferUsageFlagBits2::eAccelerationStructureBuildInputReadOnlyKHR;
+    }
+    return createGpuBuffer(capacity, info.memoryMode, allocator.allocator, device, queueFamilyIndices, info.debugName,
+                           nullptr, extraUsage);
 }
 
 void AssetBuffers::installAssetBuffer(AssetBuffer id, GpuBuffer&& next, vk::DeviceSize usedBytes)
@@ -633,7 +641,9 @@ void AssetBuffers::flushGpuAssets()
         .lights = packScratchLights(),
         .materialRefs = {},
         .textureRefs = std::move(geometryStore.textureRefs),
+        .extraAttributeMask = 0,
         .refCount = 0,
+        .megaGeometry = {},
     };
 
     allocation.localBounds = geometryStore.nodeBoundingSphere(allocation.nodes.first, allocation.nodes.count);
@@ -676,7 +686,7 @@ void AssetBuffers::flushGpuAssets()
     uploads.reserve(kAssetBufferCount);
     for (size_t i = 0; i < kAssetBufferCount; ++i) {
         const auto id = static_cast<AssetBuffer>(i);
-        if (!isModelSliced(id)) {
+        if (!isModelSliced(id) || id == AssetBuffer::Primitives) {
             continue;
         }
         firsts[i] = uploadedCount(id);
@@ -685,6 +695,37 @@ void AssetBuffers::flushGpuAssets()
     appendMaterialUploads(packed, uploads);
     uploadAssetBuffers(uploads);
     materialStore.dirtyRows.clear();
+
+    // Build static compacted CLAS + per-primitive cluster BLAS reading uploaded MeshletTriangles + scratch positions
+    const vk::DeviceAddress meshletTriBase =
+        asset(AssetBuffer::MeshletTriangles).address + firsts[std::to_underlying(AssetBuffer::MeshletTriangles)];
+    const std::string modelLabel = std::filesystem::path(allocation.key).filename().string();
+    allocation.megaGeometry = buildModelMegaGeometry(deviceWrapper, allocator, frameSync,
+                                                     ModelMegaGeometryInput{
+                                                         .modelName = modelLabel,
+                                                         .scratchPositions = geometryStore.positions,
+                                                         .scratchMeshlets = geometryStore.meshlets,
+                                                         .scratchMeshletVertices = geometryStore.meshletVertices,
+                                                         .meshletTrianglesBaseAddress = meshletTriBase,
+                                                         .modelPrimitives = packed.primitives,
+                                                         .materialStore = materialStore,
+                                                     });
+    for (size_t p = 0; p < packed.primitives.size(); ++p) {
+        packed.primitives[p].blasFlags = allocation.megaGeometry.primitiveBlasFlags[p];
+        packed.primitives[p].blasDeviceAddress = allocation.megaGeometry.primitiveBlasAddresses[p];
+    }
+
+    // Upload Primitives slice with populated blasFlags & blasDeviceAddress
+    firsts[std::to_underlying(AssetBuffer::Primitives)] = uploadedCount(AssetBuffer::Primitives);
+    if (!packed.primitives.empty()) {
+        const std::array primUploads{AssetUpload{
+            .id = AssetBuffer::Primitives,
+            .bytes = std::as_bytes(std::span(packed.primitives)),
+            .dstOffset = asset(AssetBuffer::Primitives).usedBytes,
+        }};
+        uploadAssetBuffers(primUploads);
+    }
+
     for (size_t i = 0; i < kAssetBufferCount; ++i) {
         if (isModelSliced(static_cast<AssetBuffer>(i))) {
             allocation.gpu[i] = {firsts[i], uploadedCount(static_cast<AssetBuffer>(i)) - firsts[i]};
@@ -992,5 +1033,16 @@ void AssetBuffers::tracyPlotResources() const
                                   asset(AssetBuffer::Meshlets).address != 0 &&
                                   asset(AssetBuffer::MeshletVertices).address != 0 &&
                                   asset(AssetBuffer::MeshletTriangles).address != 0));
+    uint32_t totalClas = 0;
+    uint32_t totalBlas = 0;
+    vk::DeviceSize totalClasBytes = 0;
+    for (const ModelAllocation& model : modelAllocations) {
+        totalClas += model.megaGeometry.clasCount;
+        totalBlas += model.megaGeometry.blasCount;
+        totalClasBytes += model.megaGeometry.clasCompactedBytes;
+    }
+    TracyPlot("RT/ClasCount", static_cast<int64_t>(totalClas));
+    TracyPlot("RT/ClasCompactedMiB", static_cast<double>(totalClasBytes) / (1024.0 * 1024.0));
+    TracyPlot("RT/BlasCount", static_cast<int64_t>(totalBlas));
 #endif
 }
