@@ -9,6 +9,7 @@
 #include "scene/vk_scene.hpp"
 #include "vk_culling.hpp"
 #include "vk_dgc.hpp"
+#include "vk_gbuffer.hpp"
 #include "vk_hiz.hpp"
 #include "vk_shader_objects.hpp"
 
@@ -35,6 +36,7 @@ public:
     [[nodiscard]] vk::Format getDepthFormat() const noexcept { return depthFormat; }
     [[nodiscard]] uint32_t getLastSwapchainImageIndex() const noexcept { return lastSwapchainImageIndex; }
     [[nodiscard]] const HiZPyramid& getHiZPyramid() const noexcept { return hizPyramid; }
+    [[nodiscard]] const GBuffer& getGBuffer() const noexcept { return gbuffer; }
     [[nodiscard]] uint32_t visBufferSampledHeapIndex() const noexcept { return visBuffer.sampledHeapIndex; }
     [[nodiscard]] uint32_t depthSampledHeapIndex() const noexcept { return depthAttachment.sampledHeapIndex; }
     [[nodiscard]] CullingSettings& cullingSettings() noexcept { return gpuCulling.settings; }
@@ -89,6 +91,7 @@ private:
     DeviceGeneratedCommands dgc;
     HiZPyramid hizPyramid;
     GpuCulling gpuCulling;
+    GBuffer gbuffer;
     VkTracyContext* tracyContext = nullptr;
     // unused when imgui is compiled out
     [[maybe_unused]] bool imguiEnabled = false;

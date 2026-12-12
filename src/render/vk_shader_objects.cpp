@@ -44,8 +44,8 @@ void ShaderObjects::init()
         .fragmentEntry = "visFragMain",
         .debugName = "VisRasterDgc",
     });
-    visPreviewShaders =
-        createFullscreenShaderPair("vis_preview.spv", "visPreviewVertMain", "visPreviewFragMain", "VisPreview");
+    visCompositeShaders =
+        createFullscreenShaderPair("vis_composite.spv", "visCompositeVertMain", "visCompositeFragMain", "VisComposite");
 }
 
 ShaderObjects::MeshShaderPair ShaderObjects::createMeshShaderPair(const MeshShaderSource& source) const

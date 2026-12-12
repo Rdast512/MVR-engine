@@ -19,6 +19,11 @@ Texture2D<uint> tex2DUint(uint heapIndex)
     return getDescriptorFromHandle(DescriptorHandle<Texture2D<uint>>(uint2(heapIndex, 0)));
 }
 
+Texture2D<uint4> tex2DUint4(uint heapIndex)
+{
+    return getDescriptorFromHandle(DescriptorHandle<Texture2D<uint4>>(uint2(heapIndex, 0)));
+}
+
 Texture2DMS<float> tex2DMSFloat(uint heapIndex)
 {
     return getDescriptorFromHandle(DescriptorHandle<Texture2DMS<float>>(uint2(heapIndex, 0)));
@@ -29,9 +34,19 @@ RWTexture2D<float> rwTex2DFloat(uint heapIndex)
     return getDescriptorFromHandle(DescriptorHandle<RWTexture2D<float>>(uint2(heapIndex, 0)));
 }
 
+RWTexture2D<float4> rwTex2DFloat4(uint heapIndex)
+{
+    return getDescriptorFromHandle(DescriptorHandle<RWTexture2D<float4>>(uint2(heapIndex, 0)));
+}
+
 RWTexture2D<uint> rwTex2DUint(uint heapIndex)
 {
     return getDescriptorFromHandle(DescriptorHandle<RWTexture2D<uint>>(uint2(heapIndex, 0)));
+}
+
+RWTexture2D<uint4> rwTex2DUint4(uint heapIndex)
+{
+    return getDescriptorFromHandle(DescriptorHandle<RWTexture2D<uint4>>(uint2(heapIndex, 0)));
 }
 
 SamplerState samplerOf(uint heapIndex)

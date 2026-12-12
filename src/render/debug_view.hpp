@@ -188,16 +188,16 @@ inline constexpr std::array<DebugViewSpec, std::to_underlying(DebugView::Count)>
 
     // Material / G-Buffer
     {DebugView::BaseColor, "Base color", "Surface base color / diffuse albedo", DebugViewCategory::Material,
-     DebugViewPass::Material, DebugViewFeature::Material, DebugViewControl::Channels, 1.0f, nullptr, 0, false},
+     DebugViewPass::Material, DebugViewFeature::Material, DebugViewControl::Channels, 1.0f, nullptr, 0, true},
     {DebugView::WorldNormals, "World normals", "World-space shading normals", DebugViewCategory::Material,
-     DebugViewPass::Material, DebugViewFeature::Material, DebugViewControl::Channels, 1.0f, nullptr, 0, false},
+     DebugViewPass::Material, DebugViewFeature::Material, DebugViewControl::Channels, 1.0f, nullptr, 0, true},
     {DebugView::MetallicRoughness, "Metallic / roughness", "R = occlusion, G = roughness, B = metallic",
      DebugViewCategory::Material, DebugViewPass::Material, DebugViewFeature::Material, DebugViewControl::Channels, 1.0f,
-     nullptr, 0, false},
+     nullptr, 0, true},
     {DebugView::Emissive, "Emissive", "HDR emissive radiance", DebugViewCategory::Material, DebugViewPass::Material,
-     DebugViewFeature::Material, DebugViewControl::Scale | DebugViewControl::Channels, 1.0f, nullptr, 0, false},
+     DebugViewFeature::Material, DebugViewControl::Scale | DebugViewControl::Channels, 1.0f, nullptr, 0, true},
     {DebugView::Depth, "Linear depth", "Linear view-space depth scaled by range", DebugViewCategory::Material,
-     DebugViewPass::Material, DebugViewFeature::Material, DebugViewControl::Scale, 0.05f, nullptr, 0, false},
+     DebugViewPass::Material, DebugViewFeature::Material, DebugViewControl::Scale, 0.05f, nullptr, 0, true},
 
     // Ray Tracing
     {DebugView::RtDirect, "RT direct", "Direct ray-traced lighting (RTXDI / ReSTIR)", DebugViewCategory::RayTracing,

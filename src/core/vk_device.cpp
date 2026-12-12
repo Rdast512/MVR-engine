@@ -588,6 +588,9 @@ void Device::createLogicalDevice()
                      .samplerAnisotropy = true,
                      // BC7/BC5 KTX2 textures from tools/gltf_ktx2
                      .textureCompressionBC = true,
+                     // bindless descriptor-heap storage images (R11G11B10F, RGBA16F, RGBA32_UINT) without SPIR-V format
+                     .shaderStorageImageReadWithoutFormat = true,
+                     .shaderStorageImageWriteWithoutFormat = true,
                      .shaderInt64 = true,
                      .shaderInt16 = true,
                  }},

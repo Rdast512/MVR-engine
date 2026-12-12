@@ -52,19 +52,10 @@ static_assert(offsetof(GpuDrawPhaseBuffer, indirectCommands) == 16);
 static_assert(offsetof(GpuDrawPhaseBuffer, dgcSequences) == 784);
 static_assert(sizeof(GpuDrawPhaseBuffer) == 3856);
 
-// Matches VisPreviewPushData in shaders/passes/vis_preview.slang (24 bytes).
-struct VisPreviewPushData
+// Matches VisCompositePushData in shaders/passes/vis_composite.slang (8 bytes).
+struct VisCompositePushData
 {
     vk::DeviceAddress frameRoot = 0;
-    uint32_t visHeapIndex = 0;
-    uint32_t depthHeapIndex = 0;
-    uint32_t width = 0;
-    uint32_t height = 0;
 };
-static_assert(std::is_trivially_copyable_v<VisPreviewPushData>);
-static_assert(offsetof(VisPreviewPushData, frameRoot) == 0);
-static_assert(offsetof(VisPreviewPushData, visHeapIndex) == 8);
-static_assert(offsetof(VisPreviewPushData, depthHeapIndex) == 12);
-static_assert(offsetof(VisPreviewPushData, width) == 16);
-static_assert(offsetof(VisPreviewPushData, height) == 20);
-static_assert(sizeof(VisPreviewPushData) == 24);
+static_assert(std::is_trivially_copyable_v<VisCompositePushData>);
+static_assert(sizeof(VisCompositePushData) == 8);

@@ -7,9 +7,9 @@
 #include "core/math.slang"
 
 // meshlet data is model-relative: every table is indexed from the model's slice
-GpuMeshletDesc loadMeshlet(DrawContext draw, uint meshletIndex)
+GpuMeshletDesc loadMeshlet(GpuModel model, uint meshletRow)
 {
-    return bdaPtr<GpuMeshletDesc>(draw.model.meshlets)[draw.primitive.firstMeshlet + meshletIndex];
+    return bdaPtr<GpuMeshletDesc>(model.meshlets)[meshletRow];
 }
 
 GpuMeshletBounds loadMeshletBounds(GpuModel model, uint meshletRow)
@@ -23,9 +23,9 @@ GpuMeshletGroup loadMeshletGroup(GpuModel model, uint groupRow)
 }
 
 // model-relative vertex id of a meshlet corner
-uint loadMeshletVertexIndex(DrawContext draw, GpuMeshletDesc meshlet, uint vi)
+uint loadMeshletVertexIndex(GpuModel model, GpuMeshletDesc meshlet, uint vi)
 {
-    return bdaPtr<uint>(draw.model.meshletVertices)[meshlet.vertexOffset + vi];
+    return bdaPtr<uint>(model.meshletVertices)[meshlet.vertexOffset + vi];
 }
 
 float3 loadPosition(GpuModel model, uint vertexIndex)
@@ -86,18 +86,18 @@ float4 loadColor(GpuModel model, uint vertexIndex)
     return unpackUnorm8x4(bdaPtr<uint>(model.colors)[vertexIndex]);
 }
 
-uint3 loadMeshletTriangle(DrawContext draw, GpuMeshletDesc meshlet, uint ti)
+uint3 loadMeshletTriangle(GpuModel model, GpuMeshletDesc meshlet, uint ti)
 {
-    uint8_t* corners = bdaPtr<uint8_t>(draw.model.meshletTriangles);
-    uint base = meshlet.triangleOffset + ti * 3;
-    return uint3(uint(corners[base + 0]), uint(corners[base + 1]), uint(corners[base + 2]));
+    uint8_t* corners = bdaPtr<uint8_t>(model.meshletTriangles);
+    const uint base = meshlet.triangleOffset + ti * 3u;
+    return uint3(uint(corners[base + 0u]), uint(corners[base + 1u]), uint(corners[base + 2u]));
 }
 
 // a mirrored placement reverses winding; swapping two corners restores the front face
-uint3 loadFrontFacingTriangle(DrawContext draw, GpuMeshletDesc meshlet, uint ti)
+uint3 loadFrontFacingTriangle(GpuModel model, uint nodeFlags, GpuMeshletDesc meshlet, uint ti)
 {
-    const uint3 tri = loadMeshletTriangle(draw, meshlet, ti);
-    return (draw.nodeInstance.flags & kNodeFlagFlipWinding) != 0 ? tri.xzy : tri;
+    const uint3 tri = loadMeshletTriangle(model, meshlet, ti);
+    return (nodeFlags & kNodeFlagFlipWinding) != 0u ? tri.xzy : tri;
 }
 
 #endif

@@ -23,11 +23,13 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
     device(device), swapChain(swapChain), allocator(allocator), frameSync(frameSync), assetBuffers(assetBuffers),
     frameData(frameData), descriptorManager(descriptorManager), shaderObjects(shaderObjects), camera(camera),
     dgc(device, allocator, descriptorManager, shaderObjects), hizPyramid(device, allocator, descriptorManager),
-    gpuCulling(device, allocator, descriptorManager), tracyContext(tracyContext), imguiEnabled(imguiEnabled)
+    gpuCulling(device, allocator, descriptorManager), gbuffer(device, allocator, descriptorManager),
+    tracyContext(tracyContext), imguiEnabled(imguiEnabled)
 {
     dgc.init();
     hizPyramid.init(shaderObjects);
     gpuCulling.init(shaderObjects);
+    gbuffer.init(shaderObjects);
 
     // ENGINE_DEBUG_VIEW=<name> selects an initial debug view for captures and automated runs
     if (const char* envView = std::getenv("ENGINE_DEBUG_VIEW"); envView != nullptr && *envView != '\0') {
@@ -55,8 +57,8 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
 
 uint32_t Renderer::availableDebugFeatures() const noexcept
 {
-    // future passes OR in Material, RayTracing, Sharc, Nrc, Dlss when active
-    return DebugViewFeature::GeometryRaster | DebugViewFeature::Culling;
+    // future passes OR in RayTracing, Sharc, Nrc, Dlss when active
+    return DebugViewFeature::GeometryRaster | DebugViewFeature::Culling | DebugViewFeature::Material;
 }
 
 Renderer::~Renderer()
@@ -179,6 +181,7 @@ void Renderer::rebuildSwapchainResources()
     createVisResources();
     createDepthResources();
     hizPyramid.recreate(swapChain.swapChainExtent);
+    gbuffer.recreate(swapChain.swapChainExtent);
     gpuCulling.onResize();
     // aspect ratio follows the new extent
     camera.setFov(camera.getFovDegrees());
@@ -233,9 +236,12 @@ void Renderer::drawFrame()
     debugView.sanitize(availableDebugFeatures());
 
     gpuCulling.beginFrame(currentFrame, camera, frameData, hizPyramid, swapChain.swapChainExtent);
+    gbuffer.updateTargets(currentFrame, frameNumber, visBuffer.sampledHeapIndex, depthAttachment.sampledHeapIndex,
+                          swapChain.swapChainExtent);
     {
         ZoneScopedN("UpdateUBO");
-        frameData.updateFrame(currentFrame, debugView.packGpu(), gpuCulling.visibleMeshletsAddress(currentFrame));
+        frameData.updateFrame(currentFrame, debugView.packGpu(), gpuCulling.visibleMeshletsAddress(currentFrame),
+                              gbuffer.targetsAddress(currentFrame), frameNumber);
     }
 
     deviceRef.resetFences(fence);
@@ -544,41 +550,22 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
         gpuCulling.recordReadback(cmd, currentFrame);
     }
 
-    // 7. Fullscreen VisBuffer preview / Hi-Z debug composite + 1x ImGui directly into swapchain image
+    // 7. Compute visibility resolve (8x8): decodes visBuffer + depth -> §9.2 guide targets + resolvedColor
+    {
+        ZoneScopedN("VisResolve");
+#ifdef TRACY_ENABLE
+        TracyVkNamedZone(gpuCtx, gpuZoneVisResolve, *cmd, "GPU_VisResolve", gpuTrace);
+#endif
+        gbuffer.recordResolve(cmd, frameNumber, frameData.frameRootAddress(currentFrame), *visBuffer.image,
+                              *depthAttachment.image);
+    }
+
+    // 8. Fullscreen composite / Hi-Z debug + 1x ImGui directly into swapchain image
     {
         ZoneScopedN("VisComposite");
 #ifdef TRACY_ENABLE
         TracyVkNamedZone(gpuCtx, gpuZoneVisComposite, *cmd, "GPU_VisComposite", gpuTrace);
 #endif
-        const std::array<vk::ImageMemoryBarrier2, 2> compositeReadBarriers = {
-            vk::ImageMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                                    .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-                                    .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
-                                    .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
-                                    .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
-                                    .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                    .image = *visBuffer.image,
-                                    .subresourceRange = colorRange},
-            vk::ImageMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
-                                        vk::PipelineStageFlagBits2::eLateFragmentTests |
-                                        vk::PipelineStageFlagBits2::eComputeShader,
-                                    .srcAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
-                                    .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
-                                    .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
-                                    .oldLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
-                                    .newLayout = vk::ImageLayout::eDepthStencilReadOnlyOptimal,
-                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                    .image = *depthAttachment.image,
-                                    .subresourceRange = depthRange},
-        };
-        cmd.pipelineBarrier2(vk::DependencyInfo{
-            .imageMemoryBarrierCount = static_cast<uint32_t>(compositeReadBarriers.size()),
-            .pImageMemoryBarriers = compositeReadBarriers.data(),
-        });
-
         const vk::RenderingAttachmentInfo swapColorInfo{
             .imageView = swapChain.swapChainImageViews[imageIndex],
             .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
@@ -601,18 +588,12 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
             hizPyramid.drawDebug(cmd, shaderObjects, frameData.frameRootAddress(currentFrame),
                                  swapChain.swapChainExtent, vk::SampleCountFlagBits::e1);
         } else {
-            shaderObjects.bindFullscreenState(cmd, shaderObjects.visPreviewShaders, vk::SampleCountFlagBits::e1);
+            shaderObjects.bindFullscreenState(cmd, shaderObjects.visCompositeShaders, vk::SampleCountFlagBits::e1);
             cmd.setViewportWithCount(viewport);
             cmd.setScissorWithCount(scissor);
-            const VisPreviewPushData previewPush{
-                .frameRoot = frameData.frameRootAddress(currentFrame),
-                .visHeapIndex = visBuffer.sampledHeapIndex,
-                .depthHeapIndex = depthAttachment.sampledHeapIndex,
-                .width = swapChain.swapChainExtent.width,
-                .height = swapChain.swapChainExtent.height,
-            };
+            const VisCompositePushData compositePush{.frameRoot = frameData.frameRootAddress(currentFrame)};
             cmd.pushDataEXT(
-                vk::PushDataInfoEXT{.offset = 0, .data = {.address = &previewPush, .size = sizeof(previewPush)}});
+                vk::PushDataInfoEXT{.offset = 0, .data = {.address = &compositePush, .size = sizeof(compositePush)}});
             cmd.draw(3u, 1u, 0u, 0u);
         }
 #if ENGINE_ENABLE_IMGUI

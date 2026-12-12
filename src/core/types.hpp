@@ -347,6 +347,47 @@ static_assert(offsetof(GpuDebugView, flags) == 4);
 static_assert(offsetof(GpuDebugView, scale) == 8);
 static_assert(offsetof(GpuDebugView, param) == 12);
 
+// Render-resolution guide & composite image heap indices (112 B, mirrors shaders/types.slang GpuTargets).
+struct alignas(16) GpuTargets
+{
+    uint32_t normalRoughnessStorage = kNoneIndex;
+    uint32_t diffuseAlbedoStorage = kNoneIndex;
+    uint32_t specAlbedoStorage = kNoneIndex;
+    uint32_t emissiveStorage = kNoneIndex;
+    uint32_t motionStorage = kNoneIndex;
+    uint32_t surfaceStorage = kNoneIndex;
+    uint32_t resolvedColorStorage = kNoneIndex;
+    uint32_t visBufferSampled = kNoneIndex;
+
+    uint32_t depthSampled = kNoneIndex;
+    uint32_t normalRoughnessSampled = kNoneIndex;
+    uint32_t diffuseAlbedoSampled = kNoneIndex;
+    uint32_t specAlbedoSampled = kNoneIndex;
+    uint32_t emissiveSampled = kNoneIndex;
+    uint32_t motionSampled = kNoneIndex;
+    uint32_t surfaceSampled = kNoneIndex;
+    uint32_t resolvedColorSampled = kNoneIndex;
+
+    uint32_t prevNormalRoughnessSampled = kNoneIndex;
+    uint32_t prevDiffuseAlbedoSampled = kNoneIndex;
+    uint32_t prevSpecAlbedoSampled = kNoneIndex;
+    uint32_t prevEmissiveSampled = kNoneIndex;
+    uint32_t prevMotionSampled = kNoneIndex;
+    uint32_t prevSurfaceSampled = kNoneIndex;
+
+    uint32_t renderWidth = 0;
+    uint32_t renderHeight = 0;
+    uint32_t displayWidth = 0;
+    uint32_t displayHeight = 0;
+    float mipLodBias = 0.0f;
+    uint32_t pad0 = 0;
+};
+static_assert(sizeof(GpuTargets) == 112);
+static_assert(offsetof(GpuTargets, depthSampled) == 32);
+static_assert(offsetof(GpuTargets, prevNormalRoughnessSampled) == 64);
+static_assert(offsetof(GpuTargets, renderWidth) == 88);
+static_assert(offsetof(GpuTargets, mipLodBias) == 104);
+
 // per-frame entry point for every shader: the only address the push data carries
 struct GpuFrameRoot
 {
@@ -366,19 +407,21 @@ struct GpuFrameRoot
     vk::DeviceAddress tlas = 0;
     // GpuNodeInstance[nodeInstanceCount] of this frame slot
     vk::DeviceAddress nodeInstances = 0;
-    // GpuDrawRecord[drawRecordCount] of this frame slot; MeshPushData::drawIndex indexes it
-    vk::DeviceAddress drawRecords = 0;
+    // GpuTargets block holding render/guide/history heap indices and extents
+    vk::DeviceAddress targets = 0;
     // GpuVisibleMeshlet[] written by GPU culling (0 when culling is inactive)
     vk::DeviceAddress visibleMeshlets = 0;
     uint32_t lightCount = 0;
     uint32_t instanceCount = 0;
     uint32_t primitiveCount = 0;
     uint32_t nodeInstanceCount = 0;
-    uint32_t drawRecordCount = 0;
+    uint32_t frameIndex = 0;
     uint32_t pad0 = 0;
     GpuDebugView debugView{};
 };
 static_assert(sizeof(GpuFrameRoot) == 128);
+static_assert(offsetof(GpuFrameRoot, targets) == 72);
 static_assert(offsetof(GpuFrameRoot, visibleMeshlets) == 80);
 static_assert(offsetof(GpuFrameRoot, lightCount) == 88);
+static_assert(offsetof(GpuFrameRoot, frameIndex) == 104);
 static_assert(offsetof(GpuFrameRoot, debugView) == 112);

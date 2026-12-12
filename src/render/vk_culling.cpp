@@ -678,7 +678,8 @@ void GpuCulling::recordPhase2(const vk::raii::CommandBuffer& cmd, uint32_t frame
             vk::BufferMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
                                      .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
                                      .dstStageMask = vk::PipelineStageFlagBits2::eMeshShaderEXT |
-                                         vk::PipelineStageFlagBits2::eFragmentShader,
+                                         vk::PipelineStageFlagBits2::eFragmentShader |
+                                         vk::PipelineStageFlagBits2::eComputeShader,
                                      .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead,
                                      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,

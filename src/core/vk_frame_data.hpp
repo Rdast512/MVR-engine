@@ -31,7 +31,8 @@ public:
     // entity-major node-instance rows; grows the per-frame buffers (GPU idle)
     void rebuildNodeInstanceLayout();
     // debugView: DebugViewSettings::packGpu() of the frame being recorded
-    void updateFrame(uint32_t frameSlot, const GpuDebugView& debugView, vk::DeviceAddress visibleMeshletsAddress = 0);
+    void updateFrame(uint32_t frameSlot, const GpuDebugView& debugView, vk::DeviceAddress visibleMeshletsAddress = 0,
+                     vk::DeviceAddress targetsAddress = 0, uint32_t frameIndex = 0);
 
     void tracyPlotResources() const;
 
@@ -53,7 +54,8 @@ public:
 private:
     void destroyInstanceUboBuffers();
     void destroyNodeInstanceBuffers();
-    void writeFrameRoot(uint32_t frameSlot, const GpuDebugView& debugView, vk::DeviceAddress visibleMeshletsAddress);
+    void writeFrameRoot(uint32_t frameSlot, const GpuDebugView& debugView, vk::DeviceAddress visibleMeshletsAddress,
+                        vk::DeviceAddress targetsAddress, uint32_t frameIndex);
 
     const Device& device;
     const VkAllocator& allocator;

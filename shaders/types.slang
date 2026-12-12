@@ -417,25 +417,61 @@ struct MeshPrimitiveOut
     nointerpolation uint drawIndex : DRAW_INDEX;
 };
 
-// per-frame root, matches GpuFrameRoot in src/core/types.hpp
+// Render-resolution guide & composite image heap indices (112 B, matches GpuTargets in src/core/types.hpp)
+struct GpuTargets
+{
+    uint normalRoughnessStorage;
+    uint diffuseAlbedoStorage;
+    uint specAlbedoStorage;
+    uint emissiveStorage;
+    uint motionStorage;
+    uint surfaceStorage;
+    uint resolvedColorStorage;
+    uint visBufferSampled;
+
+    uint depthSampled;
+    uint normalRoughnessSampled;
+    uint diffuseAlbedoSampled;
+    uint specAlbedoSampled;
+    uint emissiveSampled;
+    uint motionSampled;
+    uint surfaceSampled;
+    uint resolvedColorSampled;
+
+    uint prevNormalRoughnessSampled;
+    uint prevDiffuseAlbedoSampled;
+    uint prevSpecAlbedoSampled;
+    uint prevEmissiveSampled;
+    uint prevMotionSampled;
+    uint prevSurfaceSampled;
+
+    uint renderWidth;
+    uint renderHeight;
+    uint displayWidth;
+    uint displayHeight;
+    float mipLodBias;
+    uint pad0;
+};
+
+// per-frame root, matches GpuFrameRoot in src/core/types.hpp (128 B)
 struct GpuFrameRoot
 {
     uint64_t camera;
-    uint64_t instances;     // GpuObjectUB[entity]
-    uint64_t models;        // GpuModel[model]
-    uint64_t primitives;    // GpuPrimitive[], absolute rows
-    uint64_t materials;     // whole GpuMaterial[], shared by all models
-    uint64_t pbrExtensions; // sparse GpuMaterialExtension[], indexed by GpuMaterial.extensionIndex
-    uint64_t lights;        // GpuLight[lightCount]
+    uint64_t instances;       // GpuObjectUB[entity]
+    uint64_t models;          // GpuModel[model]
+    uint64_t primitives;      // GpuPrimitive[], absolute rows
+    uint64_t materials;       // whole GpuMaterial[], shared by all models
+    uint64_t pbrExtensions;   // sparse GpuMaterialExtension[], indexed by GpuMaterial.extensionIndex
+    uint64_t lights;          // GpuLight[lightCount]
     uint64_t tlas;
     uint64_t nodeInstances;   // GpuNodeInstance[nodeInstanceCount]
-    uint64_t drawRecords;     // GpuDrawRecord[drawRecordCount]
+    uint64_t targets;         // GpuTargets (guide/composite heap indices + extents)
     uint64_t visibleMeshlets; // GpuVisibleMeshlet[] written by GPU culling
     uint lightCount;
     uint instanceCount;
     uint primitiveCount;
     uint nodeInstanceCount;
-    uint drawRecordCount;
+    uint frameIndex;
     uint pad0;
     GpuDebugView debugView;
 };
