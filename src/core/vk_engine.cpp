@@ -51,6 +51,24 @@ namespace
         const char* text = std::getenv("ENGINE_VALIDATION");
         return text != nullptr && *text != '\0' && std::string_view(text) != "0";
     }
+
+    // ENGINE_MAX_FRAMES=N: exits cleanly after N rendered frames for automated runs (0 = unlimited)
+    [[nodiscard]] std::uint64_t requestedMaxFrames()
+    {
+        const char* text = std::getenv("ENGINE_MAX_FRAMES");
+        if (text == nullptr || *text == '\0') {
+            return 0;
+        }
+        const std::string_view sv(text);
+        std::uint64_t count = 0;
+        const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), count);
+        if (res.ec == std::errc{} && res.ptr == sv.data() + sv.size()) {
+            return count;
+        }
+        logWarn(std::format("Invalid ENGINE_MAX_FRAMES='{}' (expected unsigned integer); running unlimited", sv),
+                "Engine");
+        return 0;
+    }
 } // namespace
 
 Engine::~Engine() { cleanup(); }
@@ -70,7 +88,9 @@ void Engine::initialize()
         throw std::runtime_error("Failed to create window");
     }
 
-    SDL_SetWindowRelativeMouseMode(window, true);
+    if (requestedMaxFrames() == 0) {
+        SDL_SetWindowRelativeMouseMode(window, true);
+    }
 
     device = std::make_unique<Device>(window, isValidationRequested());
     device->init();
@@ -129,9 +149,9 @@ void Engine::initialize()
     shaderObjects->init();
 
     constexpr bool kImGuiEnabled = (ENGINE_ENABLE_IMGUI != 0);
-    renderer = std::make_unique<Renderer>(*device, *swapChain, *allocator, *frameSync, *scene, *assetBuffers,
-                                          *frameData, *descriptorManager, *shaderObjects, *camera, tracyContext.get(),
-                                          kImGuiEnabled);
+    renderer =
+        std::make_unique<Renderer>(*device, *swapChain, *allocator, *frameSync, *scene, *assetBuffers, *frameData,
+                                   *descriptorManager, *shaderObjects, *camera, tracyContext.get(), kImGuiEnabled);
     renderer->rebuildSwapchainResources();
 
     ui = std::make_unique<EngineUi>(window, *device, *swapChain, *scene, *assetBuffers, *textureManager,
@@ -158,8 +178,15 @@ void Engine::run()
     constexpr float kCameraSpeed = 5.0f;
     auto& deviceRef = device->vkdevice;
 
+    const std::uint64_t maxFrames = requestedMaxFrames();
+    std::uint64_t renderedFrames = 0;
+
     // game focus captures the mouse and hides the cursor; UI focus (I key) frees both
-    const auto setGameFocus = [this](bool gameFocused) {
+    const auto setGameFocus = [this, maxFrames](bool gameFocused)
+    {
+        if (maxFrames > 0) {
+            return;
+        }
         SDL_SetWindowRelativeMouseMode(window, gameFocused);
         if (gameFocused) {
             SDL_HideCursor();
@@ -221,8 +248,8 @@ void Engine::run()
         }
 
         if (ui->isEnabled()) {
-            const EngineUi::PendingAction action =
-                ui->drawFrame({.fps = fps, .frameMs = frameMs}, renderer->debugView, renderer->availableDebugFeatures());
+            const EngineUi::PendingAction action = ui->drawFrame({.fps = fps, .frameMs = frameMs}, renderer->debugView,
+                                                                 renderer->availableDebugFeatures());
             if (action.unload) {
                 unloadModel(*action.unload);
             }
@@ -264,6 +291,11 @@ void Engine::run()
             {
                 ZoneScopedN("DrawFrame");
                 renderer->drawFrame();
+            }
+            ++renderedFrames;
+            if (maxFrames > 0 && renderedFrames >= maxFrames) {
+                logInfo(std::format("Reached ENGINE_MAX_FRAMES={}; exiting cleanly", maxFrames), "Engine");
+                quit = true;
             }
         } else {
             ZoneScopedN("MinimizedWait");

@@ -61,7 +61,7 @@ void Renderer::setTracyContext(VkTracyContext* tracyContextIn) { tracyContext = 
 bool Renderer::hasStencilComponent(vk::Format format) noexcept
 {
     return format == vk::Format::eD32SfloatS8Uint || format == vk::Format::eD24UnormS8Uint ||
-           format == vk::Format::eD16UnormS8Uint;
+        format == vk::Format::eD16UnormS8Uint;
 }
 
 vk::Format Renderer::findDepthFormat() const
@@ -90,12 +90,9 @@ void Renderer::createAttachment(AttachmentImage& target, const AttachmentDesc& d
 
     vk::raii::CommandBuffer& cmd = frameSync.commandBuffers[0];
     cmd.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-    transitionImageLayout(&cmd, target.image, vk::ImageLayout::eUndefined, desc.layout,
-                          {.aspectMask = desc.barrierAspect,
-                           .baseMipLevel = 0,
-                           .levelCount = 1,
-                           .baseArrayLayer = 0,
-                           .layerCount = 1});
+    transitionImageLayout(
+        &cmd, target.image, vk::ImageLayout::eUndefined, desc.layout,
+        {.aspectMask = desc.barrierAspect, .baseMipLevel = 0, .levelCount = 1, .baseArrayLayer = 0, .layerCount = 1});
     submitAndWait(cmd, device.graphicsQueue);
     target.view = createImageView(device.vkdevice, *target.image, desc.format, desc.viewAspect, 1);
 }
@@ -197,13 +194,14 @@ void Renderer::drawFrame()
     }
 
     const vk::SemaphoreSubmitInfo waitSemaphoreInfo = {.semaphore = presentSemaphore,
-                                                       .stageMask = vk::PipelineStageFlagBits2::eTopOfPipe};
+                                                       .stageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput};
 
     const vk::CommandBufferSubmitInfo commandBufferInfo = {.commandBuffer = *commandBuffer};
 
     auto& renderSemaphore = *frameSync.renderFinishedSemaphore[imageIndex];
+    // eAllCommands covers TransitionToPresent's dstStage=eNone layout transition before present
     const vk::SemaphoreSubmitInfo signalSemaphoreInfo = {.semaphore = renderSemaphore,
-                                                         .stageMask = vk::PipelineStageFlagBits2::eBottomOfPipe};
+                                                         .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
 
     {
         ZoneScopedN("UpdateUBO");
@@ -254,16 +252,54 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
     cmd.begin({});
 
     const vk::ImageSubresourceRange colorRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+    vk::ImageAspectFlags depthBarrierAspect = vk::ImageAspectFlagBits::eDepth;
+    if (hasStencilComponent(depthFormat)) {
+        depthBarrierAspect |= vk::ImageAspectFlagBits::eStencil;
+    }
+    const vk::ImageSubresourceRange depthRange{depthBarrierAspect, 0, 1, 0, 1};
     {
         ZoneScopedN("TransitionToRender");
 #ifdef TRACY_ENABLE
         TracyVkNamedZone(gpuCtx, gpuZoneTransitionToRender, *cmd, "GPU_TransitionToRender", gpuTrace);
 #endif
-        transitionImageLayout(&cmd, swapChain.swapChainImages[imageIndex], vk::ImageLayout::eUndefined,
-                              vk::ImageLayout::eColorAttachmentOptimal, colorRange, VK_QUEUE_FAMILY_IGNORED,
-                              VK_QUEUE_FAMILY_IGNORED, vk::PipelineStageFlagBits2::eTopOfPipe,
-                              vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::AccessFlagBits2::eNone,
-                              vk::AccessFlagBits2::eColorAttachmentWrite);
+        // serialize shared MSAA color/depth attachments against the previous in-flight frame's endRendering stores
+        const std::array<vk::ImageMemoryBarrier2, 3> preRenderBarriers = {
+            vk::ImageMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                    .srcAccessMask = vk::AccessFlagBits2::eNone,
+                                    .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                    .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                                    .oldLayout = vk::ImageLayout::eUndefined,
+                                    .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .image = swapChain.swapChainImages[imageIndex],
+                                    .subresourceRange = colorRange},
+            vk::ImageMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                    .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                                    .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                    .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                                    .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                                    .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .image = *colorAttachment.image,
+                                    .subresourceRange = colorRange},
+            vk::ImageMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                        vk::PipelineStageFlagBits2::eLateFragmentTests,
+                                    .srcAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                                    .dstStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                        vk::PipelineStageFlagBits2::eLateFragmentTests,
+                                    .dstAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                                        vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                                    .oldLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                                    .newLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .image = *depthAttachment.image,
+                                    .subresourceRange = depthRange}};
+        cmd.pipelineBarrier2(
+            vk::DependencyInfo{.imageMemoryBarrierCount = static_cast<uint32_t>(preRenderBarriers.size()),
+                               .pImageMemoryBarriers = preRenderBarriers.data()});
     }
 
     // nvidia compressed clear needs all-0 or all-1 components (BestPractices-NVIDIA-ClearColor-NotCompressed)
@@ -349,8 +385,7 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
         transitionImageLayout(&cmd, swapChain.swapChainImages[imageIndex], vk::ImageLayout::eColorAttachmentOptimal,
                               vk::ImageLayout::ePresentSrcKHR, colorRange, VK_QUEUE_FAMILY_IGNORED,
                               VK_QUEUE_FAMILY_IGNORED, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                              vk::PipelineStageFlagBits2::eBottomOfPipe, vk::AccessFlagBits2::eColorAttachmentWrite,
-                              {});
+                              vk::PipelineStageFlagBits2::eNone, vk::AccessFlagBits2::eColorAttachmentWrite, {});
     }
 
     if (tracyContext) {

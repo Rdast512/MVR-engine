@@ -1,0 +1,45 @@
+# Profile A: Full CPU-centric Vulkan validation (excluding ARM and IMG vendor checks)
+# Verified against Vulkan SDK 1.4.363.1 VkLayer_khronos_validation.json
+
+# Core & shader validation
+khronos_validation.validate_core = true
+khronos_validation.check_image_layout = true
+khronos_validation.check_command_buffer = true
+khronos_validation.check_object_in_use = true
+khronos_validation.check_query = true
+khronos_validation.check_shaders = true
+khronos_validation.check_shaders_caching = true
+khronos_validation.debug_disable_spirv_val = false
+
+# Stateless, lifetime, threading, handle wrapping, legacy API
+khronos_validation.stateless_param = true
+khronos_validation.object_lifetime = true
+khronos_validation.thread_safety = true
+khronos_validation.unique_handles = true
+khronos_validation.legacy_detection = true
+khronos_validation.legacy_detection_mode = ONLY_SUPPORTED
+
+# Synchronization validation
+khronos_validation.validate_sync = true
+khronos_validation.syncval_full_validation = true
+khronos_validation.syncval_record_time_validation = true
+khronos_validation.syncval_shader_accesses_heuristic = true
+khronos_validation.syncval_load_op_after_store_op_validation = true
+khronos_validation.syncval_message_extra_properties = true
+
+# Best practices (excluding ARM and IMG)
+khronos_validation.validate_best_practices = true
+khronos_validation.validate_best_practices_nvidia = true
+khronos_validation.validate_best_practices_amd = true
+khronos_validation.validate_best_practices_arm = false
+khronos_validation.validate_best_practices_img = false
+
+# GPU-AV & debug printf off in CPU profile
+khronos_validation.gpuav_enable = false
+khronos_validation.printf_enable = false
+
+# All severities excluding info; route solely through app's VK_EXT_debug_utils callback
+khronos_validation.report_flags = error,warn,perf
+khronos_validation.debug_action = VK_DBG_LAYER_ACTION_CALLBACK
+khronos_validation.enable_message_limit = true
+khronos_validation.duplicate_message_limit = 10

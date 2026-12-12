@@ -45,20 +45,23 @@ Build a **clean, strictly isolated verification & validation foundation** *befor
      khronos_validation.stateless_param = true
      khronos_validation.object_lifetime = true
      khronos_validation.thread_safety = true
+     khronos_validation.unique_handles = true
+     khronos_validation.legacy_detection = true
+     khronos_validation.legacy_detection_mode = ONLY_SUPPORTED
      khronos_validation.validate_sync = true
      khronos_validation.syncval_full_validation = true
      khronos_validation.syncval_record_time_validation = true
-     khronos_validation.syncval_submit_time_validation = true
      khronos_validation.syncval_shader_accesses_heuristic = true
      khronos_validation.syncval_load_op_after_store_op_validation = true
+     khronos_validation.syncval_message_extra_properties = true
      khronos_validation.validate_best_practices = true
      khronos_validation.validate_best_practices_nvidia = true
-     khronos_validation.validate_best_practices_amd = false
+     khronos_validation.validate_best_practices_amd = true
      khronos_validation.validate_best_practices_arm = false
      khronos_validation.validate_best_practices_img = false
      khronos_validation.gpuav_enable = false
      khronos_validation.report_flags = error,warn,perf
-     khronos_validation.debug_action = VK_DBG_LAYER_ACTION_LOG_MSG
+     khronos_validation.debug_action = VK_DBG_LAYER_ACTION_CALLBACK
      ```
   2. **Profile B — GPU-AV Only (`tools/validation/vk_layer_settings_gpuav.txt`):**
      Pure GPU-Assisted Validation with every CPU-side check disabled, all severities except `info`:
@@ -93,7 +96,7 @@ Build a **clean, strictly isolated verification & validation foundation** *befor
      khronos_validation.gpuav_acceleration_structures_builds = true
      khronos_validation.gpuav_ray_tracing_buffers_consistency = true
      khronos_validation.report_flags = error,warn,perf
-     khronos_validation.debug_action = VK_DBG_LAYER_ACTION_LOG_MSG
+     khronos_validation.debug_action = VK_DBG_LAYER_ACTION_CALLBACK
      ```
      *Note:* `tools/run_validation.ps1 -Mode gpuav` automatically sets `ENGINE_DGC=0` so GPU-AV avoids the SDK `1.4.363.1` VVL crash on `INDIRECT_BINDABLE` shader objects (`C-E1-3`).
   3. **Profile C — Clean Performance Run (`-Mode clean`):**

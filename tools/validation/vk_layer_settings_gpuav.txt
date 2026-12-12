@@ -1,0 +1,46 @@
+# Profile B: GPU-Assisted Validation (GPU-AV) only, all CPU-side checks disabled
+# Verified against Vulkan SDK 1.4.363.1 VkLayer_khronos_validation.json
+
+# Disable all CPU-centric checks
+khronos_validation.validate_core = false
+khronos_validation.stateless_param = false
+khronos_validation.object_lifetime = false
+khronos_validation.thread_safety = false
+khronos_validation.unique_handles = false
+khronos_validation.legacy_detection = false
+khronos_validation.validate_sync = false
+khronos_validation.validate_best_practices = false
+khronos_validation.validate_best_practices_nvidia = false
+khronos_validation.validate_best_practices_amd = false
+khronos_validation.validate_best_practices_arm = false
+khronos_validation.validate_best_practices_img = false
+
+# Enable GPU-AV (shader instrumentation + indirect/buffer/RT checks)
+khronos_validation.gpuav_enable = true
+khronos_validation.gpuav_safe_mode = false
+khronos_validation.gpuav_force_on_robustness = false
+khronos_validation.gpuav_shader_instrumentation = true
+khronos_validation.gpuav_descriptor_checks = true
+khronos_validation.gpuav_post_process_descriptor_indexing = true
+khronos_validation.gpuav_buffer_address_oob = true
+khronos_validation.gpuav_mesh_shading = true
+khronos_validation.gpuav_validate_trace_ray = true
+khronos_validation.gpuav_vertex_attribute_fetch_oob = true
+khronos_validation.gpuav_shader_sanitizer = true
+khronos_validation.gpuav_shared_memory_data_race = true
+khronos_validation.gpuav_buffers_validation = true
+khronos_validation.gpuav_indirect_draws_buffers = true
+khronos_validation.gpuav_indirect_dispatches_buffers = true
+khronos_validation.gpuav_indirect_trace_rays_buffers = true
+khronos_validation.gpuav_buffer_copies = true
+khronos_validation.gpuav_copy_memory_indirect = true
+khronos_validation.gpuav_index_buffers = true
+khronos_validation.gpuav_acceleration_structures_builds = true
+khronos_validation.gpuav_ray_tracing_buffers_consistency = true
+khronos_validation.printf_enable = false
+
+# All severities excluding info; route solely through app's VK_EXT_debug_utils callback
+khronos_validation.report_flags = error,warn,perf
+khronos_validation.debug_action = VK_DBG_LAYER_ACTION_CALLBACK
+khronos_validation.enable_message_limit = true
+khronos_validation.duplicate_message_limit = 10

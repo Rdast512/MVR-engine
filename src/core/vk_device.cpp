@@ -24,143 +24,145 @@
 
 namespace
 {
-// Requested when enableValidationLayers is true.
-constexpr std::array kValidationLayers = {"VK_LAYER_KHRONOS_validation"};
+    // Requested when enableValidationLayers is true.
+    constexpr std::array kValidationLayers = {"VK_LAYER_KHRONOS_validation"};
 
-// Promoted-to-core extensions are enabled through Vulkan1xFeatures and must not be listed here,
-// see docs/vulkan_extensions_reference.md "Promoted-to-Core Features".
-// Newer driver-gated extensions are appended in createLogicalDevice when supported.
-constexpr std::array kRequiredDeviceExtensions = {
-    // KHR
-    vk::KHRSwapchainExtensionName,
-    vk::KHRMaintenance7ExtensionName,
-    vk::KHRMaintenance8ExtensionName,
-    vk::KHRMaintenance9ExtensionName,
-    vk::KHRMaintenance10ExtensionName,
-    vk::KHRDeferredHostOperationsExtensionName, // required by KHR_acceleration_structure
-    vk::KHRAccelerationStructureExtensionName,
-    vk::KHRRayTracingPipelineExtensionName,
-    vk::KHRRayQueryExtensionName,
-    vk::KHRRayTracingMaintenance1ExtensionName,
-    vk::KHRRayTracingPositionFetchExtensionName,
-    vk::KHRSwapchainMaintenance1ExtensionName,
-    vk::KHRPresentId2ExtensionName, // required by EXT_present_timing and KHR_present_wait2
-    vk::KHRPresentWait2ExtensionName,
-    vk::KHRCalibratedTimestampsExtensionName, // required by EXT_present_timing
-    vk::KHRPresentModeFifoLatestReadyExtensionName,
-    vk::KHRCopyMemoryIndirectExtensionName,
-    vk::KHRShaderUntypedPointersExtensionName,
-    vk::KHRDeviceAddressCommandsExtensionName,
-    vk::KHRRobustness2ExtensionName, // shader objects take no VkPipelineRobustnessCreateInfo
-    vk::KHRFragmentShaderBarycentricExtensionName, // mesh_debug edge overlay
-    vk::KHRShaderMaximalReconvergenceExtensionName,
-    vk::KHRShaderSubgroupUniformControlFlowExtensionName,
-    vk::KHRDepthClampZeroOneExtensionName,
-    // EXT
-    vk::EXTOpacityMicromapExtensionName,
-    vk::EXTMemoryBudgetExtensionName,
-    vk::EXTMemoryPriorityExtensionName,
-    vk::EXTMemoryDecompressionExtensionName,
-    vk::EXTDescriptorHeapExtensionName,
-    vk::EXTMeshShaderExtensionName,
-    vk::EXTDeviceGeneratedCommandsExtensionName,
-    vk::EXTPageableDeviceLocalMemoryExtensionName,
-    vk::EXTShaderObjectExtensionName,
-    vk::EXTPresentTimingExtensionName,
-    vk::EXTRayTracingInvocationReorderExtensionName,
-    vk::EXTExtendedDynamicState3ExtensionName,
-    vk::EXTShaderImageAtomicInt64ExtensionName,
-    vk::EXTImageViewMinLodExtensionName,
-    vk::EXTDynamicRenderingUnusedAttachmentsExtensionName,
-    // NV (RTX Mega Geometry: required for unified static/LOD/streaming/animated CLAS + PTLAS)
-    vk::NVClusterAccelerationStructureExtensionName,
-    vk::NVPartitionedAccelerationStructureExtensionName,
-};
+    // Promoted-to-core extensions are enabled through Vulkan1xFeatures and must not be listed here,
+    // see docs/vulkan_extensions_reference.md "Promoted-to-Core Features".
+    // Newer driver-gated extensions are appended in createLogicalDevice when supported.
+    constexpr std::array kRequiredDeviceExtensions = {
+        // KHR
+        vk::KHRSwapchainExtensionName,
+        vk::KHRMaintenance7ExtensionName,
+        vk::KHRMaintenance8ExtensionName,
+        vk::KHRMaintenance9ExtensionName,
+        vk::KHRMaintenance10ExtensionName,
+        vk::KHRDeferredHostOperationsExtensionName, // required by KHR_acceleration_structure
+        vk::KHRAccelerationStructureExtensionName,
+        vk::KHRRayTracingPipelineExtensionName,
+        vk::KHRRayQueryExtensionName,
+        vk::KHRRayTracingMaintenance1ExtensionName,
+        vk::KHRRayTracingPositionFetchExtensionName,
+        vk::KHRSwapchainMaintenance1ExtensionName,
+        vk::KHRPresentId2ExtensionName, // required by EXT_present_timing and KHR_present_wait2
+        vk::KHRPresentWait2ExtensionName,
+        vk::KHRCalibratedTimestampsExtensionName, // required by EXT_present_timing
+        vk::KHRPresentModeFifoLatestReadyExtensionName,
+        vk::KHRCopyMemoryIndirectExtensionName,
+        vk::KHRShaderUntypedPointersExtensionName,
+        vk::KHRDeviceAddressCommandsExtensionName,
+        vk::KHRRobustness2ExtensionName, // shader objects take no VkPipelineRobustnessCreateInfo
+        vk::KHRFragmentShaderBarycentricExtensionName, // mesh_debug edge overlay
+        vk::KHRShaderMaximalReconvergenceExtensionName,
+        vk::KHRShaderSubgroupUniformControlFlowExtensionName,
+        vk::KHRDepthClampZeroOneExtensionName,
+        // EXT
+        vk::EXTOpacityMicromapExtensionName,
+        vk::EXTMemoryBudgetExtensionName,
+        vk::EXTMemoryPriorityExtensionName,
+        vk::EXTMemoryDecompressionExtensionName,
+        vk::EXTDescriptorHeapExtensionName,
+        vk::EXTMeshShaderExtensionName,
+        vk::EXTDeviceGeneratedCommandsExtensionName,
+        vk::EXTPageableDeviceLocalMemoryExtensionName,
+        vk::EXTShaderObjectExtensionName,
+        vk::EXTPresentTimingExtensionName,
+        vk::EXTRayTracingInvocationReorderExtensionName,
+        vk::EXTExtendedDynamicState3ExtensionName,
+        vk::EXTShaderImageAtomicInt64ExtensionName,
+        vk::EXTImageViewMinLodExtensionName,
+        vk::EXTDynamicRenderingUnusedAttachmentsExtensionName,
+        // NV (RTX Mega Geometry: required for unified static/LOD/streaming/animated CLAS + PTLAS)
+        vk::NVClusterAccelerationStructureExtensionName,
+        vk::NVPartitionedAccelerationStructureExtensionName,
+    };
 
-using QueueFamilyChain = vk::StructureChain<vk::QueueFamilyProperties2, vk::QueueFamilyOwnershipTransferPropertiesKHR>;
+    using QueueFamilyChain =
+        vk::StructureChain<vk::QueueFamilyProperties2, vk::QueueFamilyOwnershipTransferPropertiesKHR>;
 
-[[nodiscard]] bool isExtensionSupported(const std::vector<vk::ExtensionProperties>& available, std::string_view name)
-{
-    return std::ranges::any_of(available, [name](const vk::ExtensionProperties& extension)
-                               { return name == extension.extensionName.data(); });
-}
-
-// Comma-separated list of unmet requirements; empty when the GPU is usable.
-// Other feature bits are still enforced by vkCreateDevice.
-[[nodiscard]] std::string missingRequirements(const vk::raii::PhysicalDevice& device)
-{
-    std::string missing;
-    const auto append = [&missing](std::string_view requirement)
-    { missing += std::format("{}{}", missing.empty() ? "" : ", ", requirement); };
-
-    const std::vector<vk::ExtensionProperties> available = device.enumerateDeviceExtensionProperties();
-    for (const char* extension : kRequiredDeviceExtensions) {
-        if (!isExtensionSupported(available, extension)) {
-            append(extension);
-        }
+    [[nodiscard]] bool isExtensionSupported(const std::vector<vk::ExtensionProperties>& available,
+                                            std::string_view name)
+    {
+        return std::ranges::any_of(available, [name](const vk::ExtensionProperties& extension)
+                                   { return name == extension.extensionName.data(); });
     }
-    // the descriptor heap feature struct may only be queried when its extension exists
-    if (isExtensionSupported(available, vk::EXTDescriptorHeapExtensionName) &&
-        !device.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceDescriptorHeapFeaturesEXT>()
-             .get<vk::PhysicalDeviceDescriptorHeapFeaturesEXT>()
-             .descriptorHeap) {
-        append("descriptorHeap");
-    }
-    const vk::PhysicalDeviceMemoryProperties memProps = device.getMemoryProperties2().memoryProperties;
-    constexpr vk::MemoryPropertyFlags kRebarFlags = vk::MemoryPropertyFlagBits::eDeviceLocal |
-        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
-    bool hasRebarMemory = false;
-    for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
-        if ((memProps.memoryTypes[i].propertyFlags & kRebarFlags) == kRebarFlags) {
-            hasRebarMemory = true;
-            break;
-        }
-    }
-    if (!hasRebarMemory) {
-        append("ReBAR (DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT)");
-    }
-    return missing;
-}
 
-// First family accepted by the predicate (index, flags).
-template <typename Predicate>
-[[nodiscard]] std::optional<uint32_t> findFamilyIf(std::span<const vk::QueueFamilyProperties> families,
-                                                   Predicate accept)
-{
-    for (uint32_t family = 0; family < families.size(); ++family) {
-        if (accept(family, families[family].queueFlags)) {
-            return family;
-        }
-    }
-    return std::nullopt;
-}
+    // Comma-separated list of unmet requirements; empty when the GPU is usable.
+    // Other feature bits are still enforced by vkCreateDevice.
+    [[nodiscard]] std::string missingRequirements(const vk::raii::PhysicalDevice& device)
+    {
+        std::string missing;
+        const auto append = [&missing](std::string_view requirement)
+        { missing += std::format("{}{}", missing.empty() ? "" : ", ", requirement); };
 
-// First family with all required flags and none of the excluded ones.
-[[nodiscard]] std::optional<uint32_t> findFamily(std::span<const vk::QueueFamilyProperties> families,
-                                                 vk::QueueFlags required, vk::QueueFlags excluded = {})
-{
-    return findFamilyIf(families, [=](uint32_t, vk::QueueFlags flags)
-                        { return (flags & required) == required && !(flags & excluded); });
-}
-
-void logQueueFamilies(std::span<const QueueFamilyChain> chains)
-{
-    for (uint32_t family = 0; family < chains.size(); ++family) {
-        const vk::QueueFamilyProperties& properties =
-            chains[family].get<vk::QueueFamilyProperties2>().queueFamilyProperties;
-        const uint32_t transferTargets =
-            chains[family].get<vk::QueueFamilyOwnershipTransferPropertiesKHR>().optimalImageTransferToQueueFamilies;
-        std::string targets;
-        for (uint32_t target = 0; target < 32; ++target) {
-            if (transferTargets & (1u << target)) {
-                targets += std::format("{}{}", targets.empty() ? "" : ",", target);
+        const std::vector<vk::ExtensionProperties> available = device.enumerateDeviceExtensionProperties();
+        for (const char* extension : kRequiredDeviceExtensions) {
+            if (!isExtensionSupported(available, extension)) {
+                append(extension);
             }
         }
-        logInfo(std::format("Queue family {}: count={} flags={} optimalImageTransferTo=[{}]", family,
-                             properties.queueCount, vk::to_string(properties.queueFlags), targets),
-                 "Device");
+        // the descriptor heap feature struct may only be queried when its extension exists
+        if (isExtensionSupported(available, vk::EXTDescriptorHeapExtensionName) &&
+            !device.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceDescriptorHeapFeaturesEXT>()
+                 .get<vk::PhysicalDeviceDescriptorHeapFeaturesEXT>()
+                 .descriptorHeap) {
+            append("descriptorHeap");
+        }
+        const vk::PhysicalDeviceMemoryProperties memProps = device.getMemoryProperties2().memoryProperties;
+        constexpr vk::MemoryPropertyFlags kRebarFlags = vk::MemoryPropertyFlagBits::eDeviceLocal |
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+        bool hasRebarMemory = false;
+        for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+            if ((memProps.memoryTypes[i].propertyFlags & kRebarFlags) == kRebarFlags) {
+                hasRebarMemory = true;
+                break;
+            }
+        }
+        if (!hasRebarMemory) {
+            append("ReBAR (DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT)");
+        }
+        return missing;
     }
-}
+
+    // First family accepted by the predicate (index, flags).
+    template <typename Predicate>
+    [[nodiscard]] std::optional<uint32_t> findFamilyIf(std::span<const vk::QueueFamilyProperties> families,
+                                                       Predicate accept)
+    {
+        for (uint32_t family = 0; family < families.size(); ++family) {
+            if (accept(family, families[family].queueFlags)) {
+                return family;
+            }
+        }
+        return std::nullopt;
+    }
+
+    // First family with all required flags and none of the excluded ones.
+    [[nodiscard]] std::optional<uint32_t> findFamily(std::span<const vk::QueueFamilyProperties> families,
+                                                     vk::QueueFlags required, vk::QueueFlags excluded = {})
+    {
+        return findFamilyIf(families, [=](uint32_t, vk::QueueFlags flags)
+                            { return (flags & required) == required && !(flags & excluded); });
+    }
+
+    void logQueueFamilies(std::span<const QueueFamilyChain> chains)
+    {
+        for (uint32_t family = 0; family < chains.size(); ++family) {
+            const vk::QueueFamilyProperties& properties =
+                chains[family].get<vk::QueueFamilyProperties2>().queueFamilyProperties;
+            const uint32_t transferTargets =
+                chains[family].get<vk::QueueFamilyOwnershipTransferPropertiesKHR>().optimalImageTransferToQueueFamilies;
+            std::string targets;
+            for (uint32_t target = 0; target < 32; ++target) {
+                if (transferTargets & (1u << target)) {
+                    targets += std::format("{}{}", targets.empty() ? "" : ",", target);
+                }
+            }
+            logInfo(std::format("Queue family {}: count={} flags={} optimalImageTransferTo=[{}]", family,
+                                properties.queueCount, vk::to_string(properties.queueFlags), targets),
+                    "Device");
+        }
+    }
     static VKAPI_ATTR vk::Bool32 VKAPI_CALL debugCallback(vk::DebugUtilsMessageSeverityFlagBitsEXT severity,
                                                           vk::DebugUtilsMessageTypeFlagsEXT type,
                                                           const vk::DebugUtilsMessengerCallbackDataEXT* pCallbackData,
@@ -168,7 +170,12 @@ void logQueueFamilies(std::span<const QueueFamilyChain> chains)
     {
         const char* message =
             (pCallbackData != nullptr && pCallbackData->pMessage != nullptr) ? pCallbackData->pMessage : "(null)";
-        const std::string text = std::format("[{}] {}", vk::to_string(type), message);
+        const char* idName = (pCallbackData != nullptr && pCallbackData->pMessageIdName != nullptr &&
+                              *pCallbackData->pMessageIdName != '\0')
+            ? pCallbackData->pMessageIdName
+            : nullptr;
+        const std::string text = (idName != nullptr) ? std::format("[{}] [{}] {}", vk::to_string(type), idName, message)
+                                                     : std::format("[{}] {}", vk::to_string(type), message);
         if (severity == vk::DebugUtilsMessageSeverityFlagBitsEXT::eError) {
             logError(text, "Validation");
         } else if (severity == vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning) {
@@ -185,9 +192,8 @@ void logQueueFamilies(std::span<const QueueFamilyChain> chains)
         constexpr vk::DebugUtilsMessageSeverityFlagsEXT severityFlags =
             vk::DebugUtilsMessageSeverityFlagBitsEXT::eVerbose | vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning |
             vk::DebugUtilsMessageSeverityFlagBitsEXT::eError;
-        constexpr vk::DebugUtilsMessageTypeFlagsEXT messageTypeFlags =
-            vk::DebugUtilsMessageTypeFlagBitsEXT::eGeneral | vk::DebugUtilsMessageTypeFlagBitsEXT::ePerformance |
-            vk::DebugUtilsMessageTypeFlagBitsEXT::eValidation;
+        constexpr vk::DebugUtilsMessageTypeFlagsEXT messageTypeFlags = vk::DebugUtilsMessageTypeFlagBitsEXT::eGeneral |
+            vk::DebugUtilsMessageTypeFlagBitsEXT::ePerformance | vk::DebugUtilsMessageTypeFlagBitsEXT::eValidation;
         return {.messageSeverity = severityFlags, .messageType = messageTypeFlags, .pfnUserCallback = &debugCallback};
     }
 } // namespace
@@ -329,8 +335,8 @@ void Device::pickPhysicalDevice()
     }
     physicalDevice = devices[*bestIndex];
     logInfo(std::format("Using physical device: {}",
-                         std::string_view(physicalDevice.getProperties2().properties.deviceName.data())),
-             "Device");
+                        std::string_view(physicalDevice.getProperties2().properties.deviceName.data())),
+            "Device");
 }
 
 void Device::findQueueFamilies(std::span<const vk::QueueFamilyProperties> families)
@@ -344,9 +350,9 @@ void Device::findQueueFamilies(std::span<const vk::QueueFamilyProperties> famili
                      { return (flags & vk::QueueFlagBits::eGraphics) && supportsPresent(family); });
     const std::optional<uint32_t> graphics =
         graphicsPresent ? graphicsPresent : findFamily(families, vk::QueueFlagBits::eGraphics);
-    const std::optional<uint32_t> present =
-        graphicsPresent ? graphicsPresent
-                        : findFamilyIf(families, [&](uint32_t family, vk::QueueFlags) { return supportsPresent(family); });
+    const std::optional<uint32_t> present = graphicsPresent
+        ? graphicsPresent
+        : findFamilyIf(families, [&](uint32_t family, vk::QueueFlags) { return supportsPresent(family); });
     if (!graphics || !present) {
         throw std::runtime_error("Could not find a queue family for graphics or present");
     }
@@ -369,8 +375,7 @@ void Device::queryCapabilities()
         physicalDevice.enumerateDeviceExtensionProperties();
     capabilities.hasComputeOccupancyPriority =
         isExtensionSupported(availableExtensions, vk::NVComputeOccupancyPriorityExtensionName);
-    capabilities.hasCooperativeVector =
-        isExtensionSupported(availableExtensions, vk::NVCooperativeVectorExtensionName);
+    capabilities.hasCooperativeVector = isExtensionSupported(availableExtensions, vk::NVCooperativeVectorExtensionName);
     capabilities.hasBinaryImport = isExtensionSupported(availableExtensions, vk::NVXBinaryImportExtensionName);
     capabilities.hasMaintenance11 = isExtensionSupported(availableExtensions, vk::KHRMaintenance11ExtensionName);
     logInfo(std::format("Driver-gated extensions: computeOccupancyPriority={} cooperativeVector={} binaryImport={} "
@@ -385,7 +390,8 @@ void Device::queryCapabilities()
     vk::DeviceSize maxRebarHeapBytes = 0;
     for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
         if ((memProps.memoryTypes[i].propertyFlags & kRebarFlags) == kRebarFlags) {
-            maxRebarHeapBytes = std::max(maxRebarHeapBytes, memProps.memoryHeaps[memProps.memoryTypes[i].heapIndex].size);
+            maxRebarHeapBytes =
+                std::max(maxRebarHeapBytes, memProps.memoryHeaps[memProps.memoryTypes[i].heapIndex].size);
         }
     }
     constexpr vk::DeviceSize kSmallBarThreshold = vk::DeviceSize{256} << 20;
@@ -405,12 +411,11 @@ void Device::queryCapabilities()
         vk::PhysicalDeviceMeshShaderPropertiesEXT, vk::PhysicalDeviceDeviceGeneratedCommandsPropertiesEXT,
         vk::PhysicalDeviceMemoryDecompressionPropertiesEXT, vk::PhysicalDeviceHostImageCopyPropertiesEXT,
         vk::PhysicalDeviceTexelBufferAlignmentPropertiesEXT, vk::PhysicalDeviceAccelerationStructurePropertiesKHR,
-        vk::PhysicalDeviceDepthStencilResolveProperties,
-        vk::PhysicalDeviceDriverProperties, vk::PhysicalDeviceMaintenance3Properties,
-        vk::PhysicalDeviceMaintenance4Properties, vk::PhysicalDeviceMaintenance5Properties,
-        vk::PhysicalDeviceMaintenance6Properties, vk::PhysicalDeviceMaintenance7PropertiesKHR,
-        vk::PhysicalDeviceMaintenance9PropertiesKHR, vk::PhysicalDeviceMaintenance10PropertiesKHR,
-        vk::PhysicalDeviceRayTracingPipelinePropertiesKHR,
+        vk::PhysicalDeviceDepthStencilResolveProperties, vk::PhysicalDeviceDriverProperties,
+        vk::PhysicalDeviceMaintenance3Properties, vk::PhysicalDeviceMaintenance4Properties,
+        vk::PhysicalDeviceMaintenance5Properties, vk::PhysicalDeviceMaintenance6Properties,
+        vk::PhysicalDeviceMaintenance7PropertiesKHR, vk::PhysicalDeviceMaintenance9PropertiesKHR,
+        vk::PhysicalDeviceMaintenance10PropertiesKHR, vk::PhysicalDeviceRayTracingPipelinePropertiesKHR,
         vk::PhysicalDevicePartitionedAccelerationStructurePropertiesNV,
         vk::PhysicalDeviceClusterAccelerationStructurePropertiesNV>
         propertiesChain;
@@ -428,17 +433,17 @@ void Device::queryCapabilities()
     {
         const auto& dgc = capabilities.deviceGeneratedCommands;
         logInfo(std::format("DGC limits: maxSeq={} maxTokens={} maxTokenOffset={} maxStride={} "
-                             "maxPipelines={} maxShaderObjects={} stages={:#x} pipelineBind={:#x} "
-                             "shaderBind={:#x} xfb={} multiDrawCount={}",
-                             dgc.maxIndirectSequenceCount, dgc.maxIndirectCommandsTokenCount,
-                             dgc.maxIndirectCommandsTokenOffset, dgc.maxIndirectCommandsIndirectStride,
-                             dgc.maxIndirectPipelineCount, dgc.maxIndirectShaderObjectCount,
-                             static_cast<uint32_t>(dgc.supportedIndirectCommandsShaderStages),
-                             static_cast<uint32_t>(dgc.supportedIndirectCommandsShaderStagesPipelineBinding),
-                             static_cast<uint32_t>(dgc.supportedIndirectCommandsShaderStagesShaderBinding),
-                             static_cast<bool>(dgc.deviceGeneratedCommandsTransformFeedback),
-                             static_cast<bool>(dgc.deviceGeneratedCommandsMultiDrawIndirectCount)),
-                 "Device");
+                            "maxPipelines={} maxShaderObjects={} stages={:#x} pipelineBind={:#x} "
+                            "shaderBind={:#x} xfb={} multiDrawCount={}",
+                            dgc.maxIndirectSequenceCount, dgc.maxIndirectCommandsTokenCount,
+                            dgc.maxIndirectCommandsTokenOffset, dgc.maxIndirectCommandsIndirectStride,
+                            dgc.maxIndirectPipelineCount, dgc.maxIndirectShaderObjectCount,
+                            static_cast<uint32_t>(dgc.supportedIndirectCommandsShaderStages),
+                            static_cast<uint32_t>(dgc.supportedIndirectCommandsShaderStagesPipelineBinding),
+                            static_cast<uint32_t>(dgc.supportedIndirectCommandsShaderStagesShaderBinding),
+                            static_cast<bool>(dgc.deviceGeneratedCommandsTransformFeedback),
+                            static_cast<bool>(dgc.deviceGeneratedCommandsMultiDrawIndirectCount)),
+                "Device");
     }
     capabilities.memoryDecompression = propertiesChain.get<vk::PhysicalDeviceMemoryDecompressionPropertiesEXT>();
     capabilities.hostImageCopy = propertiesChain.get<vk::PhysicalDeviceHostImageCopyPropertiesEXT>();
@@ -461,11 +466,9 @@ void Device::queryCapabilities()
         hic.pCopySrcLayouts = capabilities.hostImageCopySrcLayouts.data();
         hic.pCopyDstLayouts = capabilities.hostImageCopyDstLayouts.data();
 
-        const bool hasGeneralSrc =
-            std::ranges::find(capabilities.hostImageCopySrcLayouts, vk::ImageLayout::eGeneral) !=
+        const bool hasGeneralSrc = std::ranges::find(capabilities.hostImageCopySrcLayouts, vk::ImageLayout::eGeneral) !=
             capabilities.hostImageCopySrcLayouts.end();
-        const bool hasGeneralDst =
-            std::ranges::find(capabilities.hostImageCopyDstLayouts, vk::ImageLayout::eGeneral) !=
+        const bool hasGeneralDst = std::ranges::find(capabilities.hostImageCopyDstLayouts, vk::ImageLayout::eGeneral) !=
             capabilities.hostImageCopyDstLayouts.end();
 
         std::string uuidHex;
@@ -474,10 +477,10 @@ void Device::queryCapabilities()
             uuidHex += std::format("{:02x}", byte);
         }
         logInfo(std::format("hostImageCopy: srcLayouts={} dstLayouts={} generalSrc={} generalDst={} "
-                             "identicalMemTypes={} uuid={}",
-                             hic.copySrcLayoutCount, hic.copyDstLayoutCount, hasGeneralSrc, hasGeneralDst,
-                             static_cast<bool>(hic.identicalMemoryTypeRequirements), uuidHex),
-                 "Device");
+                            "identicalMemTypes={} uuid={}",
+                            hic.copySrcLayoutCount, hic.copyDstLayoutCount, hasGeneralSrc, hasGeneralDst,
+                            static_cast<bool>(hic.identicalMemoryTypeRequirements), uuidHex),
+                "Device");
     }
     capabilities.texelBufferAlignment = propertiesChain.get<vk::PhysicalDeviceTexelBufferAlignmentPropertiesEXT>();
     capabilities.accelerationStructure = propertiesChain.get<vk::PhysicalDeviceAccelerationStructurePropertiesKHR>();
@@ -489,15 +492,15 @@ void Device::queryCapabilities()
     {
         const auto& m5 = capabilities.maintenance5;
         logInfo(std::format("maintenance5: earlyCoverageAfterCount={} earlySampleMaskBeforeCount={} "
-                             "depthStencilSwizzleOne={} polygonModePointSize={} "
-                             "nonStrict1pxParallelogram={} nonStrictWideParallelogram={}",
-                             static_cast<bool>(m5.earlyFragmentMultisampleCoverageAfterSampleCounting),
-                             static_cast<bool>(m5.earlyFragmentSampleMaskTestBeforeSampleCounting),
-                             static_cast<bool>(m5.depthStencilSwizzleOneSupport),
-                             static_cast<bool>(m5.polygonModePointSize),
-                             static_cast<bool>(m5.nonStrictSinglePixelWideLinesUseParallelogram),
-                             static_cast<bool>(m5.nonStrictWideLinesUseParallelogram)),
-                 "Device");
+                            "depthStencilSwizzleOne={} polygonModePointSize={} "
+                            "nonStrict1pxParallelogram={} nonStrictWideParallelogram={}",
+                            static_cast<bool>(m5.earlyFragmentMultisampleCoverageAfterSampleCounting),
+                            static_cast<bool>(m5.earlyFragmentSampleMaskTestBeforeSampleCounting),
+                            static_cast<bool>(m5.depthStencilSwizzleOneSupport),
+                            static_cast<bool>(m5.polygonModePointSize),
+                            static_cast<bool>(m5.nonStrictSinglePixelWideLinesUseParallelogram),
+                            static_cast<bool>(m5.nonStrictWideLinesUseParallelogram)),
+                "Device");
     }
     capabilities.maintenance6 = propertiesChain.get<vk::PhysicalDeviceMaintenance6Properties>();
     capabilities.maintenance7 = propertiesChain.get<vk::PhysicalDeviceMaintenance7PropertiesKHR>();
@@ -516,12 +519,12 @@ void Device::queryCapabilities()
         capabilities.meshShader.maxMeshOutputPrimitives < kClusterMaxTriangles ||
         capabilities.clusterAccelerationStructure.maxVerticesPerCluster < kClusterMaxVertices ||
         capabilities.clusterAccelerationStructure.maxTrianglesPerCluster < kClusterMaxTriangles) {
-        throw std::runtime_error(std::format(
-            "Device cluster limits below required {}V/{}T (mesh={}V/{}T, clas={}V/{}T)", kClusterMaxVertices,
-            kClusterMaxTriangles, capabilities.meshShader.maxMeshOutputVertices,
-            capabilities.meshShader.maxMeshOutputPrimitives,
-            capabilities.clusterAccelerationStructure.maxVerticesPerCluster,
-            capabilities.clusterAccelerationStructure.maxTrianglesPerCluster));
+        throw std::runtime_error(
+            std::format("Device cluster limits below required {}V/{}T (mesh={}V/{}T, clas={}V/{}T)",
+                        kClusterMaxVertices, kClusterMaxTriangles, capabilities.meshShader.maxMeshOutputVertices,
+                        capabilities.meshShader.maxMeshOutputPrimitives,
+                        capabilities.clusterAccelerationStructure.maxVerticesPerCluster,
+                        capabilities.clusterAccelerationStructure.maxTrianglesPerCluster));
     }
     logInfo(std::format("Cluster limits: mesh={}V/{}T clas={}V/{}T ptlasMaxPartitions={}",
                         capabilities.meshShader.maxMeshOutputVertices, capabilities.meshShader.maxMeshOutputPrimitives,
@@ -563,13 +566,12 @@ void Device::createLogicalDevice()
         vk::PhysicalDeviceRayTracingPipelineFeaturesKHR, vk::PhysicalDeviceRayQueryFeaturesKHR,
         vk::PhysicalDeviceRayTracingMaintenance1FeaturesKHR, vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR,
         vk::PhysicalDeviceSwapchainMaintenance1FeaturesKHR, vk::PhysicalDevicePresentId2FeaturesKHR,
-        vk::PhysicalDevicePresentWait2FeaturesKHR,
-        vk::PhysicalDeviceMaintenance7FeaturesKHR, vk::PhysicalDeviceMaintenance8FeaturesKHR,
-        vk::PhysicalDeviceMaintenance9FeaturesKHR, vk::PhysicalDeviceMaintenance10FeaturesKHR,
-        vk::PhysicalDeviceMaintenance11FeaturesKHR, vk::PhysicalDeviceCopyMemoryIndirectFeaturesKHR,
-        vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR, vk::PhysicalDeviceShaderUntypedPointersFeaturesKHR,
-        vk::PhysicalDeviceRobustness2FeaturesKHR, vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR,
-        vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR,
+        vk::PhysicalDevicePresentWait2FeaturesKHR, vk::PhysicalDeviceMaintenance7FeaturesKHR,
+        vk::PhysicalDeviceMaintenance8FeaturesKHR, vk::PhysicalDeviceMaintenance9FeaturesKHR,
+        vk::PhysicalDeviceMaintenance10FeaturesKHR, vk::PhysicalDeviceMaintenance11FeaturesKHR,
+        vk::PhysicalDeviceCopyMemoryIndirectFeaturesKHR, vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR,
+        vk::PhysicalDeviceShaderUntypedPointersFeaturesKHR, vk::PhysicalDeviceRobustness2FeaturesKHR,
+        vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR, vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR,
         vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR, vk::PhysicalDeviceDepthClampZeroOneFeaturesKHR,
         // NV
         vk::PhysicalDeviceClusterAccelerationStructureFeaturesNV,
@@ -731,7 +733,7 @@ void Device::createLogicalDevice()
             {.computeOccupancyPriority = true},
             // vk::PhysicalDeviceCooperativeVectorFeaturesNV (driver-gated)
             {.cooperativeVector = true},
-        };
+    };
 
     std::vector<const char*> enabledExtensions(kRequiredDeviceExtensions.begin(), kRequiredDeviceExtensions.end());
     if (capabilities.hasMaintenance11) {
@@ -801,8 +803,8 @@ void Device::createQueues()
     setDebugName(vkdevice, computeQueue, "ComputeQueue");
 
     logInfo(std::format("Queue families: graphics={} present={} transfer={}{} compute={}{} (distinct {})",
-                         graphicsIndex, presentIndex, transferIndex,
-                         hasDedicatedTransferQueue() ? " (dedicated)" : " (shared)", computeIndex,
-                         computeIndex != graphicsIndex ? " (async)" : " (shared)", queueFamilyIndices.size()),
-             "Device");
+                        graphicsIndex, presentIndex, transferIndex,
+                        hasDedicatedTransferQueue() ? " (dedicated)" : " (shared)", computeIndex,
+                        computeIndex != graphicsIndex ? " (async)" : " (shared)", queueFamilyIndices.size()),
+            "Device");
 }
