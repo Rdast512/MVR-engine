@@ -299,7 +299,8 @@ int Engine::run()
             }
         }
 
-        if (ui->isEnabled()) {
+        // skip ImGui overlay during automated checks so HUD pixels never contaminate readback captures
+        if (ui->isEnabled() && !checkActive) {
             const EngineUi::PendingAction action = ui->drawFrame({.fps = fps, .frameMs = frameMs}, renderer->debugView,
                                                                  renderer->availableDebugFeatures());
             if (action.unload) {

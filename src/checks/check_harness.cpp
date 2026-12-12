@@ -9,6 +9,8 @@
 #include <string_view>
 #include <utility>
 
+std::unique_ptr<ICheckRunner> createPbrSuiteRunner();
+
 namespace
 {
     [[nodiscard]] uint32_t parseEnvUint(const char* name, uint32_t fallback)
@@ -97,6 +99,9 @@ namespace
         if (runnerName == "smoke") {
             return std::make_unique<SmokeCheckRunner>();
         }
+        if (runnerName == "pbr_suite") {
+            return createPbrSuiteRunner();
+        }
         return nullptr;
     }
 } // namespace
@@ -127,7 +132,7 @@ void CheckHarness::afterInit(EngineCheckContext ctx)
 
     runner = createRunner(runnerName);
     if (!runner) {
-        logError(std::format("Unknown ENGINE_CHECK='{}' (available: smoke)", runnerName), "Checks");
+        logError(std::format("Unknown ENGINE_CHECK='{}' (available: smoke, pbr_suite)", runnerName), "Checks");
         checkPassed = false;
         quitRequested = true;
         summaryLogged = true;

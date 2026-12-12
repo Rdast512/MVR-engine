@@ -183,7 +183,6 @@ CapturedImage CheckReadback::readPreparedBuffer(vk::Extent2D extent, vk::Format 
         uint8_t r8 = 0;
         uint8_t g8 = 0;
         uint8_t b8 = 0;
-        uint8_t a8 = 255;
 
         if (format == vk::Format::eB8G8R8A8Srgb || format == vk::Format::eB8G8R8A8Unorm ||
             format == vk::Format::eR8G8B8A8Srgb || format == vk::Format::eR8G8B8A8Unorm) {
@@ -194,11 +193,10 @@ CapturedImage CheckReadback::readPreparedBuffer(vk::Extent2D extent, vk::Format 
             r8 = bgra ? c2 : c0;
             g8 = c1;
             b8 = bgra ? c0 : c2;
-            a8 = c3;
             const float rf = static_cast<float>(r8) / 255.0f;
             const float gf = static_cast<float>(g8) / 255.0f;
             const float bf = static_cast<float>(b8) / 255.0f;
-            const float af = static_cast<float>(a8) / 255.0f;
+            const float af = static_cast<float>(c3) / 255.0f;
             linear =
                 srgb ? glm::vec4(srgbToLinear(rf), srgbToLinear(gf), srgbToLinear(bf), af) : glm::vec4(rf, gf, bf, af);
         } else if (format == vk::Format::eR16G16B16A16Sfloat) {
@@ -208,20 +206,19 @@ CapturedImage CheckReadback::readPreparedBuffer(vk::Extent2D extent, vk::Format 
             r8 = linearToSrgbByte(linear.r);
             g8 = linearToSrgbByte(linear.g);
             b8 = linearToSrgbByte(linear.b);
-            a8 = static_cast<uint8_t>(std::lround(std::clamp(linear.a, 0.0f, 1.0f) * 255.0f));
         } else if (format == vk::Format::eR32G32B32A32Sfloat) {
             std::memcpy(&linear, bytes + i * 16, sizeof(linear));
             r8 = linearToSrgbByte(linear.r);
             g8 = linearToSrgbByte(linear.g);
             b8 = linearToSrgbByte(linear.b);
-            a8 = static_cast<uint8_t>(std::lround(std::clamp(linear.a, 0.0f, 1.0f) * 255.0f));
         }
 
         out.linearRgba[i] = linear;
         out.rgba8[i * 4 + 0] = r8;
         out.rgba8[i * 4 + 1] = g8;
         out.rgba8[i * 4 + 2] = b8;
-        out.rgba8[i * 4 + 3] = a8;
+        // force opaque alpha so cleared (0,0,0,0) background renders black instead of transparent in PNG viewers
+        out.rgba8[i * 4 + 3] = 255;
 
         bool hasNan = false;
         bool hasInf = false;

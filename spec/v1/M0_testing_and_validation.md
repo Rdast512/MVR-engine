@@ -151,7 +151,7 @@ Keep M0 lean (YAGNI — do not write stub runners for unbuilt passes!). Define o
 
 ## 3. Verification & Exit Criteria (M0 Complete)
 
-- [ ] **Logging:** Debug logs simultaneously to color console + `logs/engine.log`; Release logs to `logs/engine.log` only; Vulkan debug messenger reports `error`, `warn`, `perf` (excludes `info`).
-- [ ] **Validation profiles:** `tools/run_validation.ps1 -Mode cpu` (all CPU checks ON, ARM/IMG OFF, GPU-AV OFF) and `-Mode gpuav` (GPU-AV ONLY, all CPU checks OFF, `ENGINE_DGC=0`) both exit `0` with 0 unexpected messages on Sponza and `gltf/2.0/` PBR suite.
-- [ ] **Clean isolation:** `ENGINE_BUILD_CHECKS=OFF` builds with zero `src/checks/` code compiled or linked; `engine_core` and `engine_render` have zero dependency on `engine_checks`.
-- [ ] **PBR baseline:** `ENGINE_CHECK=pbr_suite` loads and renders the curated `gltf/2.0/` PBR asset suite cleanly, producing deterministic PNGs and a pass/fail summary report.
+- [x] **Logging:** Debug logs simultaneously to color console + `logs/engine.log`; Release logs to `logs/engine.log` only; Vulkan debug messenger reports `error`, `warn`, `perf` (excludes `info`).
+- [x] **Validation profiles:** `tools/run_validation.ps1 -Mode cpu` (all CPU checks ON, ARM/IMG OFF, GPU-AV OFF) and `-Mode gpuav` (GPU-AV ONLY, all CPU checks OFF, `ENGINE_DGC=0`) both exit `0` with 0 unexpected messages on Sponza and `gltf/2.0/` PBR suite.
+- [x] **Clean isolation:** `ENGINE_BUILD_CHECKS=OFF` builds with zero `src/checks/` code compiled or linked; `engine_core` and `engine_render` have zero dependency on `engine_checks`.
+- [x] **PBR baseline:** `ENGINE_CHECK=pbr_suite` loads and renders the curated `gltf/2.0/` PBR asset suite cleanly, producing deterministic PNGs and a pass/fail summary report.
