@@ -1,7 +1,7 @@
 # Engine End-Goal Specification
 
 **Updated:** 2026-12-10 · **Status:** target architecture, normative for new work · **Branch:** `pbr`
-**Related docs:** [vulkan_extensions_reference.md](./vulkan_extensions_reference.md), [meshlet_culling_options.md](./meshlet_culling_options.md), [pbr_lighting_materials.html](./pbr_lighting_materials.html), [settings.md](./settings.md), [VkExtensionsSpecs](../spec/VkExtensionsSpecs/README.md)
+**Related docs:** [vulkan_extensions_reference.md](./vulkan_extensions_reference.md), [meshlet_culling_options.md](./meshlet_culling_options.md), [pbr_lighting_materials.html](./pbr_lighting_materials.html), [settings.md](./settings.md), [VkExtensionsSpecs](../spec/VkExtensionsSpecs/README.md), [V1 Implementation Specs](../spec/v1/README.md)
 
 The engine is a **GPU-driven, bindless, hybrid visibility-buffer + real-time path tracing renderer** built on **Vulkan 1.4+** (`vk::raii`, C++23) and **Slang**, targeting **NVIDIA RTX (ReBAR required)** with **RTX 5070 (Blackwell, 12 GB)** as the reference GPU. Its purpose is maximum performance and visual fidelity using current GPU hardware features and modern data-driven architecture, without legacy fallbacks.
 
@@ -12,7 +12,7 @@ The engine is a **GPU-driven, bindless, hybrid visibility-buffer + real-time pat
 ### 1.1 Goals
 
 1. **Beat NVIDIA's reference demos (RTXPT, RTXDI, RTXGI) in FPS** while hitting **60+ fps with full ray-traced lighting** (no raster lighting, no baked lighting) at **2560×1440 (DLSS-RR Quality)** on the RTX 5070, using modern Vulkan 1.4+ and data-driven GPU code.
-2. **One unified engine covering RTXPT, RTXDI, and RTXGI via runtime toggles.** Direct lighting (`Off` / Streaming RIS / ReSTIR DI), indirect bounce 1 (`Off` / raw uncorrelated 1-bounce PT / ReSTIR GI), multi-bounce radiance cache (`Off` / NRC / SHaRC), denoiser (`DLSS-RR` / `Off`), and draw/dispatch mode (`IndirectCount` / `DGC`) are independently switchable at runtime on the same visibility-buffer + Mega Geometry + OMM base (§11.7).
+2. **One unified engine covering RTXPT, RTXDI, and RTXGI via runtime toggles.** Every major rendering subsystem — Direct lighting (`Off` / Streaming RIS / ReSTIR DI), Indirect bounce 1 (`Off` / raw uncorrelated 1-bounce PT / ReSTIR GI), multi-bounce radiance cache (`Off` / NRC / SHaRC), Denoiser (`DLSS-RR` / `NRD` ReBLUR or ReLAX / `Off` No AA or Accumulation), OMM, material binning, emissive lights, async compute, occlusion culling, and draw/dispatch mode (`IndirectCount` / `DGC`) — is independently switchable at runtime on the same visibility-buffer + Mega Geometry base with 0 ms cost when off (§11.7).
 3. **Zero CPU per-object work per frame.** The CPU writes O(1) frame constants and O(changed) scene deltas. Culling, draw generation, acceleration-structure builds, and material binning run on the GPU.
 4. **Measured, data-driven optimization.** Every rendering stage is profiled with GPU timestamps and Tracy zones on release builds with all validation layers off.
 5. **Latest NVIDIA/Vulkan 1.4+ hardware paths only:** mesh shaders, shader objects, descriptor heaps, BDA, switchable DGC / `IndirectCount`, RTX Mega Geometry (CLAS + PTLAS), OMM, SER (once Slang supports EXT `HitObject`), cooperative vectors (optional neural materials), DLSS Ray Reconstruction, and GPU memory decompression.
@@ -23,7 +23,7 @@ The engine is a **GPU-driven, bindless, hybrid visibility-buffer + real-time pat
    - Long CPU jobs (asset loading, clustering, OMM bake, KTX2/GDeflate encoding, cache I/O) run on worker threads while the GPU renders (§13.1).
 
 **Version 1.0 target:** the full Bistro scene loaded and lit by the complete toggle-composable lighting stack (§11), beating NVIDIA's `RTXPT`, `RTXDI FullSample`, and `RTXGI IndirectDiffuse` demos in FPS at matched settings. The **1.0 default lighting stack**:
-- **Denoiser + Upscaler:** **DLSS-RR** (with toggle to `Off` + `Accumulation`);
+- **Denoiser + Upscaler:** **DLSS-RR** (default), with runtime toggles to **NRD** (`ReBLUR` / `ReLAX` + optional RTXDI confidence) and **`Off`** (`No AA` / `Accumulation`);
 - **Direct Lighting:** **RTXDI** — **Streaming RIS** or **ReSTIR DI Temporal-only** (`Max History = 4–8`, `Basic` bias correction, Spatial OFF), with full ReSTIR DI modes and `Off` selectable at runtime (§11.2);
 - **Indirect Lighting (Bounce 1):** **raw uncorrelated 1-bounce PT** (1 probabilistic diffuse-or-specular ray/pixel at full render resolution, OMM enabled, SER when Slang supports EXT `HitObject`, `Power_RIS` or `ReGIR` NEE at bounce hit; ReSTIR GI and `Off` kept as runtime toggles, §11.3, §11.5);
 - **Multi-Bounce Tail:** **NRC** (default) with runtime toggle to **SHaRC** and `Off` (§11.4).
@@ -47,7 +47,7 @@ The engine is a **GPU-driven, bindless, hybrid visibility-buffer + real-time pat
 | Editor / asset authoring | ImGui debug UI only |
 | AMD, Intel, mobile, non-RTX, non-ReBAR GPUs | NVIDIA RTX 30+ with ReBAR enabled only (reference: RTX 5070 Blackwell). NVIDIA-only extensions/SDKs (Mega Geometry, OMM, SER, NRC, DLSS-RR) are the target stack, not optional fallbacks |
 | Raster lighting fallbacks (shadow maps, SSAO, SSR, light probes, lightmaps) | rays only |
-| MSAA, TAA, custom denoisers (SVGF, etc.) | DLSS-RR owns reconstruction |
+| MSAA, TAA, homegrown custom denoisers (SVGF, etc.) | DLSS-RR and NVIDIA NRD own reconstruction/denoising |
 | [streaming_server_spec.md](./streaming_server_spec.md) | separate project; must not add work to the render path |
 | Geometry and texture streaming in 1.0 | 1.0 scenes fit in VRAM; streaming is post-1.0 (§16.7) |
 | Animation in 1.0 | 1.0 renders glTF files in base pose; animation is post-1.0 (§7.3, §16.6) |
@@ -61,7 +61,7 @@ The engine is a **GPU-driven, bindless, hybrid visibility-buffer + real-time pat
 | P3 | **Two access mechanisms** | Buffers via BDA (`vk::DeviceAddress`); images and samplers via `VK_EXT_descriptor_heap` indices |
 | P4 | **One root pointer** | Every pass reaches all scene data from `GpuFrameRoot`; push data carries the root address plus pass-local values |
 | P5 | **Measure before and after** | Every optimization is verified with GPU timers and Tracy on release builds with validation off |
-| P6 | **Vendor SDKs over homegrown code** | RTXDI, RTXGI (NRC & SHaRC), DLSS-RR, NVIDIA OMM SDK, meshoptimizer. The engine writes only the glue |
+| P6 | **Vendor SDKs over homegrown code** | RTXDI, RTXGI (NRC & SHaRC), DLSS-RR, NRD (`ReBLUR`/`ReLAX`), NVIDIA OMM SDK, meshoptimizer. The engine writes only the glue |
 
 ---
 
@@ -164,8 +164,8 @@ GRAPHICS QUEUE                                          ASYNC COMPUTE QUEUE
    - Bounce 1: raw uncorrelated 1-bounce PT (1 ray/px, full render res, OMM, NEE at X₂) + cache query
    - NRC QueryAndTrain + resolve (when Cache = NRC)
 12 ReSTIR GI      [Off (default) | On]                  → indirectRadiance
-13 combine        direct + indirect + emissive          → noisyColor (RGBA16F)
-14 Denoiser       [DLSS-RR (default) | Off / Accum]     → display-res HDR
+13 combine        direct + indirect + emissive          → noisyColor (DLSS-RR/Off) or demod diff/spec (NRD)
+14 Denoiser       [DLSS-RR | NRD (ReBLUR/ReLAX) | Off]  → display-res HDR
 15 post           auto exposure → tonemap → swapchain + ImGui
 ```
 
@@ -357,26 +357,50 @@ Both caches are integrated as runtime toggles (plus `Off` for 1-bounce only) on 
 
 - `noisyColor = directRadiance + indirectRadiance + emissive` (`RGBA16F`). Disabled stages contribute zero without sampling. Material AO applies only to the primary radiance-cache query term, never to direct lighting.
 
-### 11.7 Composable Runtime Toggles & Presets
+### 11.7 Composable Runtime Toggles, Presets & Denoiser Pairing Rules
+
+Every major engine subsystem is runtime-toggleable at a frame boundary with automatic history reset and **0.00 ms** cost when disabled:
 
 | Axis | Runtime Options | 1.0 Default |
 |---|---|---|
-| **Direct** | `Off` \| `Streaming RIS` \| `ReSTIR DI` (`Temporal` / `Spatial` / `Temporal+Spatial` / `Reference`) | `Streaming RIS` or `ReSTIR DI Temporal` (`Basic`, Spatial OFF, History 4–8) |
-| **Indirect (Bounce 1)** | `Off` \| `Raw 1-Bounce PT` \| `ReSTIR GI` | `Raw 1-Bounce PT` |
-| **Radiance Cache** | `Off` \| `NRC` \| `SHaRC` | `NRC` (one-click switch to `SHaRC`) |
-| **Denoiser** | `DLSS-RR` \| `Off` (`No AA` / `Accumulation`) | `DLSS-RR` |
+| **Occlusion Culling** | `On` \| `Off` (+ `Freeze Culling` debug toggle) | `On` |
 | **Draw / Resolve Dispatch** | `IndirectCount` \| `DGC` | Faster measured default on RTX 5070 |
+| **Material Resolve** | `Binned (8×8 tiles)` \| `Monolithic` | `Binned` |
+| **Async Compute (RT + Lights)** | `On` \| `Off` (serial on graphics queue) | `On` |
+| **Opacity Micromaps (OMM)** | `On` \| `Off` | `On` |
+| **Direct Lighting** | `Off` \| `Streaming RIS` \| `ReSTIR DI` (`Temporal` / `Spatial` / `Temporal+Spatial` / `Reference`) | `Streaming RIS` or `ReSTIR DI Temporal` (`Basic`, Spatial OFF, History 4–8) |
+| **Emissive Lights** | `On` \| `Off` | `On` |
+| **Light Presampling** | `Power_RIS` \| `ReGIR_RIS` \| `Uniform` | `Power_RIS` (or `ReGIR_RIS` on dense Bistro) |
+| **Indirect (Bounce 1)** | `Off` \| `Raw 1-Bounce PT` \| `ReSTIR GI` | `Raw 1-Bounce PT` |
+| **Radiance Cache** | `Off` \| `NRC` \| `SHaRC` | `NRC` (independent toggle on **all** presets) |
+| **Denoiser / Upscaler** | `DLSS-RR` \| `NRD` (`ReBLUR` / `ReLAX` + optional RTXDI confidence) \| `Off` (`No AA` / `Accumulation`) | `DLSS-RR` |
+| **Auto Exposure / Tonemap** | `Auto` \| `Manual EV` · `AgX` \| `ACES` \| `Off` | `Auto` + `AgX` |
+| **GPU GDeflate Decompression** | `On` (`vkCmdDecompressMemoryEXT`) \| `Off` (CPU fallback) | `On` |
 
-Demo-analog presets: **RTXPT Analog** (`Streaming RIS` + `Raw 1-Bounce PT` + `SHaRC` + `DLSS-RR`), **RTXDI Analog** (`ReSTIR DI` + `ReSTIR GI` + `Off` + `DLSS-RR`), **RTXGI Analog** (`Streaming RIS`/`ReSTIR DI` + `Raw 1-Bounce PT` + `NRC` + `DLSS-RR`). Every toggle switches at a frame boundary with history reset and 0 ms cost when off.
+**One-click Lighting Presets** (every preset keeps **Radiance Cache** independently switchable between `NRC`, `SHaRC`, and `Off`):
+
+| Preset | Direct | Indirect (Bounce 1) | Radiance Cache (Toggle) | Denoiser | Key Sampling / Denoiser Tuning |
+|---|---|---|---|---|---|
+| **Our Default (`Streaming RIS`)** *(RTXGI w/ NRC, RTXPT w/ SHaRC)* | `Streaming RIS` *(or `ReSTIR DI Temporal`, History 4–8, Spatial OFF)* | `Raw 1-Bounce PT` | `NRC` *(default)* \| `SHaRC` \| `Off` | `DLSS-RR` *(toggleable)* | Uncorrelated 1-spp inputs prevent DLSS-RR boiling/clumping; full sky + emissives |
+| **RTXDI (`DI + GI`)** | `ReSTIR DI` (`Temporal + Spatial`, `Pairwise`) | `ReSTIR GI` (`Temporal + Spatial`) | `NRC` \| `SHaRC` \| `Off` | `DLSS-RR` *(w/ decorrelation + boiling filter)* or `NRD ReLAX` | Matches NVIDIA `RTXDI FullSample` DI+GI path; adds optional NRC/SHaRC multi-bounce tail |
+| **Solis-Like (`ReSTIR DI + NRD ReLAX`)** | `ReSTIR DI` (`Temporal + Spatial`, History 20, Spatial 1 / R=32, `Pairwise`, `visibilityShortcut = false`, `reuseFinalVisibility = false`, `materialSimilarity = true`, `discountNaive = true`) | `Raw 1-Bounce PT` *(or `Off` for direct+cache)* | `NRC` \| `SHaRC` \| `Off` | `NRD ReLAX` + 1/3-res RTXDI gradient confidence | Exposure-normalized NRD demodulation (`* exposure` before pack, `/ exposure` on remodulate); zero stale visibility reuse; smooth cache GI replaces Solis's DDGI |
+
+**Denoiser-pairing lessons (verified from NVIDIA `RTXDI FullSample` & `D:\Solis`):**
+1. **DLSS-RR boiling cause:** ReSTIR spatial reuse + long temporal reservoir history turns high-frequency pixel noise into correlated 32 px patches that shift together ("boiling") under DLSS-RR's temporal transformer. Keep inputs uncorrelated (`Streaming RIS` or short-history temporal-only `ReSTIR DI` + raw 1-bounce PT) for DLSS-RR, or enable NVIDIA's decorrelation + boiling filter when running full ReSTIR DI+GI under DLSS-RR.
+2. **NRD accumulation error / ghosting causes & fixes:**
+   - Stacking long ReSTIR reservoir history on top of NRD accumulation doubles temporal inertia; avoid visibility-reuse shortcuts (`visibilityShortcut = false`, `reuseFinalVisibility = false`) so stale shadows never leak into NRD.
+   - Multiply demodulated diffuse/specular radiance by `exposure` **before** `REBLUR`/`RELAX_FrontEnd_PackRadianceAndHitDist` and divide by `exposure` after denoising so NRD's anti-firefly and variance thresholds operate in perceptual exposure space (preventing bright-light darkening / accumulation bias).
+   - Feed 1/3-res RTXDI luminance gradient confidence (`IN_DIFF_CONFIDENCE` / `IN_SPEC_CONFIDENCE`, discarding visibility-reused pixels) into `NRD ReLAX` so moving lights/shadows drop stale history immediately.
 
 ---
 
 ## 12. Reconstruction, Post, and Transparency
 
-### 12.1 DLSS Ray Reconstruction
+### 12.1 DLSS Ray Reconstruction & NVIDIA NRD
 
-- Direct NGX `DLSSD` integration (not Streamline), Quality mode, hardware reverse-Z depth, linear HDR `noisyColor`, `diffuseAlbedo`, `specAlbedo`, `normalRoughness`, unjittered `motion`, Halton(2,3) jitter (`phaseCount = 8 · (display / render)²`), `lodBias = log2(render / display)`.
-- Evaluated in its own command buffer (empty legacy descriptor set bound per NGX requirement; engine descriptor heaps rebound afterward).
+- **DLSS-RR (default):** Direct NGX `DLSSD` integration (not Streamline), Quality mode, hardware reverse-Z depth, combined modulated linear HDR `noisyColor`, `diffuseAlbedo`, `specAlbedo`, `normalRoughness`, unjittered `motion`, Halton(2,3) jitter (`phaseCount = 8 · (display / render)²`), `lodBias = log2(render / display)`. Evaluated in its own command buffer (empty legacy descriptor set bound per NGX requirement; engine descriptor heaps rebound afterward).
+- **NRD (`ReBLUR` / `ReLAX`, runtime toggle):** Vendored NVIDIA NRD SDK (`ThirdParty/_deps/src/nrd/`). When active, shading/combine writes exposure-normalized demodulated `diffuseRadianceHitDist` (`(diffuse / diffuseFactor) * exposure`) and `specularRadianceHitDist` (`(specular / specularFactor) * exposure`) packed via NRD front-end helpers, feeds optional 1/3-res RTXDI gradient confidence into ReLAX, runs NRD's compute passes, and remodulates (`(diffuse / exposure) * diffuseFactor + (specular / exposure) * specularFactor + emissive`). Allocates NRD pools lazily when active and costs 0 ms when inactive.
+- **`Off` (`No AA` / `Accumulation`):** Raw noisy HDR output (`No AA`) or static-camera progressive accumulation (`Accumulation`, ground truth); 0 ms denoiser cost.
 
 ### 12.2 Post-Processing
 
@@ -415,7 +439,8 @@ Rule: no `waitIdle` / `submitAndWait` inside active rendering (only startup, shu
 ## 14. Profiling, Validation & Verification
 
 - **Tracy (mandatory):** `FrameMark`, `ZoneScopedN` per system/pass/job, calibrated `TracyVk` GPU zones per pass, memory pool tracking only for dynamic allocations, plots for counts/overflows/`VK_EXT_memory_budget`.
-- **Validation:** zero errors and zero warnings under core + synchronization2 + NVIDIA best practices (+ periodic GPU-AV).
+- **Validation & Logging (M0):** Two automated Vulkan layer profiles — (1) all CPU-centric validation (`core`, `stateless_param`, `object_lifetime`, `thread_safety`, `syncval`, `best_practices` + `nvidia`, excluding `arm` and `img`, `gpuav_enable = false`) and (2) pure GPU-AV only (`gpuav_enable = true`, all CPU checks off, `ENGINE_DGC=0`) — with severity `error,warn,perf` (excluding `info`). Debug logs to both console and `logs/engine.log`; Release logs to `logs/engine.log` only.
+- **Automated Testing Module (M0):** Separate `engine_checks` shared library (`src/checks/`, opt-in via `-DENGINE_BUILD_CHECKS=ON`, zero dependency from `engine_core`/`engine_render`) running curated `gltf/2.0/` PBR asset checks, RT parity, convergence vs 8-bounce accumulation ground truth, and temporal stability (boiling/confetti/NRD-lag detection).
 - **Performance runs:** release build (`windows-clang-release`), vkconfig and all validation layers **off**, GPU at P0 clocks, rolling averages over hundreds of frames.
 - **Ground truth:** static-frame accumulation mode of the same path tracer (cache off, multi-bounce) + Khronos glTF 2.0 sample assets, Sponza, and Bistro.
 
@@ -453,9 +478,10 @@ Added only after core milestones are clean and measured:
 
 | # | Milestone | Scope |
 |---|---|---|
+| **M0** | **Testing Module, PBR Suite & Validation** | Dual-sink Debug / file-only Release logging, CPU-centric (no ARM/IMG) + GPU-AV-only validation profiles (`error,warn,perf`), separate `engine_checks` DLL (`src/checks/`), curated `gltf/2.0/` PBR test suite & progressive boiling/convergence harness |
 | **M1** | **GPU Culling, Reverse-Z Hi-Z & Visibility Buffer** | Spatial meshlets (`meshopt_buildMeshletsSpatial`) + `GpuMeshletGroup` + `GpuMeshletBounds`, missing normal/tangent generation, GPU scene-update pass (deltas → `GpuNodeInstance`), 2-phase culling + reverse-Z Hi-Z, `R32_UINT` vis buffer, `IndirectCount` / `DGC` switch, tiled compute resolve with `sampleMaterial` + §9.2 guides + motion vectors |
 | **M2** | **Mega Geometry RT Bring-Up** | Static CLAS per meshlet + cluster BLAS per primitive (move to exact size), GPU-written `GpuRayInstance` + PTLAS updated in place on async compute (timeline semaphore), `VK_KHR_ray_tracing_position_fetch`, unified `decodeHit` matching vis-buffer resolve |
-| **M3** | **Direct Lighting, DLSS-RR & Post** | glTF Appendix B GGX + VNDF (`brdf.slang`), punctual lights (`light_world` on async compute), RTXDI (Streaming RIS + ReSTIR DI Temporal/Spatial/Off toggles), Halton jitter + `lodBias`, NGX DLSS-RR + `Off`/`Accumulation` toggle, histogram auto exposure + tonemap |
+| **M3** | **Direct Lighting, DLSS-RR / NRD & Post** | glTF Appendix B GGX + VNDF (`brdf.slang`), punctual lights (`light_world` on async compute), RTXDI (Streaming RIS + ReSTIR DI Temporal/Spatial/Off toggles), Halton jitter + `lodBias`, NGX DLSS-RR + NRD (`ReBLUR`/`ReLAX`) + `Off`/`Accumulation` denoiser toggles, histogram auto exposure + tonemap |
 | **M4** | **Indirect 1-Bounce PT, NRC & SHaRC** | Full-res raw uncorrelated 1-bounce PT (`RayQuery`), NRC 0.16 integration (`VK_NVX_binary_import`), SHaRC compute BDA cache, optional ReSTIR GI toggle, `combine`, full composable §11.7 toggles & RTXPT/RTXDI/RTXGI presets |
 | **M5** | **Alpha & OMM** | NVIDIA OMM SDK CPU bake per alpha primitive, per-cluster OMM index subranges on CLAS, `FORCE_OPACITY_MICROMAP_2_STATE`, `AlphaTested` raster bin with shared cutoff rule |
 | **M6** | **Material Binning & Emissive Lights** | 8×8 tile classification + per-bin resolve (`DispatchIndirect` / `DGC` execution set switch), emissive-triangle lights in `light_world`, `Power_RIS` / `ReGIR_RIS` light presampling |
