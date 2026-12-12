@@ -32,6 +32,7 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
     gpuCulling.init(shaderObjects);
     gbuffer.init(shaderObjects);
     ptlas.init(shaderObjects);
+    rtDebugShader = shaderObjects.createComputeShader("rt_debug.spv", "rtDebugMain", "RtDebug");
 
     if (const char* envAsync = std::getenv("ENGINE_ASYNC_COMPUTE"); envAsync != nullptr && *envAsync != '\0') {
         const std::string_view value(envAsync);
@@ -72,8 +73,11 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
 
 uint32_t Renderer::availableDebugFeatures() const noexcept
 {
-    // future passes OR in RayTracing, Sharc, Nrc, Dlss when active
-    return DebugViewFeature::GeometryRaster | DebugViewFeature::Culling | DebugViewFeature::Material;
+    uint32_t features = DebugViewFeature::GeometryRaster | DebugViewFeature::Culling | DebugViewFeature::Material;
+    if (*rtDebugShader != nullptr && device.capabilities.partitionedAccelerationStructure.maxPartitionCount > 0u) {
+        features |= DebugViewFeature::RayTracing;
+    }
+    return features;
 }
 
 Renderer::~Renderer()
@@ -735,7 +739,54 @@ void Renderer::recordPostRtPasses(vk::raii::CommandBuffer& cmd, uint32_t imageIn
                                 static_cast<float>(swapChain.swapChainExtent.height), 0.0f, 1.0f);
     const vk::Rect2D scissor(vk::Offset2D(0, 0), swapChain.swapChainExtent);
 
-    // 8. Transition acquired swapchain image for final composite + ImGui
+    // 8. Primary-ray RT geometry debug pass (RtClusters / RtHitDistance) after PTLAS timeline join
+    const bool runRtDebug = (debugView.view == DebugView::RtClusters || debugView.view == DebugView::RtHitDistance) &&
+        (*rtDebugShader != nullptr) && gbuffer.isValid();
+    if (runRtDebug) {
+        ZoneScopedN("RtDebug");
+#ifdef TRACY_ENABLE
+        TracyVkNamedZone(gpuCtx, gpuZoneRtDebug, *cmd, "GPU_RtDebug", gpuTrace);
+#endif
+        const vk::Image resolvedImg = gbuffer.resolvedColorImage();
+        const vk::ImageMemoryBarrier2 toWrite{
+            .srcStageMask = vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eNone,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = resolvedImg,
+            .subresourceRange = colorRange,
+        };
+        cmd.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &toWrite});
+
+        cmd.bindResourceHeapEXT(descriptorManager.resourceHeapInfo);
+        cmd.bindSamplerHeapEXT(descriptorManager.samplerHeapInfo);
+        cmd.bindShadersEXT(vk::ShaderStageFlagBits::eCompute, *rtDebugShader);
+
+        const RtDebugPushData rtPush{.frameRoot = frameData.frameRootAddress(currentFrame)};
+        cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &rtPush, .size = sizeof(rtPush)}});
+        const vk::Extent2D renderExtent = gbuffer.renderExtent();
+        cmd.dispatch((renderExtent.width + 7u) / 8u, (renderExtent.height + 7u) / 8u, 1u);
+
+        const vk::ImageMemoryBarrier2 toRead{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = resolvedImg,
+            .subresourceRange = colorRange,
+        };
+        cmd.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &toRead});
+    }
+
+    // 9. Transition acquired swapchain image for final composite + ImGui
     {
         ZoneScopedN("TransitionSwapchain");
 #ifdef TRACY_ENABLE

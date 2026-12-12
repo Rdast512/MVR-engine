@@ -157,8 +157,10 @@ void ptlasBuildOpsMain(uint3 tid : SV_DispatchThreadID)
     rayInst.flags = rayFlags;
     bdaPtr<GpuRayInstance>(root.rayInstances)[idx] = rayInst;
 
-    // glTF triangles are CCW front-facing; Vulkan RT reverses facing automatically on negative-det transforms
-    uint instFlags = kPtlasFlagFlipFacing;
+    // Vulkan RT default is RH CCW front-facing; negative-det transforms invert facing, so flip back on mirrored
+    // instances to match vis_raster's kNodeFlagFlipWinding winding swap.
+    uint instFlags = 0u;
+    if (isMirrored)    instFlags |= kPtlasFlagFlipFacing;
     if (isDoubleSided) instFlags |= kPtlasFlagCullDisable;
     if (isOpaque)      instFlags |= kPtlasFlagForceOpaque;
 

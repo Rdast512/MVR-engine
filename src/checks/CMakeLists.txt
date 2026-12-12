@@ -3,6 +3,7 @@ set(CHECKS_SOURCES
     check_readback.cpp
     check_suite_pbr.cpp
     check_suite_ptlas.cpp
+    check_suite_rt_parity.cpp
 )
 
 add_library(engine_checks SHARED ${CHECKS_SOURCES})

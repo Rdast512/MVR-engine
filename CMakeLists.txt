@@ -294,6 +294,7 @@ engine_add_slang_pass(passes/vis_resolve.slang ENTRIES visResolveMain)
 engine_add_slang_pass(passes/vis_composite.slang ENTRIES visCompositeVertMain visCompositeFragMain)
 engine_add_slang_pass(passes/hiz_build.slang ENTRIES hizFirstMain hizFirstMsaaMain hizNextMain)
 engine_add_slang_pass(passes/hiz_debug.slang ENTRIES hizDebugVertMain hizDebugFragMain)
+engine_add_slang_pass(passes/rt_debug.slang ENTRIES rtDebugMain)
 
 add_custom_target(Shaders ALL DEPENDS ${COMPILED_SHADERS})
 

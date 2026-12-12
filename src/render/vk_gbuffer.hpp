@@ -38,7 +38,9 @@ public:
     {
         return targetsBuffers[frameSlot].address;
     }
+    [[nodiscard]] vk::Image resolvedColorImage() const noexcept { return *resolvedColor.image; }
     [[nodiscard]] uint32_t resolvedColorSampledHeapIndex() const noexcept { return resolvedColor.sampledHeapIndex; }
+    [[nodiscard]] vk::Extent2D renderExtent() const noexcept { return extent; }
     [[nodiscard]] bool isValid() const noexcept { return extent.width > 0 && extent.height > 0; }
 
 private:

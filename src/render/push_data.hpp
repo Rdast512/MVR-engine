@@ -59,3 +59,11 @@ struct VisCompositePushData
 };
 static_assert(std::is_trivially_copyable_v<VisCompositePushData>);
 static_assert(sizeof(VisCompositePushData) == 8);
+
+// Matches RtDebugPushData in shaders/passes/rt_debug.slang (8 bytes).
+struct RtDebugPushData
+{
+    vk::DeviceAddress frameRoot = 0;
+};
+static_assert(std::is_trivially_copyable_v<RtDebugPushData>);
+static_assert(sizeof(RtDebugPushData) == 8);

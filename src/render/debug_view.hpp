@@ -208,12 +208,12 @@ inline constexpr std::array<DebugViewSpec, std::to_underlying(DebugView::Count)>
      DebugViewControl::Scale | DebugViewControl::Channels | DebugViewControl::Param, 1.0f, "Bounce", 4, false},
     {DebugView::RtHitDistance, "RT hit distance", "Primary/secondary ray hit distance heatmap",
      DebugViewCategory::RayTracing, DebugViewPass::RayTracing, DebugViewFeature::RayTracing, DebugViewControl::Scale,
-     0.1f, nullptr, 0, false},
+     0.1f, nullptr, 0, true},
     {DebugView::RtRayHeatmap, "RT ray heatmap", "Per-pixel ray / traversal cost heatmap", DebugViewCategory::RayTracing,
      DebugViewPass::RayTracing, DebugViewFeature::RayTracing, DebugViewControl::Scale, 1.0f, nullptr, 0, false},
     {DebugView::RtClusters, "RT CLAS / PTLAS", "Ray-traced CLAS cluster and PTLAS partition IDs",
      DebugViewCategory::RayTracing, DebugViewPass::RayTracing, DebugViewFeature::RayTracing, DebugViewControl::Edges,
-     1.0f, nullptr, 0, false},
+     1.0f, nullptr, 0, true},
 
     // Global Illumination
     {DebugView::SharcCache, "SHaRC cache", "Spatial hash radiance cache lookup", DebugViewCategory::Gi,

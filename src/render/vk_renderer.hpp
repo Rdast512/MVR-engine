@@ -118,6 +118,7 @@ private:
     GpuCulling gpuCulling;
     GBuffer gbuffer;
     PtlasScene ptlas;
+    vk::raii::ShaderEXT rtDebugShader = nullptr;
     VkTracyContext* tracyContext = nullptr;
     VkTracyContext* tracyComputeContext = nullptr;
     // unused when imgui is compiled out
