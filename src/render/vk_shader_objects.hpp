@@ -32,6 +32,25 @@ public:
         vk::raii::ShaderEXT fragment = nullptr;
     };
 
+    struct FullscreenShaderPair
+    {
+        vk::raii::ShaderEXT vertex = nullptr;
+        vk::raii::ShaderEXT fragment = nullptr;
+    };
+
+    // standalone compute shader object (eDescriptorHeap, zero pipelines)
+    [[nodiscard]] vk::raii::ShaderEXT createComputeShader(std::string_view spvFile, const char* entry,
+                                                          std::string_view debugName) const;
+
+    // linked vertex + fragment fullscreen shader object pair (eLinkStage | eDescriptorHeap)
+    [[nodiscard]] FullscreenShaderPair createFullscreenShaderPair(std::string_view spvFile, const char* vertexEntry,
+                                                                  const char* fragmentEntry,
+                                                                  std::string_view debugName) const;
+
+    // binds a fullscreen vertex + fragment pair and sets all dynamic state (depth off, no vertex inputs)
+    void bindFullscreenState(const vk::raii::CommandBuffer& cmd, const FullscreenShaderPair& pair,
+                             vk::SampleCountFlagBits samples) const;
+
     // indexed by RasterVariant
     std::array<MeshShaderPair, kRasterVariantCount> meshShaders;
 

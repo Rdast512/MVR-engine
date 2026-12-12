@@ -99,33 +99,33 @@ enum class DebugViewPass : uint8_t
 // Runtime subsystem capability bits; Renderer reports active bits every frame
 namespace DebugViewFeature
 {
-    inline constexpr uint32_t None           = 0u;
+    inline constexpr uint32_t None = 0u;
     inline constexpr uint32_t GeometryRaster = 1u << 0;
-    inline constexpr uint32_t Culling        = 1u << 1;
-    inline constexpr uint32_t Material       = 1u << 2;
-    inline constexpr uint32_t RayTracing     = 1u << 3;
-    inline constexpr uint32_t Sharc          = 1u << 4;
-    inline constexpr uint32_t Nrc            = 1u << 5;
-    inline constexpr uint32_t Dlss           = 1u << 6;
+    inline constexpr uint32_t Culling = 1u << 1;
+    inline constexpr uint32_t Material = 1u << 2;
+    inline constexpr uint32_t RayTracing = 1u << 3;
+    inline constexpr uint32_t Sharc = 1u << 4;
+    inline constexpr uint32_t Nrc = 1u << 5;
+    inline constexpr uint32_t Dlss = 1u << 6;
 } // namespace DebugViewFeature
 
 // Declarative UI inspection controls enabled for a view
 namespace DebugViewControl
 {
-    inline constexpr uint32_t None     = 0u;
-    inline constexpr uint32_t Edges    = 1u << 0; // barycentric wireframe overlay
-    inline constexpr uint32_t Scale    = 1u << 1; // float scale / exposure / range multiplier
+    inline constexpr uint32_t None = 0u;
+    inline constexpr uint32_t Edges = 1u << 0; // barycentric wireframe overlay
+    inline constexpr uint32_t Scale = 1u << 1; // float scale / exposure / range multiplier
     inline constexpr uint32_t Channels = 1u << 2; // RGB / R / G / B / A / Luma channel filter
-    inline constexpr uint32_t Param    = 1u << 3; // integer selector (mip, cascade, bounce)
+    inline constexpr uint32_t Param = 1u << 3; // integer selector (mip, cascade, bounce)
 } // namespace DebugViewControl
 
 // Packed into GpuDebugView::flags; must match kDebugFlag* / kDebugChannel* in shaders/types.slang
 namespace DebugViewFlag
 {
-    inline constexpr uint32_t Edges       = 1u << 0;
+    inline constexpr uint32_t Edges = 1u << 0;
     inline constexpr uint32_t RemapSigned = 1u << 1;
     inline constexpr uint32_t ChannelShift = 4u;
-    inline constexpr uint32_t ChannelMask  = 0xfu;
+    inline constexpr uint32_t ChannelMask = 0xfu;
 } // namespace DebugViewFlag
 
 enum class DebugViewChannel : uint8_t
@@ -182,7 +182,7 @@ inline constexpr std::array<DebugViewSpec, std::to_underlying(DebugView::Count)>
     // Culling
     {DebugView::HiZPyramid, "Hi-Z pyramid", "Hierarchical depth mip used for occlusion culling",
      DebugViewCategory::Culling, DebugViewPass::Culling, DebugViewFeature::Culling,
-     DebugViewControl::Scale | DebugViewControl::Param, 1.0f, "Hi-Z mip", 12, false},
+     DebugViewControl::Scale | DebugViewControl::Param, 1.0f, "Hi-Z mip", 12, true},
     {DebugView::ClusterLod, "Cluster LOD", "Selected cluster LOD level per visible group", DebugViewCategory::Culling,
      DebugViewPass::Culling, DebugViewFeature::Culling, DebugViewControl::Edges, 1.0f, nullptr, 0, false},
 
@@ -209,17 +209,16 @@ inline constexpr std::array<DebugViewSpec, std::to_underlying(DebugView::Count)>
     {DebugView::RtHitDistance, "RT hit distance", "Primary/secondary ray hit distance heatmap",
      DebugViewCategory::RayTracing, DebugViewPass::RayTracing, DebugViewFeature::RayTracing, DebugViewControl::Scale,
      0.1f, nullptr, 0, false},
-    {DebugView::RtRayHeatmap, "RT ray heatmap", "Per-pixel ray / traversal cost heatmap",
-     DebugViewCategory::RayTracing, DebugViewPass::RayTracing, DebugViewFeature::RayTracing, DebugViewControl::Scale,
-     1.0f, nullptr, 0, false},
+    {DebugView::RtRayHeatmap, "RT ray heatmap", "Per-pixel ray / traversal cost heatmap", DebugViewCategory::RayTracing,
+     DebugViewPass::RayTracing, DebugViewFeature::RayTracing, DebugViewControl::Scale, 1.0f, nullptr, 0, false},
     {DebugView::RtClusters, "RT CLAS / PTLAS", "Ray-traced CLAS cluster and PTLAS partition IDs",
      DebugViewCategory::RayTracing, DebugViewPass::RayTracing, DebugViewFeature::RayTracing, DebugViewControl::Edges,
      1.0f, nullptr, 0, false},
 
     // Global Illumination
     {DebugView::SharcCache, "SHaRC cache", "Spatial hash radiance cache lookup", DebugViewCategory::Gi,
-     DebugViewPass::Gi, DebugViewFeature::Sharc, DebugViewControl::Scale | DebugViewControl::Param, 1.0f, "Cascade",
-     4, false},
+     DebugViewPass::Gi, DebugViewFeature::Sharc, DebugViewControl::Scale | DebugViewControl::Param, 1.0f, "Cascade", 4,
+     false},
     {DebugView::NrcCache, "NRC cache", "Neural radiance cache query output", DebugViewCategory::Gi, DebugViewPass::Gi,
      DebugViewFeature::Nrc, DebugViewControl::Scale, 1.0f, nullptr, 0, false},
 
@@ -284,7 +283,8 @@ static_assert(validateDebugViewTable());
     }
     std::string out = "Requires active subsystem: ";
     bool first = true;
-    const auto append = [&](uint32_t bit, const char* label) {
+    const auto append = [&](uint32_t bit, const char* label)
+    {
         if ((missing & bit) != 0u) {
             if (!first) {
                 out += ", ";
@@ -306,7 +306,8 @@ static_assert(validateDebugViewTable());
 // Case-insensitive lookup by view name (spaces/dashes/underscores ignored) for ENGINE_DEBUG_VIEW
 [[nodiscard]] inline std::optional<DebugView> findDebugViewByName(std::string_view query)
 {
-    const auto normalize = [](std::string_view s) {
+    const auto normalize = [](std::string_view s)
+    {
         std::string out;
         out.reserve(s.size());
         for (const unsigned char ch : s) {
@@ -340,8 +341,7 @@ inline constexpr size_t kRasterVariantCount = std::to_underlying(RasterVariant::
 
 [[nodiscard]] constexpr RasterVariant rasterVariantFor(DebugView view) noexcept
 {
-    return debugViewSpec(view).pass == DebugViewPass::GeometryDebug ? RasterVariant::GeometryDebug
-                                                                    : RasterVariant::Lit;
+    return debugViewSpec(view).pass == DebugViewPass::GeometryDebug ? RasterVariant::GeometryDebug : RasterVariant::Lit;
 }
 
 struct DebugViewSettings

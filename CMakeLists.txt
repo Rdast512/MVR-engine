@@ -286,6 +286,8 @@ endfunction()
 engine_add_slang_pass(passes/mesh_raster.slang ENTRIES meshMain meshIndirectMain)
 engine_add_slang_pass(passes/mesh_fragment.slang ENTRIES fragMain)
 engine_add_slang_pass(passes/mesh_debug.slang ENTRIES meshDebugMain meshDebugIndirectMain fragDebugMain)
+engine_add_slang_pass(passes/hiz_build.slang ENTRIES hizFirstMain hizFirstMsaaMain hizNextMain)
+engine_add_slang_pass(passes/hiz_debug.slang ENTRIES hizDebugVertMain hizDebugFragMain)
 
 add_custom_target(Shaders ALL DEPENDS ${COMPILED_SHADERS})
 

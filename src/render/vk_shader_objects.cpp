@@ -113,7 +113,9 @@ void ShaderObjects::bindMeshState(const vk::raii::CommandBuffer& cmd, RasterVari
     const MeshShaderPair& shaderPair = pair(variant);
     // with meshShader/taskShader enabled every supported graphics stage must be bound explicitly
     constexpr std::array stages = {
-        vk::ShaderStageFlagBits::eVertex, vk::ShaderStageFlagBits::eTaskEXT, vk::ShaderStageFlagBits::eMeshEXT,
+        vk::ShaderStageFlagBits::eVertex,
+        vk::ShaderStageFlagBits::eTaskEXT,
+        vk::ShaderStageFlagBits::eMeshEXT,
         vk::ShaderStageFlagBits::eFragment,
     };
     const std::array<vk::ShaderEXT, stages.size()> shaders = {nullptr, nullptr, *shaderPair.mesh, *shaderPair.fragment};
@@ -132,14 +134,120 @@ void ShaderObjects::bindMeshState(const vk::raii::CommandBuffer& cmd, RasterVari
     cmd.setSampleMaskEXT(msaaSamples, allSamples);
     cmd.setAlphaToCoverageEnableEXT(vk::False);
 
-    // depth / stencil
+    // depth / stencil (reverse-Z: closer fragments have greater depth)
     cmd.setDepthTestEnable(vk::True);
     cmd.setDepthWriteEnable(vk::True);
-    cmd.setDepthCompareOp(vk::CompareOp::eLess);
+    cmd.setDepthCompareOp(vk::CompareOp::eGreater);
     cmd.setStencilTestEnable(vk::False);
 
     // color attachment 0
     cmd.setColorBlendEnableEXT(0, vk::False);
-    cmd.setColorWriteMaskEXT(0, vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                                    vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA);
+    cmd.setColorWriteMaskEXT(0,
+                             vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                                 vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA);
+}
+
+vk::raii::ShaderEXT ShaderObjects::createComputeShader(std::string_view spvFile, const char* entry,
+                                                       std::string_view debugName) const
+{
+    const auto passDir = std::filesystem::path(ENGINE_SHADER_DIR) / "passes";
+    const auto spirv = readFile((passDir / spvFile).string());
+
+    const vk::ShaderCreateInfoEXT createInfo{
+        .flags = vk::ShaderCreateFlagBitsEXT::eDescriptorHeap,
+        .stage = vk::ShaderStageFlagBits::eCompute,
+        .nextStage = {},
+        .codeType = vk::ShaderCodeTypeEXT::eSpirv,
+        .codeSize = spirv.size(),
+        .pCode = spirv.data(),
+        .pName = entry,
+    };
+
+    vk::raii::ShaderEXT shader(device, createInfo);
+    setDebugName(device, shader, std::format("{}ComputeShader", debugName));
+    logInfo(std::format("Created compute shader object '{}': {} ({} B)", debugName, entry, spirv.size()),
+            "ShaderObjects");
+    return shader;
+}
+
+ShaderObjects::FullscreenShaderPair ShaderObjects::createFullscreenShaderPair(std::string_view spvFile,
+                                                                              const char* vertexEntry,
+                                                                              const char* fragmentEntry,
+                                                                              std::string_view debugName) const
+{
+    const auto passDir = std::filesystem::path(ENGINE_SHADER_DIR) / "passes";
+    const auto spirv = readFile((passDir / spvFile).string());
+
+    const vk::ShaderCreateFlagsEXT linkFlags =
+        vk::ShaderCreateFlagBitsEXT::eLinkStage | vk::ShaderCreateFlagBitsEXT::eDescriptorHeap;
+    const std::array createInfos = {
+        vk::ShaderCreateInfoEXT{
+            .flags = linkFlags,
+            .stage = vk::ShaderStageFlagBits::eVertex,
+            .nextStage = vk::ShaderStageFlagBits::eFragment,
+            .codeType = vk::ShaderCodeTypeEXT::eSpirv,
+            .codeSize = spirv.size(),
+            .pCode = spirv.data(),
+            .pName = vertexEntry,
+        },
+        vk::ShaderCreateInfoEXT{
+            .flags = linkFlags,
+            .stage = vk::ShaderStageFlagBits::eFragment,
+            .codeType = vk::ShaderCodeTypeEXT::eSpirv,
+            .codeSize = spirv.size(),
+            .pCode = spirv.data(),
+            .pName = fragmentEntry,
+        },
+    };
+
+    std::vector<vk::raii::ShaderEXT> shaders = device.createShadersEXT(createInfos);
+    FullscreenShaderPair result{.vertex = std::move(shaders[0]), .fragment = std::move(shaders[1])};
+    setDebugName(device, result.vertex, std::format("{}VertShader", debugName));
+    setDebugName(device, result.fragment, std::format("{}FragShader", debugName));
+    logInfo(
+        std::format("Created fullscreen shader objects '{}': vert={} frag={}", debugName, vertexEntry, fragmentEntry),
+        "ShaderObjects");
+    return result;
+}
+
+void ShaderObjects::bindFullscreenState(const vk::raii::CommandBuffer& cmd, const FullscreenShaderPair& pair,
+                                        vk::SampleCountFlagBits samples) const
+{
+    constexpr std::array stages = {
+        vk::ShaderStageFlagBits::eVertex,
+        vk::ShaderStageFlagBits::eTaskEXT,
+        vk::ShaderStageFlagBits::eMeshEXT,
+        vk::ShaderStageFlagBits::eFragment,
+    };
+    const std::array<vk::ShaderEXT, stages.size()> shaders = {*pair.vertex, nullptr, nullptr, *pair.fragment};
+    cmd.bindShadersEXT(stages, shaders);
+
+    // vertex input & assembly (fullscreen triangle generated from SV_VertexID)
+    cmd.setVertexInputEXT({}, {});
+    cmd.setPrimitiveTopology(vk::PrimitiveTopology::eTriangleList);
+    cmd.setPrimitiveRestartEnable(vk::False);
+
+    // rasterization
+    cmd.setRasterizerDiscardEnable(vk::False);
+    cmd.setPolygonModeEXT(vk::PolygonMode::eFill);
+    cmd.setCullMode(vk::CullModeFlagBits::eNone);
+    cmd.setFrontFace(vk::FrontFace::eCounterClockwise);
+    cmd.setDepthBiasEnable(vk::False);
+
+    // multisample
+    constexpr vk::SampleMask allSamples = ~0u;
+    cmd.setRasterizationSamplesEXT(samples);
+    cmd.setSampleMaskEXT(samples, allSamples);
+    cmd.setAlphaToCoverageEnableEXT(vk::False);
+
+    // depth / stencil off for fullscreen overlay
+    cmd.setDepthTestEnable(vk::False);
+    cmd.setDepthWriteEnable(vk::False);
+    cmd.setStencilTestEnable(vk::False);
+
+    // color attachment 0
+    cmd.setColorBlendEnableEXT(0, vk::False);
+    cmd.setColorWriteMaskEXT(0,
+                             vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                                 vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA);
 }

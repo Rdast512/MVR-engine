@@ -65,7 +65,9 @@ namespace
                 ctx.setUiOpen(false);
             }
             ctx.camera.focusOn(glm::vec3(0.0f, 0.0f, 0.0f), 6.0f);
-            ctx.renderer.debugView.select(DebugView::Lit);
+            if (const char* envView = std::getenv("ENGINE_DEBUG_VIEW"); envView == nullptr || *envView == '\0') {
+                ctx.renderer.debugView.select(DebugView::Lit);
+            }
             logInfo(std::format("SmokeCheck initialized: captureFrame={} seed={} out='{}'", captureFrame, ctx.seed,
                                 ctx.outputDir.string()),
                     "Checks");

@@ -22,9 +22,10 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
     device(device), swapChain(swapChain), allocator(allocator), frameSync(frameSync), assetBuffers(assetBuffers),
     frameData(frameData), descriptorManager(descriptorManager), shaderObjects(shaderObjects), camera(camera),
     dgc(device, allocator, scene, assetBuffers, frameData, descriptorManager, shaderObjects),
-    tracyContext(tracyContext), imguiEnabled(imguiEnabled)
+    hizPyramid(device, allocator, descriptorManager), tracyContext(tracyContext), imguiEnabled(imguiEnabled)
 {
     dgc.init();
+    hizPyramid.init(shaderObjects);
 
     // ENGINE_DEBUG_VIEW=<name> selects an initial debug view for captures and automated runs
     if (const char* envView = std::getenv("ENGINE_DEBUG_VIEW"); envView != nullptr && *envView != '\0') {
@@ -32,7 +33,13 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
             const uint32_t features = availableDebugFeatures();
             if (isDebugViewAvailable(*parsed, features)) {
                 debugView.select(*parsed);
-                logInfo(std::format("Initial debug view: {}", debugViewSpec(*parsed).name), "Renderer");
+                if (const char* envParam = std::getenv("ENGINE_DEBUG_PARAM");
+                    envParam != nullptr && *envParam != '\0') {
+                    debugView.param = static_cast<uint32_t>(std::strtoul(envParam, nullptr, 10));
+                    debugView.sanitize(features);
+                }
+                logInfo(std::format("Initial debug view: {} (param={})", debugViewSpec(*parsed).name, debugView.param),
+                        "Renderer");
             } else {
                 logError(std::format("ENGINE_DEBUG_VIEW='{}' unavailable ({})", envView,
                                      debugViewUnavailableReason(*parsed, features)),
@@ -46,8 +53,8 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
 
 uint32_t Renderer::availableDebugFeatures() const noexcept
 {
-    // future passes OR in Culling, Material, RayTracing, Sharc, Nrc, Dlss when active
-    return DebugViewFeature::GeometryRaster;
+    // future passes OR in Material, RayTracing, Sharc, Nrc, Dlss when active
+    return DebugViewFeature::GeometryRaster | DebugViewFeature::Culling;
 }
 
 Renderer::~Renderer()
@@ -66,15 +73,19 @@ bool Renderer::hasStencilComponent(vk::Format format) noexcept
 
 vk::Format Renderer::findDepthFormat() const
 {
-    // D32 last (BestPractices-NVIDIA-CreateImage-Depth32Format)
-    constexpr std::array kCandidates = {vk::Format::eD24UnormS8Uint, vk::Format::eD16Unorm, vk::Format::eD32Sfloat,
-                                        vk::Format::eD32SfloatS8Uint};
+    // reverse-Z D32_SFLOAT depth precision (sampled by Hi-Z build)
+    constexpr std::array kCandidates = {vk::Format::eD32Sfloat};
     return findSupportedFormat(device.physicalDevice, kCandidates, vk::ImageTiling::eOptimal,
-                               vk::FormatFeatureFlagBits::eDepthStencilAttachment);
+                               vk::FormatFeatureFlagBits::eDepthStencilAttachment |
+                                   vk::FormatFeatureFlagBits::eSampledImage);
 }
 
 void Renderer::destroyAttachment(AttachmentImage& target)
 {
+    if (target.sampledHeapIndex != kNoneIndex) {
+        descriptorManager.freeImageDescriptor(target.sampledHeapIndex);
+        target.sampledHeapIndex = kNoneIndex;
+    }
     // view references the image, release it first
     target.view = nullptr;
     destroyVmaImage(allocator.allocator, target.image, target.memory);
@@ -123,11 +134,24 @@ void Renderer::createDepthResources()
     }
     createAttachment(depthAttachment,
                      {.format = depthFormat,
-                      .usage = vk::ImageUsageFlagBits::eDepthStencilAttachment,
+                      .usage = vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eSampled,
                       .viewAspect = vk::ImageAspectFlagBits::eDepth,
                       .barrierAspect = barrierAspect,
                       .layout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
                       .debugName = "DepthImage"});
+
+    const vk::ImageViewCreateInfo depthSampleViewInfo{
+        .image = *depthAttachment.image,
+        .viewType = vk::ImageViewType::e2D,
+        .format = depthFormat,
+        .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eDepth,
+                             .baseMipLevel = 0,
+                             .levelCount = 1,
+                             .baseArrayLayer = 0,
+                             .layerCount = 1},
+    };
+    depthAttachment.sampledHeapIndex = descriptorManager.writeImageDescriptor(
+        depthSampleViewInfo, vk::DescriptorType::eSampledImage, vk::ImageLayout::eDepthStencilReadOnlyOptimal);
 }
 
 void Renderer::rebuildSwapchainResources()
@@ -135,6 +159,7 @@ void Renderer::rebuildSwapchainResources()
     frameSync.recreate(static_cast<uint32_t>(swapChain.swapChainImages.size()));
     createColorResources();
     createDepthResources();
+    hizPyramid.recreate(swapChain.swapChainExtent);
     // aspect ratio follows the new extent
     camera.setFov(camera.getFovDegrees());
 }
@@ -286,7 +311,8 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
                                     .image = *colorAttachment.image,
                                     .subresourceRange = colorRange},
             vk::ImageMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
-                                        vk::PipelineStageFlagBits2::eLateFragmentTests,
+                                        vk::PipelineStageFlagBits2::eLateFragmentTests |
+                                        vk::PipelineStageFlagBits2::eComputeShader,
                                     .srcAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
                                     .dstStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
                                         vk::PipelineStageFlagBits2::eLateFragmentTests,
@@ -305,7 +331,8 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
 
     // nvidia compressed clear needs all-0 or all-1 components (BestPractices-NVIDIA-ClearColor-NotCompressed)
     const vk::ClearValue clearColor = vk::ClearColorValue(0.0f, 0.0f, 0.0f, 0.0f);
-    const vk::ClearValue clearDepth = vk::ClearDepthStencilValue(1.0f, 0);
+    // reverse-Z depth clears to 0.0 (far plane)
+    const vk::ClearValue clearDepth = vk::ClearDepthStencilValue(0.0f, 0);
     const vk::RenderingAttachmentInfo colorAttachmentInfo = {
         .imageView = colorAttachment.view,
         .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
@@ -319,7 +346,7 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
                                                              .imageLayout =
                                                                  vk::ImageLayout::eDepthStencilAttachmentOptimal,
                                                              .loadOp = vk::AttachmentLoadOp::eClear,
-                                                             .storeOp = vk::AttachmentStoreOp::eDontCare,
+                                                             .storeOp = vk::AttachmentStoreOp::eStore,
                                                              .clearValue = clearDepth};
 
     const vk::RenderingInfo renderingInfo = {.renderArea = {.offset = {0, 0}, .extent = swapChain.swapChainExtent},
@@ -365,8 +392,9 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
         }
     }
 
+    const bool isHiZDebug = (debugView.view == DebugView::HiZPyramid);
 #if ENGINE_ENABLE_IMGUI
-    if (imguiEnabled) {
+    if (imguiEnabled && !isHiZDebug) {
         ZoneScopedN("RenderImGui");
     #ifdef TRACY_ENABLE
         TracyVkNamedZone(gpuCtx, gpuZoneImGui, *cmd, "GPU_ImGui", gpuTrace);
@@ -378,6 +406,80 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
 #endif
 
     cmd.endRendering();
+
+    {
+        ZoneScopedN("HiZBuild");
+#ifdef TRACY_ENABLE
+        TracyVkNamedZone(gpuCtx, gpuZoneHiZBuild, *cmd, "GPU_HiZBuild", gpuTrace);
+#endif
+        hizPyramid.build(cmd, *depthAttachment.image, depthAttachment.sampledHeapIndex, swapChain.swapChainExtent,
+                         device.msaaSamples);
+    }
+
+    if (isHiZDebug) {
+        ZoneScopedN("HiZDebugOverlay");
+        // serialize MSAA color & resolved swapchain writes from the main pass before fullscreen overlay
+        const std::array<vk::ImageMemoryBarrier2, 2> overlayBarriers = {
+            vk::ImageMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                    .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                                    .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                    .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                                    .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                                    .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .image = *colorAttachment.image,
+                                    .subresourceRange = colorRange},
+            vk::ImageMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                    .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                                    .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                    .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                                    .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                                    .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .image = swapChain.swapChainImages[imageIndex],
+                                    .subresourceRange = colorRange},
+        };
+        cmd.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = static_cast<uint32_t>(overlayBarriers.size()),
+            .pImageMemoryBarriers = overlayBarriers.data(),
+        });
+
+        const vk::RenderingAttachmentInfo overlayColorInfo{
+            .imageView = colorAttachment.view,
+            .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .resolveMode = vk::ResolveModeFlagBits::eAverage,
+            .resolveImageView = swapChain.swapChainImageViews[imageIndex],
+            .resolveImageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .loadOp = vk::AttachmentLoadOp::eDontCare,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+        };
+        const vk::RenderingAttachmentInfo overlayDepthInfo{
+            .imageView = depthAttachment.view,
+            .imageLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
+            .loadOp = vk::AttachmentLoadOp::eLoad,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+        };
+        const vk::RenderingInfo overlayRenderingInfo{
+            .renderArea = {.offset = {0, 0}, .extent = swapChain.swapChainExtent},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &overlayColorInfo,
+            .pDepthAttachment = &overlayDepthInfo,
+        };
+        cmd.beginRendering(overlayRenderingInfo);
+        hizPyramid.drawDebug(cmd, shaderObjects, frameData.frameRootAddress(currentFrame), swapChain.swapChainExtent,
+                             device.msaaSamples);
+#if ENGINE_ENABLE_IMGUI
+        if (imguiEnabled) {
+            if (ImGui::GetDrawData() != nullptr) {
+                ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), *cmd);
+            }
+        }
+#endif
+        cmd.endRendering();
+    }
     {
         ZoneScopedN("TransitionToPresent");
 #ifdef TRACY_ENABLE

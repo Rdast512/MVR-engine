@@ -116,8 +116,15 @@ void Camera::updateProjection()
     const float aspect =
         static_cast<float>(swapChain.swapChainExtent.width) / static_cast<float>(swapChain.swapChainExtent.height);
 
-    glm::mat4 proj = glm::perspective(fov, aspect, nearPlane, farPlane);
-    proj[1][1] *= -1; // vulkan y-flip
+    // reverse-Z RH [0, 1] finite far plane (near -> 1.0, far -> 0.0) with Vulkan Y-flip
+    const float focal = 1.0f / glm::tan(fov * 0.5f);
+    const float denom = farPlane - nearPlane;
+    glm::mat4 proj(0.0f);
+    proj[0][0] = focal / aspect;
+    proj[1][1] = -focal;
+    proj[2][2] = nearPlane / denom;
+    proj[2][3] = -1.0f;
+    proj[3][2] = (farPlane * nearPlane) / denom;
 
     cameraData.proj = proj;
     cameraData.nearZ = nearPlane;

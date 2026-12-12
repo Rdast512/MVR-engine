@@ -1,5 +1,6 @@
 set(RENDER_SOURCES
     vk_dgc.cpp
+    vk_hiz.cpp
     vk_renderer.cpp
     vk_shader_objects.cpp
 )
