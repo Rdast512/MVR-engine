@@ -7,7 +7,7 @@
 param(
     [ValidateSet("cpu", "gpuav", "clean", "all")]
     [string]$Mode = "all",
-    [ValidateSet("windows-clang-release", "windows-clang-debug")]
+    [ValidateSet("windows-clang-release", "windows-clang-debug", "windows-clang-release-checks", "windows-clang-debug-checks")]
     [string]$Preset = "windows-clang-release",
     [string]$BuildDir = "",
     [int]$Frames = 15,

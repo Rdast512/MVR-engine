@@ -73,9 +73,17 @@ add_subdirectory(util)
 add_subdirectory(core)
 add_subdirectory(render)
 add_subdirectory(scene)
+if (ENGINE_BUILD_CHECKS)
+    add_subdirectory(checks)
+endif ()
 
 add_library(engine_runtime SHARED core/vk_engine.cpp core/vk_engine.hpp ui/engine_ui.cpp ui/engine_ui.hpp)
-target_compile_definitions(engine_runtime PRIVATE ENGINE_LOG_DLL=\"runtime\")
+target_compile_definitions(engine_runtime
+    PRIVATE
+        ENGINE_LOG_DLL=\"runtime\"
+    PUBLIC
+        ENGINE_BUILD_CHECKS=$<BOOL:${ENGINE_BUILD_CHECKS}>
+)
 target_link_libraries(engine_runtime
     PUBLIC
         engine_build_config
@@ -89,6 +97,9 @@ target_link_libraries(engine_runtime
 target_link_libraries(engine_runtime PRIVATE
         ${CMAKE_DL_LIBS}
 )
+if (ENGINE_BUILD_CHECKS)
+    target_link_libraries(engine_runtime PRIVATE engine_checks)
+endif ()
 
 target_precompile_headers(engine_runtime REUSE_FROM engine_pch)
 
@@ -103,8 +114,10 @@ target_precompile_headers(engine REUSE_FROM engine_pch)
 add_dependencies(engine Shaders)
 
 if (ENGINE_USE_MIMALLOC)
-    foreach (_miTarget engine_util engine_core engine_render engine_scene engine_runtime engine)
-        target_link_libraries(${_miTarget} PRIVATE engine_mi_new_delete)
+    foreach (_miTarget engine_util engine_core engine_render engine_scene engine_runtime engine_checks engine)
+        if (TARGET ${_miTarget})
+            target_link_libraries(${_miTarget} PRIVATE engine_mi_new_delete)
+        endif ()
     endforeach ()
 
     # fmt::detail::allocate mallocs inside libfmt while basic_memory_buffer frees inline in the caller
@@ -181,7 +194,7 @@ else()
         endif()
     endforeach()
 
-    foreach (_t engine engine_runtime engine_core engine_render engine_util engine_scene)
+    foreach (_t engine engine_runtime engine_core engine_render engine_util engine_scene engine_checks)
         if (TARGET ${_t})
             set_target_properties(${_t} PROPERTIES
                 BUILD_WITH_INSTALL_RPATH TRUE
@@ -192,7 +205,7 @@ else()
 endif()
 
 if (ENGINE_UNITY_BUILD)
-    foreach (_t engine_util engine_core engine_render engine_scene engine_runtime)
+    foreach (_t engine_util engine_core engine_render engine_scene engine_runtime engine_checks)
         if (TARGET ${_t})
             set_target_properties(${_t} PROPERTIES UNITY_BUILD ON)
         endif ()

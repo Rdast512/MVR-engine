@@ -1,0 +1,18 @@
+set(CHECKS_SOURCES
+    check_harness.cpp
+    check_readback.cpp
+)
+
+add_library(engine_checks SHARED ${CHECKS_SOURCES})
+target_compile_definitions(engine_checks PRIVATE ENGINE_LOG_DLL=\"checks\")
+target_include_directories(engine_checks SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/ThirdParty)
+target_link_libraries(engine_checks
+    PUBLIC
+        engine_build_config
+        engine_core
+        engine_scene
+        engine_render
+        engine_util
+        ThirdParty::all
+)
+target_precompile_headers(engine_checks REUSE_FROM engine_pch)

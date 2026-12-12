@@ -31,6 +31,9 @@ public:
     void drawFrame();
     void waitIdle() const;
     [[nodiscard]] vk::Format getDepthFormat() const noexcept { return depthFormat; }
+    [[nodiscard]] uint32_t getLastSwapchainImageIndex() const noexcept { return lastSwapchainImageIndex; }
+    // one-shot copy of the next frame's resolved swapchain image into dstBuffer before present
+    void requestSwapchainCopy(vk::Buffer dstBuffer) noexcept { pendingSwapchainCopyBuffer = dstBuffer; }
     // live bitmask of DebugViewFeature::* subsystems currently active
     [[nodiscard]] uint32_t availableDebugFeatures() const noexcept;
 
@@ -39,13 +42,15 @@ public:
     DebugViewSettings debugView;
 
 private:
-    struct AttachmentImage {
+    struct AttachmentImage
+    {
         vk::raii::Image image = nullptr;
         VmaAllocation memory = nullptr;
         vk::raii::ImageView view = nullptr;
     };
 
-    struct AttachmentDesc {
+    struct AttachmentDesc
+    {
         vk::Format format;
         vk::ImageUsageFlags usage;
         vk::ImageAspectFlags viewAspect;
@@ -78,6 +83,8 @@ private:
     [[maybe_unused]] bool imguiEnabled = false;
 
     uint32_t frameNumber = 0;
+    uint32_t lastSwapchainImageIndex = 0;
+    vk::Buffer pendingSwapchainCopyBuffer{};
     vk::Format depthFormat = vk::Format::eUndefined;
     AttachmentImage colorAttachment;
     AttachmentImage depthAttachment;

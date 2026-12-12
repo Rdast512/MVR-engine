@@ -20,6 +20,10 @@
 #include <filesystem>
 #include <memory>
 
+#if ENGINE_BUILD_CHECKS
+class CheckHarness;
+#endif
+
 class Engine
 {
     SDL_Window* window = nullptr;
@@ -38,6 +42,9 @@ class Engine
     std::unique_ptr<ShaderObjects> shaderObjects;
     std::unique_ptr<Renderer> renderer;
     std::unique_ptr<EngineUi> ui;
+#if ENGINE_BUILD_CHECKS
+    std::unique_ptr<CheckHarness> checkHarness;
+#endif
     bool initialized = false;
     std::chrono::high_resolution_clock::time_point lastTime;
     std::chrono::high_resolution_clock::time_point fpsTime;
@@ -45,14 +52,17 @@ class Engine
     float fps = 0.0f;
     float frameMs = 0.0f;
 
+    bool loadModelAsset(const std::filesystem::path& assetPath, glm::vec3 position);
+    void unloadAllModels();
     void loadModelFromUi(const std::filesystem::path& assetPath, glm::vec3 position);
     void unloadModel(EntityId id);
     // waits idle, rebuilds swapchain-sized resources and the ImGui image count
     void recreateSwapchain();
 
 public:
+    Engine();
     ~Engine();
     void initialize();
-    void run();
+    [[nodiscard]] int run();
     void cleanup();
 };

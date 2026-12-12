@@ -2,6 +2,9 @@
 #include "../Constants.h"
 #include "../static_headers/logger.hpp"
 #include "../util/vk_tracy.hpp"
+#if ENGINE_BUILD_CHECKS
+    #include "../checks/check_harness.hpp"
+#endif
 
 #include <charconv>
 #include <cstdlib>
@@ -69,8 +72,22 @@ namespace
                 "Engine");
         return 0;
     }
+    [[nodiscard]] bool isAutomatedRunRequested()
+    {
+        if (requestedMaxFrames() > 0) {
+            return true;
+        }
+#if ENGINE_BUILD_CHECKS
+        const char* check = std::getenv("ENGINE_CHECK");
+        if (check != nullptr && *check != '\0') {
+            return true;
+        }
+#endif
+        return false;
+    }
 } // namespace
 
+Engine::Engine() = default;
 Engine::~Engine() { cleanup(); }
 
 void Engine::initialize()
@@ -88,7 +105,7 @@ void Engine::initialize()
         throw std::runtime_error("Failed to create window");
     }
 
-    if (requestedMaxFrames() == 0) {
+    if (!isAutomatedRunRequested()) {
         SDL_SetWindowRelativeMouseMode(window, true);
     }
 
@@ -158,16 +175,46 @@ void Engine::initialize()
                                     renderer->getDepthFormat());
     ui->init();
 
+#if ENGINE_BUILD_CHECKS
+    checkHarness = std::make_unique<CheckHarness>();
+    checkHarness->afterInit(EngineCheckContext{
+        .device = *device,
+        .allocator = *allocator,
+        .swapChain = *swapChain,
+        .frameSync = *frameSync,
+        .scene = *scene,
+        .assetBuffers = *assetBuffers,
+        .frameData = *frameData,
+        .camera = *camera,
+        .renderer = *renderer,
+        .readback = nullptr,
+        .loadModel = [this](const std::filesystem::path& assetPath, glm::vec3 position)
+        { return loadModelAsset(assetPath, position); },
+        .unloadAllModels = [this]() { unloadAllModels(); },
+        .setUiOpen = [this](bool open) { ui->setOpen(open); },
+        .seed = 0,
+        .targetFrames = 4,
+        .outputDir = {},
+    });
+#endif
+
     initialized = true;
 }
 
-void Engine::run()
+int Engine::run()
 {
     if (!initialized) {
         initialize();
     }
 
     bool quit = false;
+    int exitCode = 0;
+#if ENGINE_BUILD_CHECKS
+    if (checkHarness && checkHarness->shouldQuit()) {
+        quit = true;
+        exitCode = checkHarness->exitCode();
+    }
+#endif
     bool minimized = false;
     // OS keyboard focus, not ImGui game focus; soft-caps FPS when another window is on top
     bool windowFocused = true;
@@ -180,11 +227,16 @@ void Engine::run()
 
     const std::uint64_t maxFrames = requestedMaxFrames();
     std::uint64_t renderedFrames = 0;
+    bool checkActive = false;
+#if ENGINE_BUILD_CHECKS
+    checkActive = (checkHarness != nullptr && checkHarness->isActive());
+#endif
+    const bool automatedRun = (maxFrames > 0) || checkActive;
 
     // game focus captures the mouse and hides the cursor; UI focus (I key) frees both
-    const auto setGameFocus = [this, maxFrames](bool gameFocused)
+    const auto setGameFocus = [this, automatedRun](bool gameFocused)
     {
-        if (maxFrames > 0) {
+        if (automatedRun) {
             return;
         }
         SDL_SetWindowRelativeMouseMode(window, gameFocused);
@@ -259,8 +311,8 @@ void Engine::run()
         }
 
         if (!minimized && !quit) {
-            // WASD moves, LShift up, LCtrl down
-            if (!ui->isOpen()) {
+            // WASD moves, LShift up, LCtrl down (disabled during deterministic check runs)
+            if (!ui->isOpen() && !checkActive) {
                 ZoneScopedN("CameraInput");
                 const float dt = std::chrono::duration<float>(currentTime - lastTime).count();
                 const float step = kCameraSpeed * dt;
@@ -288,12 +340,26 @@ void Engine::run()
                 }
             }
 
+#if ENGINE_BUILD_CHECKS
+            if (checkActive) {
+                checkHarness->beforeFrame();
+            }
+#endif
             {
                 ZoneScopedN("DrawFrame");
                 renderer->drawFrame();
             }
             ++renderedFrames;
-            if (maxFrames > 0 && renderedFrames >= maxFrames) {
+#if ENGINE_BUILD_CHECKS
+            if (checkActive) {
+                checkHarness->afterFrame();
+                if (checkHarness->shouldQuit()) {
+                    quit = true;
+                    exitCode = checkHarness->exitCode();
+                }
+            }
+#endif
+            if (!quit && maxFrames > 0 && renderedFrames >= maxFrames) {
                 logInfo(std::format("Reached ENGINE_MAX_FRAMES={}; exiting cleanly", maxFrames), "Engine");
                 quit = true;
             }
@@ -303,7 +369,7 @@ void Engine::run()
         }
 
         // unfocused windows often lose vsync pacing and burn CPU/GPU
-        if (!windowFocused && !minimized && !quit) {
+        if (!windowFocused && !minimized && !quit && !automatedRun) {
             ZoneScopedN("UnfocusedFramePacing");
             const auto frameEndTime = std::chrono::high_resolution_clock::now();
             const double elapsedMs = std::chrono::duration<double, std::milli>(frameEndTime - currentTime).count();
@@ -316,6 +382,7 @@ void Engine::run()
         FrameMark;
     }
     deviceRef.waitIdle();
+    return exitCode;
 }
 
 void Engine::recreateSwapchain()
@@ -331,6 +398,55 @@ void Engine::recreateSwapchain()
     }
 }
 
+bool Engine::loadModelAsset(const std::filesystem::path& assetPath, glm::vec3 position)
+{
+    ZoneScopedN("Engine::loadModelAsset");
+    const std::string name = assetPath.filename().string();
+    // same file already on the GPU: a new entity shares its geometry, materials and textures
+    if (const std::optional<std::filesystem::path> modelFile = AssetsLoader::resolveModelPath(assetPath)) {
+        if (const std::optional<ModelId> model = assetBuffers->findModel(modelFile->string())) {
+            device->vkdevice.waitIdle();
+            assetBuffers->instantiateModel(*model, Transform{.position = position});
+            frameData->rebuildNodeInstanceLayout();
+            frameData->ensureInstanceCapacity(scene->objectStorage.size());
+            return true;
+        }
+    }
+    device->vkdevice.waitIdle();
+    std::optional<EntityId> id;
+    try {
+        id = assetsLoader->loadModel(assetPath.string(), position);
+    } catch (const std::exception& error) {
+        logError(std::format("Load model {} failed: {}", name, error.what()), "Engine");
+    }
+    // uploads the new model, or discards what a failed load left in the scratch
+    assetBuffers->flushGpuAssets();
+    if (!id) {
+        return false;
+    }
+    frameData->rebuildNodeInstanceLayout();
+    frameData->ensureInstanceCapacity(scene->objectStorage.size());
+    return true;
+}
+
+void Engine::unloadAllModels()
+{
+    ZoneScopedN("Engine::unloadAllModels");
+    ObjectStorage& storage = scene->objectStorage;
+    if (storage.empty()) {
+        return;
+    }
+    device->vkdevice.waitIdle();
+    while (!storage.empty()) {
+        const EntityId lastId = static_cast<EntityId>(storage.size() - 1);
+        textureManager->release(assetBuffers->eraseEntity(lastId));
+    }
+    frameData->rebuildNodeInstanceLayout();
+#if ENGINE_USE_MIMALLOC
+    mi_collect(true);
+#endif
+}
+
 void Engine::loadModelFromUi(const std::filesystem::path& assetPath, glm::vec3 position)
 {
     ZoneScopedN("Engine::loadModelFromUi");
@@ -343,35 +459,12 @@ void Engine::loadModelFromUi(const std::filesystem::path& assetPath, glm::vec3 p
     }
 #endif
     const auto start = std::chrono::steady_clock::now();
-    // same file already on the GPU: a new entity shares its geometry, materials and textures
-    if (const std::optional<std::filesystem::path> modelFile = AssetsLoader::resolveModelPath(assetPath)) {
-        if (const std::optional<ModelId> model = assetBuffers->findModel(modelFile->string())) {
-            device->vkdevice.waitIdle();
-            assetBuffers->instantiateModel(*model, Transform{.position = position});
-            frameData->rebuildNodeInstanceLayout();
-            frameData->ensureInstanceCapacity(scene->objectStorage.size());
-            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-            ui->setLoadStatus(std::format("Instanced {} in {:.3f} s (shared)", name, seconds), false);
-            return;
-        }
-    }
-    device->vkdevice.waitIdle();
-    std::optional<EntityId> id;
-    try {
-        id = assetsLoader->loadModel(assetPath.string(), position);
-    } catch (const std::exception& error) {
-        // UI boundary: a broken model must not take the engine down
-        logError(std::format("Load model {} failed: {}", name, error.what()), "Engine");
-    }
-    // uploads the new model, or discards what a failed load left in the scratch
-    assetBuffers->flushGpuAssets();
-    if (!id) {
+    const bool loaded = loadModelAsset(assetPath, position);
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (!loaded) {
         ui->setLoadStatus(std::format("Failed to load {}", name), true);
         return;
     }
-    frameData->rebuildNodeInstanceLayout();
-    frameData->ensureInstanceCapacity(scene->objectStorage.size());
-    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     ui->setLoadStatus(std::format("Loaded {} in {:.2f} s", name, seconds), false);
 }
 
@@ -404,6 +497,11 @@ void Engine::cleanup()
     if (device && *device->vkdevice) {
         device->vkdevice.waitIdle();
     }
+
+#if ENGINE_BUILD_CHECKS
+    // release check readback buffers before VmaAllocator / Device teardown
+    checkHarness.reset();
+#endif
 
     if (tracyContext) {
         tracyContext->shutdown();
