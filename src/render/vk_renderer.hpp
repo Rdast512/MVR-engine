@@ -7,6 +7,7 @@
 #include "core/vk_swapchain.hpp"
 #include "scene/vk_camera.hpp"
 #include "scene/vk_scene.hpp"
+#include "vk_culling.hpp"
 #include "vk_dgc.hpp"
 #include "vk_hiz.hpp"
 #include "vk_shader_objects.hpp"
@@ -34,6 +35,8 @@ public:
     [[nodiscard]] vk::Format getDepthFormat() const noexcept { return depthFormat; }
     [[nodiscard]] uint32_t getLastSwapchainImageIndex() const noexcept { return lastSwapchainImageIndex; }
     [[nodiscard]] const HiZPyramid& getHiZPyramid() const noexcept { return hizPyramid; }
+    [[nodiscard]] CullingSettings& cullingSettings() noexcept { return gpuCulling.settings; }
+    [[nodiscard]] const CullingStats& cullingStats() const noexcept { return gpuCulling.stats(); }
     // one-shot copy of the next frame's resolved swapchain image into dstBuffer before present
     void requestSwapchainCopy(vk::Buffer dstBuffer) noexcept { pendingSwapchainCopyBuffer = dstBuffer; }
     // live bitmask of DebugViewFeature::* subsystems currently active
@@ -82,6 +85,7 @@ private:
     Camera& camera;
     DeviceGeneratedCommands dgc;
     HiZPyramid hizPyramid;
+    GpuCulling gpuCulling;
     VkTracyContext* tracyContext = nullptr;
     // unused when imgui is compiled out
     [[maybe_unused]] bool imguiEnabled = false;

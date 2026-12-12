@@ -7,6 +7,7 @@
 #include "../core/vk_device.hpp"
 #include "../core/vk_swapchain.hpp"
 #include "../render/debug_view.hpp"
+#include "../render/vk_culling.hpp"
 #include "../scene/vk_scene.hpp"
 
 #include <SDL3/SDL.h>
@@ -54,7 +55,8 @@ public:
 
     void onSwapchainRecreated();
     [[nodiscard]] PendingAction drawFrame(const FrameStats& stats, DebugViewSettings& debugView,
-                                          uint32_t availableDebugFeatures);
+                                          uint32_t availableDebugFeatures, CullingSettings& cullingSettings,
+                                          const CullingStats& cullingStats);
     void setLoadStatus(std::string message, bool isError);
     void scanFolder();
 
@@ -66,6 +68,7 @@ private:
     void drawLoadedModelsPanel();
     void drawAssetsPanel() const;
     void drawDebugViewPanel(DebugViewSettings& debugView, uint32_t availableDebugFeatures);
+    void drawCullingPanel(CullingSettings& cullingSettings, const CullingStats& cullingStats) const;
 
     bool enabled = (ENGINE_ENABLE_IMGUI != 0);
     bool uiOpen = false;

@@ -146,8 +146,8 @@ void Engine::initialize()
                                                   scene->materialStore, scene->lightStore, scene->objectStorage);
     assetBuffers->init();
 
-    frameData = std::make_unique<FrameData>(*device, *allocator, *assetBuffers, scene->objectStorage,
-                                            scene->geometryStore, scene->lightStore, *camera);
+    frameData = std::make_unique<FrameData>(*device, *allocator, *assetBuffers, scene->objectStorage, scene->lightStore,
+                                            *camera);
     frameData->init();
 
     tracyContext = std::make_unique<VkTracyContext>();
@@ -301,8 +301,9 @@ int Engine::run()
 
         // skip ImGui overlay during automated checks so HUD pixels never contaminate readback captures
         if (ui->isEnabled() && !checkActive) {
-            const EngineUi::PendingAction action = ui->drawFrame({.fps = fps, .frameMs = frameMs}, renderer->debugView,
-                                                                 renderer->availableDebugFeatures());
+            const EngineUi::PendingAction action =
+                ui->drawFrame({.fps = fps, .frameMs = frameMs}, renderer->debugView, renderer->availableDebugFeatures(),
+                              renderer->cullingSettings(), renderer->cullingStats());
             if (action.unload) {
                 unloadModel(*action.unload);
             }

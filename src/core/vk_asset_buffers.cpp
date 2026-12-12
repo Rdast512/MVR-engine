@@ -184,7 +184,7 @@ void AssetBuffers::rebuildModelTable()
             .attributeMask = modelAllocations[id].extraAttributeMask,
             .nodeCount = modelAllocations[id].nodes.count,
             .meshletGroupCount = modelAllocations[id].gpu[std::to_underlying(AssetBuffer::MeshletGroups)].count,
-            .pad0 = 0,
+            .firstPrimitive = modelAllocations[id].primitives.first,
         };
         const std::array<std::pair<vk::DeviceAddress, uint32_t>, 6> streams{{
             {model.normals, GpuModelAttribute::Normals},

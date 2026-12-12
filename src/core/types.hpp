@@ -139,6 +139,42 @@ struct GpuNodeInstance
 static_assert(sizeof(GpuNodeInstance) == 160);
 static_assert(offsetof(GpuNodeInstance, entityIndex) == 144);
 
+// static link row written on scene load/unload; scene_update.slang expands this into GpuNodeInstance on GPU
+struct GpuNodeInstanceLink
+{
+    uint32_t entityIndex = 0;
+    uint32_t modelIndex = 0;
+    uint32_t nodeIndex = 0; // model-relative
+    uint32_t pad0 = 0;
+};
+static_assert(sizeof(GpuNodeInstanceLink) == 16);
+
+// one visible meshlet emitted by GPU culling (8 B); read by mesh raster / visbuffer resolve
+struct GpuVisibleMeshlet
+{
+    uint32_t nodeInstanceIndex = 0;
+    uint32_t meshletRow = 0; // model-relative index into GpuModel::meshlets / meshletBounds
+};
+static_assert(sizeof(GpuVisibleMeshlet) == 8);
+
+// one cluster group work item emitted by cull_instances for cull_groups (8 B)
+struct GpuGroupWork
+{
+    uint32_t nodeInstanceIndex = 0;
+    uint32_t groupRow = 0; // model-relative index into GpuModel::meshletGroups
+};
+static_assert(sizeof(GpuGroupWork) == 8);
+
+// one Phase 1 Hi-Z rejected cluster group with per-cluster bitmask (<= 32 bits, 16 B)
+struct GpuGroupReject
+{
+    uint32_t nodeInstanceIndex = 0;
+    uint32_t groupRow = 0;
+    uint32_t clusterMask = 0; // bit i = 1 iff cluster i was occluded in Phase 1
+    uint32_t pad0 = 0;
+};
+static_assert(sizeof(GpuGroupReject) == 16);
+
 // one draw: a meshlet batch of one primitive placed by one node instance; written by DGC fill, later by culling
 struct GpuDrawRecord
 {
@@ -289,7 +325,7 @@ struct GpuModel
     uint32_t attributeMask = 0;
     uint32_t nodeCount = 0;
     uint32_t meshletGroupCount = 0;
-    uint32_t pad0 = 0;
+    uint32_t firstPrimitive = 0; // absolute first row in GpuFrameRoot::primitives
 };
 static_assert(sizeof(GpuModel) == 120);
 static_assert(offsetof(GpuModel, meshletBounds) == 32);
@@ -332,6 +368,8 @@ struct GpuFrameRoot
     vk::DeviceAddress nodeInstances = 0;
     // GpuDrawRecord[drawRecordCount] of this frame slot; MeshPushData::drawIndex indexes it
     vk::DeviceAddress drawRecords = 0;
+    // GpuVisibleMeshlet[] written by GPU culling (0 when culling is inactive)
+    vk::DeviceAddress visibleMeshlets = 0;
     uint32_t lightCount = 0;
     uint32_t instanceCount = 0;
     uint32_t primitiveCount = 0;
@@ -340,6 +378,7 @@ struct GpuFrameRoot
     uint32_t pad0 = 0;
     GpuDebugView debugView{};
 };
-static_assert(sizeof(GpuFrameRoot) == 120);
-static_assert(offsetof(GpuFrameRoot, lightCount) == 80);
-static_assert(offsetof(GpuFrameRoot, debugView) == 104);
+static_assert(sizeof(GpuFrameRoot) == 128);
+static_assert(offsetof(GpuFrameRoot, visibleMeshlets) == 80);
+static_assert(offsetof(GpuFrameRoot, lightCount) == 88);
+static_assert(offsetof(GpuFrameRoot, debugView) == 112);

@@ -65,6 +65,21 @@ void ShaderObjects::createMeshShaders()
         .fragmentEntry = "fragDebugMain",
         .debugName = "MeshDebug",
     });
+
+    culledMeshShaders[std::to_underlying(RasterVariant::Lit)] = createMeshShaderPair({
+        .meshFile = "mesh_culled.spv",
+        .fragmentFile = "mesh_culled.spv",
+        .meshEntry = "meshCulledMain",
+        .fragmentEntry = "fragCulledMain",
+        .debugName = "MeshCulledRaster",
+    });
+    culledMeshShaders[std::to_underlying(RasterVariant::GeometryDebug)] = createMeshShaderPair({
+        .meshFile = "mesh_culled.spv",
+        .fragmentFile = "mesh_culled.spv",
+        .meshEntry = "meshDebugCulledMain",
+        .fragmentEntry = "fragDebugCulledMain",
+        .debugName = "MeshCulledDebug",
+    });
 }
 
 ShaderObjects::MeshShaderPair ShaderObjects::createMeshShaderPair(const MeshShaderSource& source) const
@@ -110,7 +125,16 @@ ShaderObjects::MeshShaderPair ShaderObjects::createMeshShaderPair(const MeshShad
 
 void ShaderObjects::bindMeshState(const vk::raii::CommandBuffer& cmd, RasterVariant variant) const
 {
-    const MeshShaderPair& shaderPair = pair(variant);
+    bindMeshPairState(cmd, pair(variant));
+}
+
+void ShaderObjects::bindCulledMeshState(const vk::raii::CommandBuffer& cmd, RasterVariant variant) const
+{
+    bindMeshPairState(cmd, culledPair(variant));
+}
+
+void ShaderObjects::bindMeshPairState(const vk::raii::CommandBuffer& cmd, const MeshShaderPair& shaderPair) const
+{
     // with meshShader/taskShader enabled every supported graphics stage must be bound explicitly
     constexpr std::array stages = {
         vk::ShaderStageFlagBits::eVertex,

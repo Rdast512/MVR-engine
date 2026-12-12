@@ -75,7 +75,7 @@ struct GpuModel
     uint attributeMask;
     uint nodeCount;
     uint meshletGroupCount;
-    uint pad0;
+    uint firstPrimitive;
 };
 
 static const uint kNodeFlagFlipWinding = 1u;
@@ -155,6 +155,34 @@ struct GpuNodeInstance
     uint modelIndex;
     uint nodeIndex;
     uint flags;
+};
+
+struct GpuNodeInstanceLink
+{
+    uint entityIndex;
+    uint modelIndex;
+    uint nodeIndex;
+    uint pad0;
+};
+
+struct GpuVisibleMeshlet
+{
+    uint nodeInstanceIndex;
+    uint meshletRow; // model-relative index into GpuModel.meshlets / meshletBounds
+};
+
+struct GpuGroupWork
+{
+    uint nodeInstanceIndex;
+    uint groupRow; // model-relative index into GpuModel.meshletGroups
+};
+
+struct GpuGroupReject
+{
+    uint nodeInstanceIndex;
+    uint groupRow;
+    uint clusterMask;
+    uint pad0;
 };
 
 struct GpuDrawRecord
@@ -360,12 +388,21 @@ struct GpuMaterialExtension
     uint2 pad0;
 };
 
-// MeshPushData: 24 B, matches src/render/push_data.hpp
+// MeshPushData: 16 B, matches src/render/push_data.hpp
 struct MeshPushData
 {
     uint64_t frameRoot;
     uint drawIndex;    // row of GpuFrameRoot.drawRecords
     uint meshletCount; // groups in this batch
+};
+
+// MeshCulledPushData: 24 B, matches src/render/push_data.hpp
+struct MeshCulledPushData
+{
+    uint64_t frameRoot;
+    uint64_t dispatchArgs;
+    uint phase; // 0 = phase 1, 1 = phase 2
+    uint pad0;
 };
 
 struct MeshVertexOut
@@ -391,8 +428,9 @@ struct GpuFrameRoot
     uint64_t pbrExtensions; // sparse GpuMaterialExtension[], indexed by GpuMaterial.extensionIndex
     uint64_t lights;        // GpuLight[lightCount]
     uint64_t tlas;
-    uint64_t nodeInstances; // GpuNodeInstance[nodeInstanceCount]
-    uint64_t drawRecords;   // GpuDrawRecord[drawRecordCount]
+    uint64_t nodeInstances;   // GpuNodeInstance[nodeInstanceCount]
+    uint64_t drawRecords;     // GpuDrawRecord[drawRecordCount]
+    uint64_t visibleMeshlets; // GpuVisibleMeshlet[] written by GPU culling
     uint lightCount;
     uint instanceCount;
     uint primitiveCount;

@@ -24,9 +24,7 @@ namespace
     // the swapchain is *_SRGB, so ImGui's sRGB-authored colors must be stored linear
     [[nodiscard]] ImVec4 srgbToLinear(const ImVec4& color)
     {
-        const auto channel = [](float c) {
-            return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
-        };
+        const auto channel = [](float c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); };
         return {channel(color.x), channel(color.y), channel(color.z), color.w};
     }
 
@@ -43,8 +41,8 @@ namespace
     {
         ImGui::TableNextRow();
         ImGui::TableNextColumn();
-        ImGui::TreeNodeEx(label, ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen |
-                                     ImGuiTreeNodeFlags_SpanFullWidth);
+        ImGui::TreeNodeEx(
+            label, ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanFullWidth);
         ImGui::TableNextColumn();
         ImGui::TextUnformatted(std::format(fmt, std::forward<Args>(args)...).c_str());
         ImGui::TableNextColumn();
@@ -67,18 +65,24 @@ namespace
     [[nodiscard]] const char* alphaModeName(uint32_t flags)
     {
         switch (flags & GpuMaterialFlag::AlphaModeMask) {
-        case GpuMaterialFlag::AlphaMask:  return "mask";
-        case GpuMaterialFlag::AlphaBlend: return "blend";
-        default:                          return "opaque";
+        case GpuMaterialFlag::AlphaMask:
+            return "mask";
+        case GpuMaterialFlag::AlphaBlend:
+            return "blend";
+        default:
+            return "opaque";
         }
     }
 
     [[nodiscard]] const char* lightTypeName(uint32_t type)
     {
         switch (type) {
-        case 0:  return "Directional";
-        case 2:  return "Spot";
-        default: return "Point";
+        case 0:
+            return "Directional";
+        case 2:
+            return "Spot";
+        default:
+            return "Point";
         }
     }
 
@@ -88,12 +92,24 @@ namespace
         const GpuMaterial& m = info.material;
         const MaterialPbrExtension& e = info.extension;
         std::vector<uint32_t> heapIndices{
-            m.baseColorTex,         m.metalRoughTex,          m.normalTex,
-            m.occlusionTex,         m.emissiveTex,            e.specular.tex,
-            e.specularColor.tex,    e.clearcoat.tex,          e.clearcoatRoughness.tex,
-            e.clearcoatNormal.tex,  e.sheenColor.tex,         e.sheenRoughness.tex,
-            e.transmission.tex,     e.thickness.tex,          e.iridescence.tex,
-            e.iridescenceThickness.tex, e.anisotropy.tex,     e.diffuseTransmission.tex,
+            m.baseColorTex,
+            m.metalRoughTex,
+            m.normalTex,
+            m.occlusionTex,
+            m.emissiveTex,
+            e.specular.tex,
+            e.specularColor.tex,
+            e.clearcoat.tex,
+            e.clearcoatRoughness.tex,
+            e.clearcoatNormal.tex,
+            e.sheenColor.tex,
+            e.sheenRoughness.tex,
+            e.transmission.tex,
+            e.thickness.tex,
+            e.iridescence.tex,
+            e.iridescenceThickness.tex,
+            e.anisotropy.tex,
+            e.diffuseTransmission.tex,
             e.diffuseTransmissionColor.tex,
         };
         std::erase(heapIndices, kNoneIndex);
@@ -119,8 +135,8 @@ namespace
             propertyRow("Dispersion", "{:.3f}", e.dispersion);
         }
         if (has(MaterialExtFlag::Specular)) {
-            propertyRow("Specular", "{:.2f}, color ({:.2f}, {:.2f}, {:.2f})", e.specularFactor,
-                        e.specularColorFactor.r, e.specularColorFactor.g, e.specularColorFactor.b);
+            propertyRow("Specular", "{:.2f}, color ({:.2f}, {:.2f}, {:.2f})", e.specularFactor, e.specularColorFactor.r,
+                        e.specularColorFactor.g, e.specularColorFactor.b);
             textureRow(textures, "Specular map", e.specular.tex);
             textureRow(textures, "Specular color map", e.specularColor.tex);
         }
@@ -251,8 +267,7 @@ void EngineUi::createDescriptorPool()
     const auto& vkDevice = device.vkdevice;
     const uint32_t imguiSampledImageMin =
         std::max<uint32_t>(IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE, kPoolCount);
-    const uint32_t imguiSamplerMin =
-        std::max<uint32_t>(IMGUI_IMPL_VULKAN_MINIMUM_SAMPLER_POOL_SIZE, kPoolCount);
+    const uint32_t imguiSamplerMin = std::max<uint32_t>(IMGUI_IMPL_VULKAN_MINIMUM_SAMPLER_POOL_SIZE, kPoolCount);
     const std::array poolSizes{
         vk::DescriptorPoolSize{.type = vk::DescriptorType::eSampler, .descriptorCount = imguiSamplerMin},
         vk::DescriptorPoolSize{.type = vk::DescriptorType::eSampledImage, .descriptorCount = imguiSampledImageMin},
@@ -342,7 +357,9 @@ void EngineUi::setLoadStatus(std::string message, bool isError)
 
 EngineUi::PendingAction EngineUi::drawFrame([[maybe_unused]] const FrameStats& stats,
                                             [[maybe_unused]] DebugViewSettings& debugView,
-                                            [[maybe_unused]] uint32_t availableDebugFeatures)
+                                            [[maybe_unused]] uint32_t availableDebugFeatures,
+                                            [[maybe_unused]] CullingSettings& cullingSettings,
+                                            [[maybe_unused]] const CullingStats& cullingStats)
 {
     PendingAction action{};
 #if ENGINE_ENABLE_IMGUI
@@ -368,6 +385,7 @@ EngineUi::PendingAction EngineUi::drawFrame([[maybe_unused]] const FrameStats& s
             drawLoadedModelsPanel();
             drawAssetsPanel();
             drawDebugViewPanel(debugView, availableDebugFeatures);
+            drawCullingPanel(cullingSettings, cullingStats);
         }
         ImGui::End();
     }
@@ -390,8 +408,8 @@ void EngineUi::drawStatsOverlay([[maybe_unused]] const FrameStats& stats,
     constexpr float kMargin = 10.0f;
     constexpr float kBackgroundAlpha = 0.35f;
     constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
-                                        ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoNav |
-                                        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing;
+        ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings |
+        ImGuiWindowFlags_NoFocusOnAppearing;
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     // pivot (1, 0): anchored by its top-right corner
     ImGui::SetNextWindowPos({viewport->WorkPos.x + viewport->WorkSize.x - kMargin, viewport->WorkPos.y + kMargin},
@@ -626,6 +644,41 @@ void EngineUi::drawDebugViewPanel([[maybe_unused]] DebugViewSettings& settings,
 #endif
 }
 
+void EngineUi::drawCullingPanel([[maybe_unused]] CullingSettings& cullingSettings,
+                                [[maybe_unused]] const CullingStats& cullingStats) const
+{
+#if ENGINE_ENABLE_IMGUI
+    if (!ImGui::CollapsingHeader("Culling")) {
+        return;
+    }
+
+    ImGui::Checkbox("Freeze culling", &cullingSettings.freezeCulling);
+    ImGui::SetItemTooltip("Freezes culling frustum/camera and pauses Hi-Z rebuilds so you can fly around and inspect");
+
+    ImGui::Checkbox("Frustum", &cullingSettings.enableFrustum);
+    ImGui::SameLine();
+    ImGui::Checkbox("Occlusion (Hi-Z)", &cullingSettings.enableOcclusion);
+    ImGui::Checkbox("Normal cone", &cullingSettings.enableNormalCone);
+    ImGui::SameLine();
+    ImGui::Checkbox("Sub-pixel", &cullingSettings.enableSubPixel);
+
+    ImGui::Separator();
+    ImGui::Text("Hi-Z history: %s (%s)", cullingStats.historyValid ? "Valid" : "Invalidated",
+                cullingStats.invalidationReason.c_str());
+
+    const GpuCullCounters& c = cullingStats.counters;
+    ImGui::Text("Visible meshlets: %u  (P1: %u, P2: %u)", c.totalVisible, c.phase1Visible, c.phase2Visible);
+    ImGui::Text("Groups: P1 %u, P2 rejects %u, culled %u", c.phase1Groups, c.phase2GroupRejects, c.culledGroups);
+    ImGui::Text("Culled instances: %u  (P2 candidates: %u)", c.culledInstances, c.phase2Instances);
+    ImGui::Text("Culled clusters: frustum %u | cone %u | subpx %u | Hi-Z %u", c.culledClustersFrustum,
+                c.culledClustersCone, c.culledClustersSubPixel, c.culledClustersHiZ);
+    if (c.overflowCount > 0u) {
+        constexpr ImVec4 kErrorColor{1.0f, 0.4f, 0.4f, 1.0f};
+        ImGui::TextColored(kErrorColor, "Work buffer overflows: %u", c.overflowCount);
+    }
+#endif
+}
+
 void EngineUi::drawAssetsPanel() const
 {
 #if ENGINE_ENABLE_IMGUI
@@ -707,8 +760,8 @@ void EngineUi::drawAssetsPanel() const
                                   formatSize(rowBytes).c_str(), formatSize(textureBytes).c_str());
 
             if (isOpen) {
-                propertyRow("Base color", "({:.2f}, {:.2f}, {:.2f}, {:.2f})", m.baseColorFactor.r,
-                            m.baseColorFactor.g, m.baseColorFactor.b, m.baseColorFactor.a);
+                propertyRow("Base color", "({:.2f}, {:.2f}, {:.2f}, {:.2f})", m.baseColorFactor.r, m.baseColorFactor.g,
+                            m.baseColorFactor.b, m.baseColorFactor.a);
                 if ((m.flags & GpuMaterialFlag::SpecularGlossiness) != 0) {
                     propertyRow("Specular / glossiness", "({:.2f}, {:.2f}, {:.2f}) / {:.2f}", m.specularFactor.r,
                                 m.specularFactor.g, m.specularFactor.b, m.glossinessFactor);
@@ -818,16 +871,16 @@ void EngineUi::scanFolder()
         return;
     }
 
-    auto folderContainsModel = [&errorCode](const std::filesystem::path& folder) -> bool {
+    auto folderContainsModel = [&errorCode](const std::filesystem::path& folder) -> bool
+    {
         for (const auto& file : std::filesystem::directory_iterator(
                  folder, std::filesystem::directory_options::skip_permission_denied, errorCode)) {
             if (errorCode || !file.is_regular_file(errorCode)) {
                 continue;
             }
             std::string extension = file.path().extension().string();
-            std::ranges::transform(extension, extension.begin(), [](unsigned char character) -> char {
-                return static_cast<char>(std::tolower(character));
-            });
+            std::ranges::transform(extension, extension.begin(), [](unsigned char character) -> char
+                                   { return static_cast<char>(std::tolower(character)); });
             // same formats AssetsLoader::loadModel picks from a folder
             if (extension == ".gltf" || extension == ".glb") {
                 return true;

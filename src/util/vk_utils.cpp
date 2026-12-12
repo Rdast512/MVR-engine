@@ -1,8 +1,8 @@
 #include "vk_utils.hpp"
 
+#include "../static_headers/logger.hpp"
 #include "debug.hpp"
 #include "vk_tracy.hpp"
-#include "../static_headers/logger.hpp"
 
 #include <array>
 #include <atomic>
@@ -12,18 +12,13 @@
 #include <string>
 #include <utility>
 
-void transitionImageLayout(
-    vk::raii::CommandBuffer* commandBuffer,
-    vk::Image image,
-    vk::ImageLayout oldLayout,
-    vk::ImageLayout newLayout,
-    const vk::ImageSubresourceRange& subresourceRange,
-    uint32_t srcQueueFamily,
-    uint32_t dstQueueFamily,
-    std::optional<vk::PipelineStageFlags2> srcStageMaskOverride,
-    std::optional<vk::PipelineStageFlags2> dstStageMaskOverride,
-    std::optional<vk::AccessFlags2> srcAccessMaskOverride,
-    std::optional<vk::AccessFlags2> dstAccessMaskOverride)
+void transitionImageLayout(vk::raii::CommandBuffer* commandBuffer, vk::Image image, vk::ImageLayout oldLayout,
+                           vk::ImageLayout newLayout, const vk::ImageSubresourceRange& subresourceRange,
+                           uint32_t srcQueueFamily, uint32_t dstQueueFamily,
+                           std::optional<vk::PipelineStageFlags2> srcStageMaskOverride,
+                           std::optional<vk::PipelineStageFlags2> dstStageMaskOverride,
+                           std::optional<vk::AccessFlags2> srcAccessMaskOverride,
+                           std::optional<vk::AccessFlags2> dstAccessMaskOverride)
 {
     ZoneScopedN("transitionImageLayout");
     vk::ImageMemoryBarrier2 barrier{.srcQueueFamilyIndex = srcQueueFamily,
@@ -265,8 +260,9 @@ GpuBuffer createGpuBuffer(vk::DeviceSize capacityBytes, BufferMemoryMode memoryM
         return target;
     }
 
-    const vk::BufferUsageFlags2 usage = vk::BufferUsageFlagBits2::eTransferSrc | vk::BufferUsageFlagBits2::eTransferDst |
-        vk::BufferUsageFlagBits2::eStorageBuffer | vk::BufferUsageFlagBits2::eShaderDeviceAddress | extraUsage;
+    const vk::BufferUsageFlags2 usage = vk::BufferUsageFlagBits2::eTransferSrc |
+        vk::BufferUsageFlagBits2::eTransferDst | vk::BufferUsageFlagBits2::eStorageBuffer |
+        vk::BufferUsageFlagBits2::eShaderDeviceAddress | extraUsage;
     const bool isRebar = memoryMode == BufferMemoryMode::Rebar;
     const vk::MemoryPropertyFlags properties = isRebar
         ? (vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible |
@@ -428,7 +424,8 @@ void destroyCounterReadback(VmaAllocator allocator, CounterReadback& target)
 
 void recordCounterReset(const vk::raii::CommandBuffer& cmd, const CounterReadback& target)
 {
-    cmd.fillBuffer(*target.counters, 0, target.size, 0);
+    cmd.fillMemoryKHR(vk::DeviceAddressRangeKHR{.address = target.address, .size = target.size},
+                      vk::AddressCommandFlagBitsKHR::eStorageBufferUsage, 0u);
     const vk::BufferMemoryBarrier2 resetBarrier{
         .srcStageMask = vk::PipelineStageFlagBits2::eClear,
         .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
@@ -519,8 +516,7 @@ void destroyVmaBuffer(VmaAllocator allocator, vk::raii::Buffer& buffer, VmaAlloc
     allocation = nullptr;
 }
 
-void destroyVmaImage(VmaAllocator allocator, vk::raii::Image& image, VmaAllocation& allocation,
-                     const char* tracyName)
+void destroyVmaImage(VmaAllocator allocator, vk::raii::Image& image, VmaAllocation& allocation, const char* tracyName)
 {
     if (allocation == nullptr) {
         return;

@@ -20,6 +20,7 @@ public:
     // binds the variant's shaders and every state a monolithic pipeline would bake; viewport/scissor stay with the
     // caller. state is identical across variants
     void bindMeshState(const vk::raii::CommandBuffer& cmd, RasterVariant variant) const;
+    void bindCulledMeshState(const vk::raii::CommandBuffer& cmd, RasterVariant variant) const;
 
     const vk::raii::Device& device;
     vk::SampleCountFlagBits msaaSamples;
@@ -53,13 +54,20 @@ public:
 
     // indexed by RasterVariant
     std::array<MeshShaderPair, kRasterVariantCount> meshShaders;
+    std::array<MeshShaderPair, kRasterVariantCount> culledMeshShaders;
 
     [[nodiscard]] const MeshShaderPair& pair(RasterVariant variant) const
     {
         return meshShaders[std::to_underlying(variant)];
     }
 
+    [[nodiscard]] const MeshShaderPair& culledPair(RasterVariant variant) const
+    {
+        return culledMeshShaders[std::to_underlying(variant)];
+    }
+
 private:
+    void bindMeshPairState(const vk::raii::CommandBuffer& cmd, const MeshShaderPair& shaderPair) const;
     struct MeshShaderSource
     {
         // files under ENGINE_SHADER_DIR/passes; both stages may share one module

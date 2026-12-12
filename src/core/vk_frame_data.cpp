@@ -9,24 +9,33 @@ namespace
 {
     constexpr const char* kInstanceUboTracyName = "GPU/InstanceUBO";
     constexpr const char* kNodeInstanceTracyName = "GPU/NodeInstances";
+    constexpr const char* kNodeInstanceLinksTracyName = "GPU/NodeInstanceLinks";
     constexpr const char* kDrawRecordTracyName = "GPU/DrawRecords";
 } // namespace
 
 FrameData::FrameData(const Device& device, const VkAllocator& allocator, const AssetBuffers& assetBuffers,
-                     ObjectStorage& objectStorage, const GeometryStore& geometryStore, const LightStore& lightStore,
-                     const Camera& camera) :
+                     ObjectStorage& objectStorage, const LightStore& lightStore, const Camera& camera) :
     device(device), allocator(allocator), assetBuffers(assetBuffers), objectStorage(objectStorage),
-    geometryStore(geometryStore), lightStore(lightStore), camera(camera)
+    lightStore(lightStore), camera(camera)
 {
 }
 
 FrameData::~FrameData()
 {
     destroyInstanceUboBuffers();
+    destroyNodeInstanceBuffers();
+    destroyHostBuffer(allocator.allocator, nodeInstanceLinks, kNodeInstanceLinksTracyName);
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
         destroyHostBuffer(allocator.allocator, frameRoots[i], nullptr);
-        destroyHostBuffer(allocator.allocator, nodeInstanceBuffers[i], kNodeInstanceTracyName);
         destroyHostBuffer(allocator.allocator, drawRecordBuffers[i], kDrawRecordTracyName);
+    }
+}
+
+void FrameData::destroyNodeInstanceBuffers()
+{
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+        destroyVmaBuffer(allocator.allocator, nodeInstanceBuffers[i], nodeInstanceMemories[i], kNodeInstanceTracyName);
+        nodeInstanceAddresses[i] = 0;
     }
 }
 
@@ -83,17 +92,45 @@ void FrameData::rebuildNodeInstanceLayout()
         }
     }
     nodeInstanceCount = rows;
-    if (rows <= nodeInstanceCapacity && nodeInstanceBuffers[0].memory != nullptr) {
-        return;
+    ++layoutVersion;
+    if (rows > nodeInstanceCapacity || nodeInstanceMemories[0] == nullptr || nodeInstanceLinks.memory == nullptr) {
+        // callers hold the GPU idle, so every frame slot can be replaced
+        nodeInstanceCapacity = std::max({rows, nodeInstanceCapacity * 2, 1u});
+        logInfo(std::format("node instances: {} rows, capacity {}", rows, nodeInstanceCapacity), "FrameData");
+        destroyNodeInstanceBuffers();
+        destroyHostBuffer(allocator.allocator, nodeInstanceLinks, kNodeInstanceLinksTracyName);
+
+        nodeInstanceLinks = createHostBuffer(
+            sizeof(GpuNodeInstanceLink) * static_cast<vk::DeviceSize>(nodeInstanceCapacity), allocator.allocator,
+            device.vkdevice, device.queueFamilyIndices, "NodeInstanceLinks", kNodeInstanceLinksTracyName);
+
+        const vk::DeviceSize bufferSize = sizeof(GpuNodeInstance) * static_cast<vk::DeviceSize>(nodeInstanceCapacity);
+        for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+            createBuffer(
+                bufferSize, vk::BufferUsageFlagBits2::eStorageBuffer | vk::BufferUsageFlagBits2::eShaderDeviceAddress,
+                vk::MemoryPropertyFlagBits::eDeviceLocal, nodeInstanceBuffers[i], nodeInstanceMemories[i],
+                allocator.allocator, device.vkdevice, device.queueFamilyIndices, std::format("NodeInstances_{}", i));
+            nodeInstanceAddresses[i] = device.vkdevice.getBufferAddress({.buffer = *nodeInstanceBuffers[i]});
+        }
     }
-    // callers hold the GPU idle, so every frame slot can be replaced
-    nodeInstanceCapacity = std::max({rows, nodeInstanceCapacity * 2, 1u});
-    logInfo(std::format("node instances: {} rows, capacity {}", rows, nodeInstanceCapacity), "FrameData");
-    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
-        destroyHostBuffer(allocator.allocator, nodeInstanceBuffers[i], kNodeInstanceTracyName);
-        nodeInstanceBuffers[i] = createHostBuffer(
-            sizeof(GpuNodeInstance) * static_cast<vk::DeviceSize>(nodeInstanceCapacity), allocator.allocator,
-            device.vkdevice, device.queueFamilyIndices, std::format("NodeInstances_{}", i), kNodeInstanceTracyName);
+
+    // rewrite the static entity->node link table once on scene changes; GPU scene_update computes transforms each frame
+    auto* links = static_cast<GpuNodeInstanceLink*>(nodeInstanceLinks.mapped);
+    for (EntityId id = 0; id < objectStorage.size(); ++id) {
+        const ModelId modelId = objectStorage.modelIds[id];
+        if (modelId == kInvalidModelId) {
+            continue;
+        }
+        const uint32_t count = assetBuffers.modelAllocations[modelId].nodes.count;
+        const uint32_t base = entityNodeInstanceFirst[id];
+        for (uint32_t k = 0; k < count; ++k) {
+            links[base + k] = GpuNodeInstanceLink{
+                .entityIndex = id,
+                .modelIndex = modelId,
+                .nodeIndex = k,
+                .pad0 = 0,
+            };
+        }
     }
 }
 
@@ -111,7 +148,8 @@ GpuDrawRecord* FrameData::mapDrawRecords(uint32_t frameSlot, uint32_t count)
     return static_cast<GpuDrawRecord*>(drawRecordBuffers[frameSlot].mapped);
 }
 
-void FrameData::writeFrameRoot(uint32_t frameSlot, const GpuDebugView& debugView)
+void FrameData::writeFrameRoot(uint32_t frameSlot, const GpuDebugView& debugView,
+                               vk::DeviceAddress visibleMeshletsAddress)
 {
     *static_cast<GpuFrameRoot*>(frameRoots[frameSlot].mapped) = GpuFrameRoot{
         .camera = camera.cameraBufferAddresses[frameSlot],
@@ -122,8 +160,9 @@ void FrameData::writeFrameRoot(uint32_t frameSlot, const GpuDebugView& debugView
         .pbrExtensions = assetBuffers.asset(AssetBuffer::PbrExt).address,
         .lights = assetBuffers.asset(AssetBuffer::Lights).address,
         .tlas = 0,
-        .nodeInstances = nodeInstanceBuffers[frameSlot].address,
+        .nodeInstances = nodeInstanceAddresses[frameSlot],
         .drawRecords = drawRecordBuffers[frameSlot].address,
+        .visibleMeshlets = visibleMeshletsAddress,
         .lightCount = lightStore.uploadedCount(),
         .instanceCount = objectStorage.size(),
         .primitiveCount = assetBuffers.uploadedCount(AssetBuffer::Primitives),
@@ -134,52 +173,15 @@ void FrameData::writeFrameRoot(uint32_t frameSlot, const GpuDebugView& debugView
     };
 }
 
-void FrameData::writeNodeInstances(uint32_t frameSlot)
-{
-    ZoneScopedN("FrameData::writeNodeInstances");
-    // write-combined memory: whole rows, never read back
-    auto* rows = static_cast<GpuNodeInstance*>(nodeInstanceBuffers[frameSlot].mapped);
-    const auto entityCount = static_cast<EntityId>(entityNodeInstanceFirst.size());
-    for (EntityId id = 0; id < entityCount; ++id) {
-        const ModelId modelId = objectStorage.modelIds[id];
-        if (modelId == kInvalidModelId || (objectStorage.flags[id] & EntityFlag::Active) == 0) {
-            continue;
-        }
-        const glm::mat4 entityMatrix = computeModelMatrix(objectStorage.transforms[id]);
-        const glm::mat4& prevEntityMatrix = objectStorage.prevModelMatrices[id];
-        const ElementRange nodes = assetBuffers.modelAllocations[modelId].nodes;
-        for (uint32_t k = 0; k < nodes.count; ++k) {
-            const NodeDraw& node = geometryStore.nodeDraws[nodes.first + k];
-            const glm::mat4 world = entityMatrix * node.localToModel;
-            // the entity transform can mirror too, so winding follows the combined matrix
-            const bool isMirrored = glm::determinant(glm::mat3(world)) < 0.0f;
-            rows[entityNodeInstanceFirst[id] + k] = GpuNodeInstance{
-                .worldMatrix = world,
-                .prevWorldMatrix = prevEntityMatrix * node.localToModel,
-                .boundingSphere = transformBoundingSphere(entityMatrix, node.boundingSphere),
-                .entityIndex = id,
-                .modelIndex = modelId,
-                .nodeIndex = k,
-                .flags = (node.flags & ~NodeFlag::FlipWinding) | (isMirrored ? NodeFlag::FlipWinding : 0u),
-            };
-        }
-    }
-}
-
-void FrameData::updateFrame(uint32_t frameSlot, const GpuDebugView& debugView)
+void FrameData::updateFrame(uint32_t frameSlot, const GpuDebugView& debugView, vk::DeviceAddress visibleMeshletsAddress)
 {
     ZoneScopedN("FrameData::updateFrame");
     ensureInstanceCapacity(objectStorage.size());
-    writeFrameRoot(frameSlot, debugView);
-    // reads prevModelMatrices before the entity loop below advances them
-    writeNodeInstances(frameSlot);
+    writeFrameRoot(frameSlot, debugView, visibleMeshletsAddress);
 
-    // write-combined memory: whole rows, never read back
+    // write-combined memory: whole rows, never read back; GPU scene_update expands into GpuNodeInstance[]
     auto* instances = static_cast<GpuObjectUB*>(instanceUbos[frameSlot].mapped);
     for (EntityId id = 0; id < objectStorage.size(); ++id) {
-        if ((objectStorage.flags[id] & EntityFlag::Active) == 0) {
-            continue;
-        }
         const glm::mat4 model = computeModelMatrix(objectStorage.transforms[id]);
         instances[id] = GpuObjectUB{
             .modelMatrix = model,

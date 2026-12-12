@@ -4,6 +4,7 @@
 #include "../util/debug.hpp"
 #include "../util/vk_tracy.hpp"
 #include "../util/vk_utils.hpp"
+#include "push_data.hpp"
 #if ENGINE_ENABLE_IMGUI
     #include "imgui.h"
     #include "imgui_impl_vulkan.h"
@@ -22,10 +23,12 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
     device(device), swapChain(swapChain), allocator(allocator), frameSync(frameSync), assetBuffers(assetBuffers),
     frameData(frameData), descriptorManager(descriptorManager), shaderObjects(shaderObjects), camera(camera),
     dgc(device, allocator, scene, assetBuffers, frameData, descriptorManager, shaderObjects),
-    hizPyramid(device, allocator, descriptorManager), tracyContext(tracyContext), imguiEnabled(imguiEnabled)
+    hizPyramid(device, allocator, descriptorManager), gpuCulling(device, allocator, descriptorManager),
+    tracyContext(tracyContext), imguiEnabled(imguiEnabled)
 {
     dgc.init();
     hizPyramid.init(shaderObjects);
+    gpuCulling.init(shaderObjects);
 
     // ENGINE_DEBUG_VIEW=<name> selects an initial debug view for captures and automated runs
     if (const char* envView = std::getenv("ENGINE_DEBUG_VIEW"); envView != nullptr && *envView != '\0') {
@@ -115,7 +118,7 @@ void Renderer::createColorResources()
     }
     createAttachment(colorAttachment,
                      {.format = swapChain.swapChainImageFormat,
-                      .usage = vk::ImageUsageFlagBits::eTransientAttachment | vk::ImageUsageFlagBits::eColorAttachment,
+                      .usage = vk::ImageUsageFlagBits::eColorAttachment,
                       .viewAspect = vk::ImageAspectFlagBits::eColor,
                       .barrierAspect = vk::ImageAspectFlagBits::eColor,
                       .layout = vk::ImageLayout::eColorAttachmentOptimal,
@@ -160,6 +163,7 @@ void Renderer::rebuildSwapchainResources()
     createColorResources();
     createDepthResources();
     hizPyramid.recreate(swapChain.swapChainExtent);
+    gpuCulling.onResize();
     // aspect ratio follows the new extent
     camera.setFov(camera.getFovDegrees());
 }
@@ -212,6 +216,15 @@ void Renderer::drawFrame()
     // keep active debug view valid if runtime toggles disable its backing subsystem
     debugView.sanitize(availableDebugFeatures());
 
+    if (shaderObjects.isDgcEnabled) {
+        dgc.updateSequences(currentFrame);
+    }
+    gpuCulling.beginFrame(currentFrame, camera, frameData, hizPyramid, swapChain.swapChainExtent);
+    {
+        ZoneScopedN("UpdateUBO");
+        frameData.updateFrame(currentFrame, debugView.packGpu(), gpuCulling.visibleMeshletsAddress(currentFrame));
+    }
+
     deviceRef.resetFences(fence);
     commandBuffer.reset();
     {
@@ -228,11 +241,6 @@ void Renderer::drawFrame()
     // eAllCommands covers TransitionToPresent's dstStage=eNone layout transition before present
     const vk::SemaphoreSubmitInfo signalSemaphoreInfo = {.semaphore = renderSemaphore,
                                                          .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
-
-    {
-        ZoneScopedN("UpdateUBO");
-        frameData.updateFrame(currentFrame, debugView.packGpu());
-    }
 
     const vk::SubmitInfo2 submitInfo{.waitSemaphoreInfoCount = 1,
                                      .pWaitSemaphoreInfos = &waitSemaphoreInfo,
@@ -329,97 +337,278 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
                                .pImageMemoryBarriers = preRenderBarriers.data()});
     }
 
+    // GPU scene update expands static node-instance links into DeviceOnly GpuNodeInstance[] for both culled and DGC
+    {
+        ZoneScopedN("SceneUpdate");
+#ifdef TRACY_ENABLE
+        TracyVkNamedZone(gpuCtx, gpuZoneSceneUpdate, *cmd, "GPU_SceneUpdate", gpuTrace);
+#endif
+        gpuCulling.recordSceneUpdate(cmd, currentFrame, frameData);
+    }
+
     // nvidia compressed clear needs all-0 or all-1 components (BestPractices-NVIDIA-ClearColor-NotCompressed)
     const vk::ClearValue clearColor = vk::ClearColorValue(0.0f, 0.0f, 0.0f, 0.0f);
     // reverse-Z depth clears to 0.0 (far plane)
     const vk::ClearValue clearDepth = vk::ClearDepthStencilValue(0.0f, 0);
-    const vk::RenderingAttachmentInfo colorAttachmentInfo = {
-        .imageView = colorAttachment.view,
-        .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
-        .resolveMode = vk::ResolveModeFlagBits::eAverage,
-        .resolveImageView = swapChain.swapChainImageViews[imageIndex],
-        .resolveImageLayout = vk::ImageLayout::eColorAttachmentOptimal,
-        .loadOp = vk::AttachmentLoadOp::eClear,
-        .storeOp = vk::AttachmentStoreOp::eStore,
-        .clearValue = clearColor};
-    const vk::RenderingAttachmentInfo depthAttachmentInfo = {.imageView = depthAttachment.view,
+    const RasterVariant rasterVariant = debugView.rasterVariant();
+    const bool isHiZDebug = (debugView.view == DebugView::HiZPyramid);
+    const vk::Viewport viewport(0.0f, 0.0f, static_cast<float>(swapChain.swapChainExtent.width),
+                                static_cast<float>(swapChain.swapChainExtent.height), 0.0f, 1.0f);
+    const vk::Rect2D scissor(vk::Offset2D(0, 0), swapChain.swapChainExtent);
+
+    const auto drawImGuiIfNeeded = [&]()
+    {
+#if ENGINE_ENABLE_IMGUI
+        if (imguiEnabled && !isHiZDebug) {
+            ZoneScopedN("RenderImGui");
+    #ifdef TRACY_ENABLE
+            TracyVkNamedZone(gpuCtx, gpuZoneImGui, *cmd, "GPU_ImGui", gpuTrace);
+    #endif
+            if (ImGui::GetDrawData() != nullptr) {
+                ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), *cmd);
+            }
+        }
+#endif
+    };
+
+    if (shaderObjects.isDgcEnabled) {
+        const vk::RenderingAttachmentInfo colorAttachmentInfo = {
+            .imageView = colorAttachment.view,
+            .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .resolveMode = vk::ResolveModeFlagBits::eAverage,
+            .resolveImageView = swapChain.swapChainImageViews[imageIndex],
+            .resolveImageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .loadOp = vk::AttachmentLoadOp::eClear,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+            .clearValue = clearColor};
+        const vk::RenderingAttachmentInfo depthAttachmentInfo = {.imageView = depthAttachment.view,
+                                                                 .imageLayout =
+                                                                     vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                                                                 .loadOp = vk::AttachmentLoadOp::eClear,
+                                                                 .storeOp = vk::AttachmentStoreOp::eStore,
+                                                                 .clearValue = clearDepth};
+        const vk::RenderingInfo renderingInfo = {.renderArea = {.offset = {0, 0}, .extent = swapChain.swapChainExtent},
+                                                 .layerCount = 1,
+                                                 .colorAttachmentCount = 1,
+                                                 .pColorAttachments = &colorAttachmentInfo,
+                                                 .pDepthAttachment = &depthAttachmentInfo};
+        {
+            ZoneScopedN("DgcPreprocess");
+#ifdef TRACY_ENABLE
+            TracyVkNamedZone(gpuCtx, gpuZoneDgcPreprocess, *cmd, "GPU_DgcPreprocess", gpuTrace);
+#endif
+            shaderObjects.bindMeshState(cmd, rasterVariant);
+            cmd.setViewportWithCount(viewport);
+            cmd.setScissorWithCount(scissor);
+            cmd.bindResourceHeapEXT(descriptorManager.resourceHeapInfo);
+            cmd.bindSamplerHeapEXT(descriptorManager.samplerHeapInfo);
+            dgc.recordPreprocess(cmd, rasterVariant);
+        }
+
+        cmd.beginRendering(renderingInfo);
+        {
+            ZoneScopedN("DrawCalls");
+#ifdef TRACY_ENABLE
+            TracyVkNamedZone(gpuCtx, gpuZoneDrawCalls, *cmd, "GPU_DrawCalls", gpuTrace);
+#endif
+            dgc.recordExecute(cmd, rasterVariant);
+        }
+        drawImGuiIfNeeded();
+        cmd.endRendering();
+
+        {
+            ZoneScopedN("HiZBuild");
+#ifdef TRACY_ENABLE
+            TracyVkNamedZone(gpuCtx, gpuZoneHiZBuild, *cmd, "GPU_HiZBuild", gpuTrace);
+#endif
+            hizPyramid.build(cmd, *depthAttachment.image, depthAttachment.sampledHeapIndex, swapChain.swapChainExtent,
+                             device.msaaSamples);
+        }
+    } else {
+        const bool runPhase2 = gpuCulling.shouldRunPhase2();
+        const bool rebuildHiZ = gpuCulling.shouldRebuildHiZ();
+
+        {
+            ZoneScopedN("CullPhase1");
+#ifdef TRACY_ENABLE
+            TracyVkNamedZone(gpuCtx, gpuZoneCullPhase1, *cmd, "GPU_CullPhase1", gpuTrace);
+#endif
+            gpuCulling.recordPhase1(cmd, currentFrame, frameData);
+        }
+
+        const vk::RenderingAttachmentInfo phase1ColorInfo = {
+            .imageView = colorAttachment.view,
+            .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .resolveMode = runPhase2 ? vk::ResolveModeFlagBits::eNone : vk::ResolveModeFlagBits::eAverage,
+            .resolveImageView = runPhase2 ? vk::ImageView{} : swapChain.swapChainImageViews[imageIndex],
+            .resolveImageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .loadOp = vk::AttachmentLoadOp::eClear,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+            .clearValue = clearColor};
+        const vk::RenderingAttachmentInfo phase1DepthInfo = {.imageView = depthAttachment.view,
                                                              .imageLayout =
                                                                  vk::ImageLayout::eDepthStencilAttachmentOptimal,
                                                              .loadOp = vk::AttachmentLoadOp::eClear,
                                                              .storeOp = vk::AttachmentStoreOp::eStore,
                                                              .clearValue = clearDepth};
+        const vk::RenderingInfo phase1RenderingInfo = {
+            .renderArea = {.offset = {0, 0}, .extent = swapChain.swapChainExtent},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &phase1ColorInfo,
+            .pDepthAttachment = &phase1DepthInfo};
 
-    const vk::RenderingInfo renderingInfo = {.renderArea = {.offset = {0, 0}, .extent = swapChain.swapChainExtent},
-                                             .layerCount = 1,
-                                             .colorAttachmentCount = 1,
-                                             .pColorAttachments = &colorAttachmentInfo,
-                                             .pDepthAttachment = &depthAttachmentInfo};
-
-    dgc.updateSequences(currentFrame);
-    const RasterVariant rasterVariant = debugView.rasterVariant();
-
-    {
-        ZoneScopedN("DgcPreprocess");
+        cmd.beginRendering(phase1RenderingInfo);
+        {
+            ZoneScopedN("RasterPhase1");
 #ifdef TRACY_ENABLE
-        TracyVkNamedZone(gpuCtx, gpuZoneDgcPreprocess, *cmd, "GPU_DgcPreprocess", gpuTrace);
+            TracyVkNamedZone(gpuCtx, gpuZoneRasterPhase1, *cmd, "GPU_RasterPhase1", gpuTrace);
 #endif
-        shaderObjects.bindMeshState(cmd, rasterVariant);
-        // shader objects require the *WithCount variants
-        cmd.setViewportWithCount(vk::Viewport(0.0f, 0.0f, static_cast<float>(swapChain.swapChainExtent.width),
-                                              static_cast<float>(swapChain.swapChainExtent.height), 0.0f, 1.0f));
-        cmd.setScissorWithCount(vk::Rect2D(vk::Offset2D(0, 0), swapChain.swapChainExtent));
-        cmd.bindResourceHeapEXT(descriptorManager.resourceHeapInfo);
-        cmd.bindSamplerHeapEXT(descriptorManager.samplerHeapInfo);
-
-        // bind once: preprocess snapshots this state; it persists into the render pass
-        if (shaderObjects.isDgcEnabled) {
-            dgc.recordPreprocess(cmd, rasterVariant);
-        } else {
-            dgc.recordIndirectBarrier(cmd);
+            shaderObjects.bindCulledMeshState(cmd, rasterVariant);
+            cmd.setViewportWithCount(viewport);
+            cmd.setScissorWithCount(scissor);
+            cmd.bindResourceHeapEXT(descriptorManager.resourceHeapInfo);
+            cmd.bindSamplerHeapEXT(descriptorManager.samplerHeapInfo);
+            const MeshCulledPushData push{
+                .frameRoot = frameData.frameRootAddress(currentFrame),
+                .dispatchArgs = gpuCulling.dispatchArgsAddress(currentFrame),
+                .phase = 0u,
+                .pad0 = 0u,
+            };
+            cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &push, .size = sizeof(push)}});
+            cmd.drawMeshTasksIndirect2EXT(vk::DrawIndirect2InfoKHR{
+                .addressRange = {.address =
+                                     gpuCulling.dispatchArgsAddress(currentFrame) + GpuCulling::kPhase1DrawOffset,
+                                 .size = 12u,
+                                 .stride = 12u},
+                .addressFlags = vk::AddressCommandFlagBitsKHR::eStorageBufferUsage,
+                .drawCount = 1u,
+            });
         }
-    }
+        if (!runPhase2) {
+            drawImGuiIfNeeded();
+        }
+        cmd.endRendering();
 
-    cmd.beginRendering(renderingInfo);
-    {
-        ZoneScopedN("DrawCalls");
+        if (rebuildHiZ) {
+            ZoneScopedN("HiZBuild1");
 #ifdef TRACY_ENABLE
-        TracyVkNamedZone(gpuCtx, gpuZoneDrawCalls, *cmd, "GPU_DrawCalls", gpuTrace);
+            TracyVkNamedZone(gpuCtx, gpuZoneHiZBuild1, *cmd, "GPU_HiZBuild1", gpuTrace);
 #endif
-        if (shaderObjects.isDgcEnabled) {
-            dgc.recordExecute(cmd, rasterVariant);
-        } else {
-            dgc.recordIndirectDraw(cmd);
+            hizPyramid.build(cmd, *depthAttachment.image, depthAttachment.sampledHeapIndex, swapChain.swapChainExtent,
+                             device.msaaSamples);
         }
-    }
 
-    const bool isHiZDebug = (debugView.view == DebugView::HiZPyramid);
-#if ENGINE_ENABLE_IMGUI
-    if (imguiEnabled && !isHiZDebug) {
-        ZoneScopedN("RenderImGui");
-    #ifdef TRACY_ENABLE
-        TracyVkNamedZone(gpuCtx, gpuZoneImGui, *cmd, "GPU_ImGui", gpuTrace);
-    #endif
-        if (ImGui::GetDrawData() != nullptr) {
-            ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), *cmd);
-        }
-    }
-#endif
-
-    cmd.endRendering();
-
-    {
-        ZoneScopedN("HiZBuild");
+        if (runPhase2) {
+            {
+                ZoneScopedN("CullPhase2");
 #ifdef TRACY_ENABLE
-        TracyVkNamedZone(gpuCtx, gpuZoneHiZBuild, *cmd, "GPU_HiZBuild", gpuTrace);
+                TracyVkNamedZone(gpuCtx, gpuZoneCullPhase2, *cmd, "GPU_CullPhase2", gpuTrace);
 #endif
-        hizPyramid.build(cmd, *depthAttachment.image, depthAttachment.sampledHeapIndex, swapChain.swapChainExtent,
-                         device.msaaSamples);
+                gpuCulling.recordPhase2(cmd, currentFrame, frameData);
+            }
+
+            // serialize Phase 1 MSAA color (and depth when Hi-Z build was skipped under freeze) before Phase 2 eLoad
+            std::array<vk::ImageMemoryBarrier2, 2> phase2Barriers = {
+                vk::ImageMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                        .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                                        .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                        .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
+                                            vk::AccessFlagBits2::eColorAttachmentWrite,
+                                        .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                                        .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                        .image = *colorAttachment.image,
+                                        .subresourceRange = colorRange},
+                vk::ImageMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                            vk::PipelineStageFlagBits2::eLateFragmentTests,
+                                        .srcAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                                        .dstStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                            vk::PipelineStageFlagBits2::eLateFragmentTests,
+                                        .dstAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                                            vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                                        .oldLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                                        .newLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                        .image = *depthAttachment.image,
+                                        .subresourceRange = depthRange},
+            };
+            cmd.pipelineBarrier2(vk::DependencyInfo{
+                .imageMemoryBarrierCount = rebuildHiZ ? 1u : 2u,
+                .pImageMemoryBarriers = phase2Barriers.data(),
+            });
+
+            const vk::RenderingAttachmentInfo phase2ColorInfo = {
+                .imageView = colorAttachment.view,
+                .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .resolveMode = vk::ResolveModeFlagBits::eAverage,
+                .resolveImageView = swapChain.swapChainImageViews[imageIndex],
+                .resolveImageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .loadOp = vk::AttachmentLoadOp::eLoad,
+                .storeOp = vk::AttachmentStoreOp::eStore};
+            const vk::RenderingAttachmentInfo phase2DepthInfo = {.imageView = depthAttachment.view,
+                                                                 .imageLayout =
+                                                                     vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                                                                 .loadOp = vk::AttachmentLoadOp::eLoad,
+                                                                 .storeOp = vk::AttachmentStoreOp::eStore};
+            const vk::RenderingInfo phase2RenderingInfo = {
+                .renderArea = {.offset = {0, 0}, .extent = swapChain.swapChainExtent},
+                .layerCount = 1,
+                .colorAttachmentCount = 1,
+                .pColorAttachments = &phase2ColorInfo,
+                .pDepthAttachment = &phase2DepthInfo};
+
+            cmd.beginRendering(phase2RenderingInfo);
+            {
+                ZoneScopedN("RasterPhase2");
+#ifdef TRACY_ENABLE
+                TracyVkNamedZone(gpuCtx, gpuZoneRasterPhase2, *cmd, "GPU_RasterPhase2", gpuTrace);
+#endif
+                shaderObjects.bindCulledMeshState(cmd, rasterVariant);
+                cmd.setViewportWithCount(viewport);
+                cmd.setScissorWithCount(scissor);
+                cmd.bindResourceHeapEXT(descriptorManager.resourceHeapInfo);
+                cmd.bindSamplerHeapEXT(descriptorManager.samplerHeapInfo);
+                const MeshCulledPushData push{
+                    .frameRoot = frameData.frameRootAddress(currentFrame),
+                    .dispatchArgs = gpuCulling.dispatchArgsAddress(currentFrame),
+                    .phase = 1u,
+                    .pad0 = 0u,
+                };
+                cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &push, .size = sizeof(push)}});
+                cmd.drawMeshTasksIndirect2EXT(vk::DrawIndirect2InfoKHR{
+                    .addressRange = {.address =
+                                         gpuCulling.dispatchArgsAddress(currentFrame) + GpuCulling::kPhase2DrawOffset,
+                                     .size = 12u,
+                                     .stride = 12u},
+                    .addressFlags = vk::AddressCommandFlagBitsKHR::eStorageBufferUsage,
+                    .drawCount = 1u,
+                });
+            }
+            drawImGuiIfNeeded();
+            cmd.endRendering();
+
+            if (rebuildHiZ) {
+                ZoneScopedN("HiZBuild2");
+#ifdef TRACY_ENABLE
+                TracyVkNamedZone(gpuCtx, gpuZoneHiZBuild2, *cmd, "GPU_HiZBuild2", gpuTrace);
+#endif
+                hizPyramid.build(cmd, *depthAttachment.image, depthAttachment.sampledHeapIndex,
+                                 swapChain.swapChainExtent, device.msaaSamples);
+            }
+        }
+
+        if (frameData.nodeInstanceCount > 0u) {
+            gpuCulling.recordReadback(cmd, currentFrame);
+        }
     }
 
     if (isHiZDebug) {
         ZoneScopedN("HiZDebugOverlay");
-        // serialize MSAA color & resolved swapchain writes from the main pass before fullscreen overlay
-        const std::array<vk::ImageMemoryBarrier2, 2> overlayBarriers = {
+        // serialize MSAA color, resolved swapchain, and depth writes from the main pass before fullscreen overlay
+        const std::array<vk::ImageMemoryBarrier2, 3> overlayBarriers = {
             vk::ImageMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
                                     .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
                                     .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
@@ -440,6 +629,20 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
                                     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                     .image = swapChain.swapChainImages[imageIndex],
                                     .subresourceRange = colorRange},
+            vk::ImageMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                        vk::PipelineStageFlagBits2::eLateFragmentTests |
+                                        vk::PipelineStageFlagBits2::eComputeShader,
+                                    .srcAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                                    .dstStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                        vk::PipelineStageFlagBits2::eLateFragmentTests,
+                                    .dstAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                                        vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                                    .oldLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                                    .newLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .image = *depthAttachment.image,
+                                    .subresourceRange = depthRange},
         };
         cmd.pipelineBarrier2(vk::DependencyInfo{
             .imageMemoryBarrierCount = static_cast<uint32_t>(overlayBarriers.size()),
@@ -469,6 +672,8 @@ void Renderer::recordCommandBuffer(uint32_t imageIndex)
             .pDepthAttachment = &overlayDepthInfo,
         };
         cmd.beginRendering(overlayRenderingInfo);
+        cmd.bindResourceHeapEXT(descriptorManager.resourceHeapInfo);
+        cmd.bindSamplerHeapEXT(descriptorManager.samplerHeapInfo);
         hizPyramid.drawDebug(cmd, shaderObjects, frameData.frameRootAddress(currentFrame), swapChain.swapChainExtent,
                              device.msaaSamples);
 #if ENGINE_ENABLE_IMGUI
