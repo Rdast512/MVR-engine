@@ -301,9 +301,20 @@ engine_add_slang_pass(
     FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/rtxdi/Include" -warnings-disable 30081
 )
 engine_add_slang_pass(
+    passes/rtxdi_gi_temporal.slang
+    ENTRIES rtxdiGiTemporalMain rtxdiGiSpatialMain
+    FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/rtxdi/Include" -warnings-disable 30081
+)
+engine_add_slang_pass(
+    passes/rtxdi_gi_shade.slang
+    ENTRIES rtxdiGiShadeMain
+    FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/rtxdi/Include" -warnings-disable 30081
+)
+engine_add_slang_pass(passes/combine.slang ENTRIES combineMain)
+engine_add_slang_pass(
     passes/pathtrace.slang
     ENTRIES pathtraceMain
-    FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/nrc/Include" -warnings-disable 30081
+    FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/rtxdi/Include" -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/nrc/Include" -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/sharc/include" -warnings-disable 30081,41018
 )
 engine_add_slang_pass(
     passes/nrc_update.slang
@@ -313,7 +324,17 @@ engine_add_slang_pass(
 engine_add_slang_pass(
     passes/nrc_resolve.slang
     ENTRIES nrcResolveMain
-    FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/nrc/Include" -warnings-disable 30081
+    FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/rtxdi/Include" -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/nrc/Include" -warnings-disable 30081
+)
+engine_add_slang_pass(
+    passes/sharc_update.slang
+    ENTRIES sharcUpdateMain
+    FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/sharc/include" -warnings-disable 30081,41018
+)
+engine_add_slang_pass(
+    passes/sharc_resolve.slang
+    ENTRIES sharcResolveMain sharcClearMain
+    FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/sharc/include" -warnings-disable 30081,41018
 )
 engine_add_slang_pass(passes/accumulate.slang ENTRIES accumulateMain)
 engine_add_slang_pass(

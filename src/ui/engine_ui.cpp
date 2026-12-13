@@ -357,13 +357,16 @@ void EngineUi::setLoadStatus(std::string message, bool isError)
 
 EngineUi::PendingAction EngineUi::drawFrame(
     [[maybe_unused]] const FrameStats& stats, [[maybe_unused]] DebugViewSettings& debugView,
-    [[maybe_unused]] uint32_t availableDebugFeatures, [[maybe_unused]] CullingSettings& cullingSettings,
-    [[maybe_unused]] const CullingStats& cullingStats, [[maybe_unused]] AsyncComputeSettings& asyncSettings,
-    [[maybe_unused]] const AsyncComputeStatus& asyncStatus, [[maybe_unused]] const PtlasStats& ptlasStats,
-    [[maybe_unused]] DirectLightingSettings& directSettings, [[maybe_unused]] const DirectLightingStats& directStats,
+    [[maybe_unused]] uint32_t availableDebugFeatures, [[maybe_unused]] LightingPreset activePreset,
+    [[maybe_unused]] CullingSettings& cullingSettings, [[maybe_unused]] const CullingStats& cullingStats,
+    [[maybe_unused]] AsyncComputeSettings& asyncSettings, [[maybe_unused]] const AsyncComputeStatus& asyncStatus,
+    [[maybe_unused]] const PtlasStats& ptlasStats, [[maybe_unused]] DirectLightingSettings& directSettings,
+    [[maybe_unused]] const DirectLightingStats& directStats,
     [[maybe_unused]] IndirectLightingSettings& indirectSettings,
-    [[maybe_unused]] const IndirectLightingStats& indirectStats, [[maybe_unused]] NrcSettings& nrcSettings,
-    [[maybe_unused]] const NrcStats& nrcStats, [[maybe_unused]] DenoiserSettings& denoiserSettings,
+    [[maybe_unused]] const IndirectLightingStats& indirectStats, [[maybe_unused]] RestirGiSettings& restirGiSettings,
+    [[maybe_unused]] const RestirGiStats& restirGiStats, [[maybe_unused]] NrcSettings& nrcSettings,
+    [[maybe_unused]] const NrcStats& nrcStats, [[maybe_unused]] SharcSettings& sharcSettings,
+    [[maybe_unused]] const SharcStats& sharcStats, [[maybe_unused]] DenoiserSettings& denoiserSettings,
     [[maybe_unused]] NrdSettings& nrdSettings, [[maybe_unused]] const DenoiserStatus& denoiserStatus,
     [[maybe_unused]] PostProcessSettings& postSettings, [[maybe_unused]] const PostProcessStats& postStats)
 {
@@ -391,9 +394,12 @@ EngineUi::PendingAction EngineUi::drawFrame(
             drawLoadedModelsPanel();
             drawAssetsPanel();
             drawDebugViewPanel(debugView, availableDebugFeatures);
+            drawLightingPresetsPanel(activePreset, cullingSettings, asyncSettings, asyncStatus, directSettings,
+                                     indirectSettings, nrcSettings, nrcStats, sharcStats, denoiserSettings,
+                                     denoiserStatus, postSettings);
             drawDirectLightingPanel(directSettings, directStats);
-            drawIndirectLightingPanel(indirectSettings, indirectStats);
-            drawRadianceCachePanel(nrcSettings, nrcStats);
+            drawIndirectLightingPanel(indirectSettings, indirectStats, restirGiSettings, restirGiStats);
+            drawRadianceCachePanel(nrcSettings, nrcStats, sharcSettings, sharcStats);
             drawDenoiserPanel(denoiserSettings, nrdSettings, denoiserStatus);
             drawPostProcessPanel(postSettings, postStats);
             drawCullingPanel(cullingSettings, cullingStats, asyncSettings, asyncStatus, ptlasStats);
@@ -403,6 +409,7 @@ EngineUi::PendingAction EngineUi::drawFrame(
     ImGui::Render();
 
     action.unload = std::exchange(pendingUnload, std::nullopt);
+    action.applyPreset = std::exchange(pendingPreset, std::nullopt);
     if (std::exchange(hasPendingLoad, false) && selectedAssetIndex >= 0 &&
         static_cast<std::size_t>(selectedAssetIndex) < discoveredAssets.size()) {
         action.load = std::make_pair(discoveredAssets[static_cast<std::size_t>(selectedAssetIndex)],
@@ -830,8 +837,98 @@ void EngineUi::drawDirectLightingPanel([[maybe_unused]] DirectLightingSettings& 
 #endif
 }
 
+void EngineUi::drawLightingPresetsPanel(
+    [[maybe_unused]] LightingPreset activePreset, [[maybe_unused]] CullingSettings& cullingSettings,
+    [[maybe_unused]] AsyncComputeSettings& asyncSettings, [[maybe_unused]] const AsyncComputeStatus& asyncStatus,
+    [[maybe_unused]] DirectLightingSettings& directSettings,
+    [[maybe_unused]] IndirectLightingSettings& indirectSettings, [[maybe_unused]] NrcSettings& nrcSettings,
+    [[maybe_unused]] const NrcStats& nrcStats, [[maybe_unused]] const SharcStats& sharcStats,
+    [[maybe_unused]] DenoiserSettings& denoiserSettings, [[maybe_unused]] const DenoiserStatus& denoiserStatus,
+    [[maybe_unused]] PostProcessSettings& postSettings)
+{
+#if ENGINE_ENABLE_IMGUI
+    if (!ImGui::CollapsingHeader("Render & Lighting Presets / Toggles", ImGuiTreeNodeFlags_DefaultOpen)) {
+        return;
+    }
+
+    ImGui::Text("Active Preset: %s", std::string(lightingPresetName(activePreset)).c_str());
+
+    const auto presetButton = [&](const char* label, LightingPreset preset)
+    {
+        const bool isCurrent = (activePreset == preset);
+        if (isCurrent) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.48f, 0.78f, 1.0f));
+        }
+        if (ImGui::Button(label)) {
+            pendingPreset = preset;
+        }
+        if (isCurrent) {
+            ImGui::PopStyleColor();
+        }
+    };
+
+    presetButton("Our Default", LightingPreset::OurDefault);
+    ImGui::SameLine();
+    presetButton("RTXDI (DI+GI)", LightingPreset::RtxdiDiGi);
+    ImGui::SameLine();
+    presetButton("Solis-Like", LightingPreset::SolisLike);
+
+    // Independent Radiance Cache toggle preserved across all presets
+    ImGui::Text("Radiance Cache:");
+    ImGui::SameLine();
+    int cacheRadio = static_cast<int>(nrcSettings.mode);
+    if (ImGui::RadioButton("Off##presetCache", &cacheRadio, static_cast<int>(RadianceCacheMode::Off))) {
+        nrcSettings.mode = RadianceCacheMode::Off;
+    }
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!nrcStats.available);
+    if (ImGui::RadioButton("NRC##presetCache", &cacheRadio, static_cast<int>(RadianceCacheMode::Nrc))) {
+        nrcSettings.mode = RadianceCacheMode::Nrc;
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::RadioButton("SHaRC##presetCache", &cacheRadio, static_cast<int>(RadianceCacheMode::Sharc))) {
+        nrcSettings.mode = RadianceCacheMode::Sharc;
+    }
+
+    ImGui::Separator();
+    // Quick §11.7 toggles (0.00 ms when disabled)
+    bool directOn = (directSettings.mode != DirectLightingMode::Off);
+    if (ImGui::Checkbox("Direct", &directOn)) {
+        directSettings.mode = directOn ? DirectLightingMode::StreamingRis : DirectLightingMode::Off;
+    }
+    ImGui::SameLine();
+    bool indirectOn = (indirectSettings.mode != IndirectLightingMode::Off);
+    if (ImGui::Checkbox("Indirect", &indirectOn)) {
+        indirectSettings.mode = indirectOn ? IndirectLightingMode::RawOneBouncePt : IndirectLightingMode::Off;
+    }
+    ImGui::SameLine();
+    bool denoiseOn =
+        (denoiserSettings.mode != DenoiserMode::OffNoAA && denoiserSettings.mode != DenoiserMode::OffAccumulation);
+    if (ImGui::Checkbox("Denoiser", &denoiseOn)) {
+        denoiserSettings.mode = denoiseOn
+            ? (denoiserStatus.dlssAvailable ? DenoiserMode::DlssRR : DenoiserMode::NrdRelax)
+            : DenoiserMode::OffNoAA;
+    }
+
+    ImGui::BeginDisabled(!asyncStatus.dedicatedQueueAvailable);
+    ImGui::Checkbox("Async Compute", &asyncSettings.enabled);
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::Checkbox("Occlusion Culling", &cullingSettings.enableOcclusion);
+    ImGui::SameLine();
+    ImGui::Checkbox("DGC", &cullingSettings.useDgc);
+
+    ImGui::Checkbox("Auto Exposure", &postSettings.autoExposure);
+    ImGui::SameLine();
+    ImGui::TextDisabled("Tonemap: %s", std::string(tonemapOperatorName(postSettings.tonemap)).c_str());
+#endif
+}
+
 void EngineUi::drawIndirectLightingPanel([[maybe_unused]] IndirectLightingSettings& indirectSettings,
-                                         [[maybe_unused]] const IndirectLightingStats& indirectStats) const
+                                         [[maybe_unused]] const IndirectLightingStats& indirectStats,
+                                         [[maybe_unused]] RestirGiSettings& restirGiSettings,
+                                         [[maybe_unused]] const RestirGiStats& restirGiStats) const
 {
 #if ENGINE_ENABLE_IMGUI
     if (!ImGui::CollapsingHeader("Indirect Lighting (Path Tracing)", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -864,14 +961,77 @@ void EngineUi::drawIndirectLightingPanel([[maybe_unused]] IndirectLightingSettin
         return;
     }
 
-    int maxBounces = static_cast<int>(indirectSettings.maxBounces);
-    if (ImGui::SliderInt("Max bounces (1=RT, 2..8=Accum GT)", &maxBounces, 1, 8)) {
-        indirectSettings.maxBounces = static_cast<uint32_t>(maxBounces);
-    }
-    if (indirectSettings.maxBounces > 1u) {
-        int rrStart = static_cast<int>(indirectSettings.rrStartBounce);
-        if (ImGui::SliderInt("Russian roulette start", &rrStart, 1, 8)) {
-            indirectSettings.rrStartBounce = static_cast<uint32_t>(rrStart);
+    if (indirectSettings.mode == IndirectLightingMode::RestirGi) {
+        ImGui::TextDisabled("ReSTIR GI: %s | History: %s | Reservoirs: %.2f MiB",
+                            restirGiStats.activeThisFrame ? "Active" : "Idle",
+                            restirGiStats.historyValid ? "Valid" : "Reset",
+                            static_cast<double>(restirGiStats.reservoirBytes) / (1024.0 * 1024.0));
+
+        int giModeIdx = static_cast<int>(restirGiSettings.resamplingMode);
+        const std::string giModeName(restirGiResamplingModeName(restirGiSettings.resamplingMode));
+        if (ImGui::BeginCombo("GI Resampling", giModeName.c_str())) {
+            for (int i = 0; i < static_cast<int>(RestirGiResamplingMode::Count); ++i) {
+                const auto candidate = static_cast<RestirGiResamplingMode>(i);
+                const std::string label(restirGiResamplingModeName(candidate));
+                const bool selected = (i == giModeIdx);
+                if (ImGui::Selectable(label.c_str(), selected)) {
+                    restirGiSettings.resamplingMode = candidate;
+                }
+                if (selected) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+
+        int giBiasIdx = static_cast<int>(restirGiSettings.biasCorrection);
+        const std::string giBiasName(restirGiBiasCorrectionName(restirGiSettings.biasCorrection));
+        if (ImGui::BeginCombo("GI Bias correction", giBiasName.c_str())) {
+            for (int i = 0; i < static_cast<int>(RestirGiBiasCorrection::Count); ++i) {
+                const auto candidate = static_cast<RestirGiBiasCorrection>(i);
+                const std::string label(restirGiBiasCorrectionName(candidate));
+                const bool selected = (i == giBiasIdx);
+                if (ImGui::Selectable(label.c_str(), selected)) {
+                    restirGiSettings.biasCorrection = candidate;
+                }
+                if (selected) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+
+        int giHistory = static_cast<int>(restirGiSettings.maxHistoryLength);
+        if (ImGui::SliderInt("GI Max history", &giHistory, 1, 64)) {
+            restirGiSettings.maxHistoryLength = static_cast<uint32_t>(giHistory);
+        }
+        int giAge = static_cast<int>(restirGiSettings.maxReservoirAge);
+        if (ImGui::SliderInt("GI Max age", &giAge, 1, 120)) {
+            restirGiSettings.maxReservoirAge = static_cast<uint32_t>(giAge);
+        }
+        int giSpatial = static_cast<int>(restirGiSettings.spatialSamples);
+        if (ImGui::SliderInt("GI Spatial samples", &giSpatial, 1, 16)) {
+            restirGiSettings.spatialSamples = static_cast<uint32_t>(giSpatial);
+        }
+        ImGui::SliderFloat("GI Spatial radius", &restirGiSettings.spatialRadius, 2.0f, 64.0f, "%.0f px");
+        ImGui::Checkbox("GI Boiling filter", &restirGiSettings.enableBoilingFilter);
+        if (restirGiSettings.enableBoilingFilter) {
+            ImGui::SliderFloat("GI Boiling strength", &restirGiSettings.boilingFilterStrength, 0.0f, 1.0f, "%.2f");
+        }
+        ImGui::Checkbox("GI Permutation sampling", &restirGiSettings.enablePermutationSampling);
+        ImGui::SameLine();
+        ImGui::Checkbox("GI Fallback", &restirGiSettings.enableFallbackSampling);
+        ImGui::Checkbox("GI Final visibility ray", &restirGiSettings.enableFinalVisibility);
+    } else {
+        int maxBounces = static_cast<int>(indirectSettings.maxBounces);
+        if (ImGui::SliderInt("Max bounces (1=RT, 2..8=Accum GT)", &maxBounces, 1, 8)) {
+            indirectSettings.maxBounces = static_cast<uint32_t>(maxBounces);
+        }
+        if (indirectSettings.maxBounces > 1u) {
+            int rrStart = static_cast<int>(indirectSettings.rrStartBounce);
+            if (ImGui::SliderInt("Russian roulette start", &rrStart, 1, 8)) {
+                indirectSettings.rrStartBounce = static_cast<uint32_t>(rrStart);
+            }
         }
     }
 
@@ -893,10 +1053,12 @@ void EngineUi::drawIndirectLightingPanel([[maybe_unused]] IndirectLightingSettin
 }
 
 void EngineUi::drawRadianceCachePanel([[maybe_unused]] NrcSettings& nrcSettings,
-                                      [[maybe_unused]] const NrcStats& nrcStats) const
+                                      [[maybe_unused]] const NrcStats& nrcStats,
+                                      [[maybe_unused]] SharcSettings& sharcSettings,
+                                      [[maybe_unused]] const SharcStats& sharcStats) const
 {
 #if ENGINE_ENABLE_IMGUI
-    if (!ImGui::CollapsingHeader("Radiance Cache (NRC)", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (!ImGui::CollapsingHeader("Radiance Cache (NRC / SHaRC)", ImGuiTreeNodeFlags_DefaultOpen)) {
         return;
     }
 
@@ -920,32 +1082,79 @@ void EngineUi::drawRadianceCachePanel([[maybe_unused]] NrcSettings& nrcSettings,
         ImGui::EndCombo();
     }
 
-    if (!nrcStats.available) {
-        ImGui::TextDisabled("NRC unavailable (requires VK_NVX_binary_import + NRC_Vulkan.dll)");
+    if (nrcSettings.mode == RadianceCacheMode::Off) {
+        ImGui::TextDisabled("State: Off (0.00 ms) | NRC: %s | SHaRC: %s",
+                            nrcStats.paused ? "paused" : (nrcStats.available ? "idle" : "unavailable"),
+                            sharcStats.allocated ? "allocated" : "0 MB");
         return;
     }
 
-    ImGui::TextDisabled("State: %s | Train: %ux%u | Buffers: %.1f MiB | Frames: %u",
-                        nrcStats.activeThisFrame ? "Active" : (nrcStats.paused ? "Paused (0 ms)" : "Idle"),
-                        nrcStats.usedTrainingExtent.width, nrcStats.usedTrainingExtent.height,
-                        static_cast<double>(nrcStats.allocatedBufferBytes) / (1024.0 * 1024.0), nrcStats.trainedFrames);
+    if (nrcSettings.mode == RadianceCacheMode::Nrc) {
+        if (!nrcStats.available) {
+            ImGui::TextDisabled("NRC unavailable (requires VK_NVX_binary_import + NRC_Vulkan.dll)");
+            return;
+        }
+        ImGui::TextDisabled("NRC: %s | Train: %ux%u | Buffers: %.1f MiB | Frames: %u",
+                            nrcStats.activeThisFrame ? "Active" : (nrcStats.paused ? "Paused (0 ms)" : "Idle"),
+                            nrcStats.usedTrainingExtent.width, nrcStats.usedTrainingExtent.height,
+                            static_cast<double>(nrcStats.allocatedBufferBytes) / (1024.0 * 1024.0),
+                            nrcStats.trainedFrames);
 
-    if (nrcSettings.mode != RadianceCacheMode::Nrc) {
+        ImGui::Checkbox("Train cache", &nrcSettings.trainCache);
+        ImGui::Checkbox("Primary cache when Indirect=Off (Material AO)", &nrcSettings.primaryCacheWhenIndirectOff);
+        int iters = static_cast<int>(nrcSettings.trainingIterations);
+        if (ImGui::SliderInt("Training iterations", &iters, 1, 8)) {
+            nrcSettings.trainingIterations = static_cast<uint32_t>(iters);
+        }
+        ImGui::SliderFloat("Learning rate", &nrcSettings.learningRate, 1e-4f, 2e-2f, "%.4f",
+                           ImGuiSliderFlags_Logarithmic);
+        ImGui::DragFloat("Expected avg radiance", &nrcSettings.maxExpectedAverageRadiance, 0.1f, 0.1f, 50.0f, "%.2f");
+        ImGui::SliderFloat("Query spread threshold", &nrcSettings.terminationHeuristicThreshold, 0.0f, 0.5f, "%.3f");
+        ImGui::SliderFloat("Self-training attenuation", &nrcSettings.selfTrainingAttenuation, 0.0f, 1.0f, "%.2f");
+        ImGui::Checkbox("Skip delta vertices", &nrcSettings.skipDeltaVertices);
+        if (ImGui::Button("Request cache reset")) {
+            nrcSettings.requestResetNextFrame = true;
+        }
         return;
     }
 
-    ImGui::Checkbox("Train cache", &nrcSettings.trainCache);
-    int iters = static_cast<int>(nrcSettings.trainingIterations);
-    if (ImGui::SliderInt("Training iterations", &iters, 1, 8)) {
-        nrcSettings.trainingIterations = static_cast<uint32_t>(iters);
-    }
-    ImGui::SliderFloat("Learning rate", &nrcSettings.learningRate, 1e-4f, 2e-2f, "%.4f", ImGuiSliderFlags_Logarithmic);
-    ImGui::DragFloat("Expected avg radiance", &nrcSettings.maxExpectedAverageRadiance, 0.1f, 0.1f, 50.0f, "%.2f");
-    ImGui::SliderFloat("Query spread threshold", &nrcSettings.terminationHeuristicThreshold, 0.0f, 0.5f, "%.3f");
-    ImGui::SliderFloat("Self-training attenuation", &nrcSettings.selfTrainingAttenuation, 0.0f, 1.0f, "%.2f");
-    ImGui::Checkbox("Skip delta vertices", &nrcSettings.skipDeltaVertices);
-    if (ImGui::Button("Request cache reset")) {
-        nrcSettings.requestResetNextFrame = true;
+    if (nrcSettings.mode == RadianceCacheMode::Sharc) {
+        const double occPct = (sharcStats.capacity > 0u)
+            ? (100.0 * static_cast<double>(sharcStats.occupiedCells) / static_cast<double>(sharcStats.capacity))
+            : 0.0;
+        ImGui::TextDisabled("SHaRC: %s | Update: %ux%u | Cells: %u / %u (%.1f%%) | %.1f MiB",
+                            sharcStats.activeThisFrame ? "Active" : "Idle", sharcStats.updateExtent.width,
+                            sharcStats.updateExtent.height, sharcStats.occupiedCells, sharcStats.capacity, occPct,
+                            static_cast<double>(sharcStats.allocatedBufferBytes) / (1024.0 * 1024.0));
+
+        ImGui::Checkbox("Update SHaRC cache", &sharcSettings.updateCache);
+        ImGui::Checkbox("Material demodulation", &sharcSettings.materialDemodulation);
+        int capLog2 = static_cast<int>(sharcSettings.capacityLog2);
+        if (ImGui::SliderInt("Capacity (2^N)", &capLog2, 18, 22)) {
+            sharcSettings.capacityLog2 = static_cast<uint32_t>(capLog2);
+        }
+        int downscale = static_cast<int>(sharcSettings.downscaleFactor);
+        if (ImGui::SliderInt("Update downscale", &downscale, 1, 10)) {
+            sharcSettings.downscaleFactor = static_cast<uint32_t>(downscale);
+        }
+        int bounces = static_cast<int>(sharcSettings.updateMaxBounces);
+        if (ImGui::SliderInt("Update max bounces", &bounces, 2, 6)) {
+            sharcSettings.updateMaxBounces = static_cast<uint32_t>(bounces);
+        }
+        ImGui::SliderFloat("Scene scale", &sharcSettings.sceneScale, 5.0f, 100.0f, "%.1f");
+        ImGui::SliderFloat("Grid level bias", &sharcSettings.levelBias, -2.0f, 2.0f, "%.2f");
+        int accumFrames = static_cast<int>(sharcSettings.accumulationFrameNum);
+        if (ImGui::SliderInt("Accumulation frames", &accumFrames, 1, 120)) {
+            sharcSettings.accumulationFrameNum = static_cast<uint32_t>(accumFrames);
+        }
+        int staleFrames = static_cast<int>(sharcSettings.staleFrameNumMax);
+        if (ImGui::SliderInt("Stale eviction frames", &staleFrames, 8, 256)) {
+            sharcSettings.staleFrameNumMax = static_cast<uint32_t>(staleFrames);
+        }
+        ImGui::SliderFloat("Update roughness floor", &sharcSettings.roughnessThreshold, 0.0f, 1.0f, "%.2f");
+        if (ImGui::Button("Clear SHaRC cache")) {
+            sharcSettings.requestClearNextFrame = true;
+        }
     }
 #endif
 }

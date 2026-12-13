@@ -436,6 +436,12 @@ if (WIN32)
 endif ()
 add_library(ThirdParty::nrc ALIAS ThirdPartyNrc)
 
+# --- NVIDIA SHaRC 1.8.3 (vendored under ThirdParty/_deps/src/sharc; header-only shader library) ---
+set(ENGINE_SHARC_ROOT "${ENGINE_TP_SRC}/sharc")
+add_library(ThirdPartySharc INTERFACE)
+target_include_directories(ThirdPartySharc SYSTEM INTERFACE "${ENGINE_SHARC_ROOT}/include")
+add_library(ThirdParty::sharc ALIAS ThirdPartySharc)
+
 # ------------------------------------------------------------------------------
 set(IMGUI_SOURCES
         ${imgui_SOURCE_DIR}/imgui.cpp

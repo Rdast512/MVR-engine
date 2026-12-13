@@ -27,6 +27,7 @@ public:
     {
         std::optional<std::pair<std::filesystem::path, glm::vec3>> load;
         std::optional<EntityId> unload;
+        std::optional<LightingPreset> applyPreset;
     };
 
     struct FrameStats
@@ -57,13 +58,14 @@ public:
     void onSwapchainRecreated();
     [[nodiscard]] PendingAction
     drawFrame(const FrameStats& stats, DebugViewSettings& debugView, uint32_t availableDebugFeatures,
-              CullingSettings& cullingSettings, const CullingStats& cullingStats, AsyncComputeSettings& asyncSettings,
-              const AsyncComputeStatus& asyncStatus, const PtlasStats& ptlasStats,
+              LightingPreset activePreset, CullingSettings& cullingSettings, const CullingStats& cullingStats,
+              AsyncComputeSettings& asyncSettings, const AsyncComputeStatus& asyncStatus, const PtlasStats& ptlasStats,
               DirectLightingSettings& directSettings, const DirectLightingStats& directStats,
               IndirectLightingSettings& indirectSettings, const IndirectLightingStats& indirectStats,
-              NrcSettings& nrcSettings, const NrcStats& nrcStats, DenoiserSettings& denoiserSettings,
-              NrdSettings& nrdSettings, const DenoiserStatus& denoiserStatus, PostProcessSettings& postSettings,
-              const PostProcessStats& postStats);
+              RestirGiSettings& restirGiSettings, const RestirGiStats& restirGiStats, NrcSettings& nrcSettings,
+              const NrcStats& nrcStats, SharcSettings& sharcSettings, const SharcStats& sharcStats,
+              DenoiserSettings& denoiserSettings, NrdSettings& nrdSettings, const DenoiserStatus& denoiserStatus,
+              PostProcessSettings& postSettings, const PostProcessStats& postStats);
     void setLoadStatus(std::string message, bool isError);
     void scanFolder();
 
@@ -75,13 +77,21 @@ private:
     void drawLoadedModelsPanel();
     void drawAssetsPanel() const;
     void drawDebugViewPanel(DebugViewSettings& debugView, uint32_t availableDebugFeatures);
+    void drawLightingPresetsPanel(LightingPreset activePreset, CullingSettings& cullingSettings,
+                                  AsyncComputeSettings& asyncSettings, const AsyncComputeStatus& asyncStatus,
+                                  DirectLightingSettings& directSettings, IndirectLightingSettings& indirectSettings,
+                                  NrcSettings& nrcSettings, const NrcStats& nrcStats, const SharcStats& sharcStats,
+                                  DenoiserSettings& denoiserSettings, const DenoiserStatus& denoiserStatus,
+                                  PostProcessSettings& postSettings);
     void drawCullingPanel(CullingSettings& cullingSettings, const CullingStats& cullingStats,
                           AsyncComputeSettings& asyncSettings, const AsyncComputeStatus& asyncStatus,
                           const PtlasStats& ptlasStats) const;
     void drawDirectLightingPanel(DirectLightingSettings& directSettings, const DirectLightingStats& directStats) const;
     void drawIndirectLightingPanel(IndirectLightingSettings& indirectSettings,
-                                   const IndirectLightingStats& indirectStats) const;
-    void drawRadianceCachePanel(NrcSettings& nrcSettings, const NrcStats& nrcStats) const;
+                                   const IndirectLightingStats& indirectStats, RestirGiSettings& restirGiSettings,
+                                   const RestirGiStats& restirGiStats) const;
+    void drawRadianceCachePanel(NrcSettings& nrcSettings, const NrcStats& nrcStats, SharcSettings& sharcSettings,
+                                const SharcStats& sharcStats) const;
     void drawDenoiserPanel(DenoiserSettings& denoiserSettings, NrdSettings& nrdSettings,
                            const DenoiserStatus& denoiserStatus) const;
     void drawPostProcessPanel(PostProcessSettings& postSettings, const PostProcessStats& postStats) const;
@@ -110,4 +120,5 @@ private:
     bool isLoadStatusError = false;
     bool hasPendingLoad = false;
     std::optional<EntityId> pendingUnload;
+    std::optional<LightingPreset> pendingPreset;
 };

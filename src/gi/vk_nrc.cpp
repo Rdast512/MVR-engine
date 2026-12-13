@@ -39,6 +39,7 @@ namespace
     constexpr uint32_t kNrcResolveFlagWriteDebugView = 1u << 1;
     constexpr uint32_t kNrcResolveFlagDirectCacheView = 1u << 2;
     constexpr uint32_t kNrcResolveFlagFireflyClamp = 1u << 3;
+    constexpr uint32_t kNrcResolveFlagWriteGiReservoir = 1u << 4;
 
     // Mirrored in shaders/gi/nrc.slang (GpuNrcData, scalar layout)
     struct GpuNrcData
@@ -92,8 +93,9 @@ namespace
     {
         uint64_t frameRoot = 0;
         uint64_t nrcData = 0;
+        uint64_t giConstants = 0;
         uint32_t indirectRadianceStorage = kNoneIndex;
-        uint32_t combinedRadianceStorage = kNoneIndex;
+        uint32_t primaryCacheStorage = kNoneIndex;
         uint32_t indirectDemodDiffStorage = kNoneIndex;
         uint32_t indirectDemodSpecStorage = kNoneIndex;
         uint32_t indirectDiffFracSampled = kNoneIndex;
@@ -101,7 +103,9 @@ namespace
         float demodExposure = 1.0f;
         float maxBounceRadiance = 20.0f;
     };
-    static_assert(sizeof(NrcResolvePushData) == 48);
+    static_assert(offsetof(NrcResolvePushData, giConstants) == 16);
+    static_assert(offsetof(NrcResolvePushData, indirectRadianceStorage) == 24);
+    static_assert(sizeof(NrcResolvePushData) == 56);
 
     [[nodiscard]] constexpr uint32_t divCeil(uint32_t value, uint32_t divisor) noexcept
     {
@@ -656,13 +660,16 @@ void NrcRadianceCache::beginFrame(uint32_t /*frameSlot*/, vk::Extent2D renderExt
 {
     ZoneScopedN("NrcRadianceCache::beginFrame");
     const bool isNrcDebug = (activeDebugView == DebugView::NrcCache);
+    const bool primaryCacheMode =
+        !indirectEnabled && !isNrcDebug && settings.primaryCacheWhenIndirectOff && !unbiasedAccumulation;
     // Pause-not-destroy: when Off (or unbiased multi-bounce Accumulation GT), skip all NRC passes at 0.00 ms
-    const bool wantActive = available && (settings.mode == RadianceCacheMode::Nrc) && (indirectEnabled || isNrcDebug) &&
-        (!unbiasedAccumulation || isNrcDebug);
+    const bool wantActive = available && (settings.mode == RadianceCacheMode::Nrc) &&
+        (indirectEnabled || isNrcDebug || primaryCacheMode) && (!unbiasedAccumulation || isNrcDebug);
 
     if (!wantActive) {
         activeThisFrame = false;
         directCacheViewThisFrame = false;
+        primaryCacheModeThisFrame = false;
         lastStats.activeThisFrame = false;
         lastStats.paused = configured;
         TracyPlot("GI/NrcActive", 0LL);
@@ -675,6 +682,7 @@ void NrcRadianceCache::beginFrame(uint32_t /*frameSlot*/, vk::Extent2D renderExt
     if (!ensureConfigured(renderExtent, sceneBoundsMin, sceneBoundsMax, forceReset)) {
         activeThisFrame = false;
         directCacheViewThisFrame = false;
+        primaryCacheModeThisFrame = false;
         lastStats.activeThisFrame = false;
         lastStats.paused = configured;
         TracyPlot("GI/NrcActive", 0LL);
@@ -688,8 +696,9 @@ void NrcRadianceCache::beginFrame(uint32_t /*frameSlot*/, vk::Extent2D renderExt
     trainDims.y = std::clamp(trainDims.y, 1u, configuredTrainingExtent.height);
     usedTrainingExtent = vk::Extent2D{trainDims.x, trainDims.y};
 
-    // DebugView::NrcCache param == 0 queries vertex 0 directly (DirectCacheView); param == 1 shows bounce-1 delta
-    directCacheViewThisFrame = isNrcDebug && (debugParam == 0u);
+    // DebugView::NrcCache param == 0 or primaryCacheMode queries vertex 0 directly (DirectCacheView)
+    primaryCacheModeThisFrame = primaryCacheMode;
+    directCacheViewThisFrame = (isNrcDebug && (debugParam == 0u)) || primaryCacheMode;
 
     nrc::FrameSettings fs{};
     fs.maxExpectedAverageRadianceValue = std::clamp(settings.maxExpectedAverageRadiance, 0.05f, 100.0f);
@@ -896,9 +905,11 @@ void NrcRadianceCache::recordResolve(const vk::raii::CommandBuffer& cmd, uint32_
         };
     };
 
-    if (!inputs.directCacheView) {
+    const bool doGiReservoir = !inputs.directCacheView && inputs.writeGiReservoir && (inputs.giConstantsAddress != 0u);
+    if (inputs.directCacheView) {
+        pushToGeneral(inputs.primaryCacheImage, false);
+    } else if (!doGiReservoir) {
         pushToGeneral(inputs.indirectRadianceImage, true);
-        pushToGeneral(inputs.combinedRadianceImage, true);
         if (inputs.writeNrdDemod) {
             pushToGeneral(inputs.indirectDemodDiffImage, true);
             pushToGeneral(inputs.indirectDemodSpecImage, true);
@@ -920,7 +931,7 @@ void NrcRadianceCache::recordResolve(const vk::raii::CommandBuffer& cmd, uint32_
     cmd.bindShadersEXT(vk::ShaderStageFlagBits::eCompute, *resolveShader);
 
     uint32_t flags = 0u;
-    if (inputs.writeNrdDemod && !inputs.directCacheView) {
+    if (inputs.writeNrdDemod && !inputs.directCacheView && !doGiReservoir) {
         flags |= kNrcResolveFlagWriteNrdDemod;
     }
     if (inputs.writeDebugView) {
@@ -932,18 +943,26 @@ void NrcRadianceCache::recordResolve(const vk::raii::CommandBuffer& cmd, uint32_
     if (inputs.enableFireflyClamp) {
         flags |= kNrcResolveFlagFireflyClamp;
     }
+    if (doGiReservoir) {
+        flags |= kNrcResolveFlagWriteGiReservoir;
+    }
 
     const NrcResolvePushData push{
         .frameRoot = inputs.frameRootAddress,
         .nrcData = nrcDataBuffers[frameSlot].address,
-        .indirectRadianceStorage = inputs.directCacheView ? kNoneIndex : inputs.indirectRadianceStorage,
-        .combinedRadianceStorage = inputs.directCacheView ? kNoneIndex : inputs.combinedRadianceStorage,
-        .indirectDemodDiffStorage =
-            (inputs.writeNrdDemod && !inputs.directCacheView) ? inputs.indirectDemodDiffStorage : kNoneIndex,
-        .indirectDemodSpecStorage =
-            (inputs.writeNrdDemod && !inputs.directCacheView) ? inputs.indirectDemodSpecStorage : kNoneIndex,
-        .indirectDiffFracSampled =
-            (inputs.writeNrdDemod && !inputs.directCacheView) ? inputs.indirectDiffFracSampled : kNoneIndex,
+        .giConstants = doGiReservoir ? inputs.giConstantsAddress : 0u,
+        .indirectRadianceStorage =
+            (inputs.directCacheView || doGiReservoir) ? kNoneIndex : inputs.indirectRadianceStorage,
+        .primaryCacheStorage = inputs.directCacheView ? inputs.primaryCacheStorage : kNoneIndex,
+        .indirectDemodDiffStorage = (inputs.writeNrdDemod && !inputs.directCacheView && !doGiReservoir)
+            ? inputs.indirectDemodDiffStorage
+            : kNoneIndex,
+        .indirectDemodSpecStorage = (inputs.writeNrdDemod && !inputs.directCacheView && !doGiReservoir)
+            ? inputs.indirectDemodSpecStorage
+            : kNoneIndex,
+        .indirectDiffFracSampled = (inputs.writeNrdDemod && !inputs.directCacheView && !doGiReservoir)
+            ? inputs.indirectDiffFracSampled
+            : kNoneIndex,
         .flags = flags,
         .demodExposure = inputs.demodExposure,
         .maxBounceRadiance = inputs.maxBounceRadiance,
@@ -972,9 +991,10 @@ void NrcRadianceCache::recordResolve(const vk::raii::CommandBuffer& cmd, uint32_
         };
     };
 
-    if (!inputs.directCacheView) {
+    if (inputs.directCacheView) {
+        pushToRead(inputs.primaryCacheImage);
+    } else if (!doGiReservoir) {
         pushToRead(inputs.indirectRadianceImage);
-        pushToRead(inputs.combinedRadianceImage);
         if (inputs.writeNrdDemod) {
             pushToRead(inputs.indirectDemodDiffImage);
             pushToRead(inputs.indirectDemodSpecImage);

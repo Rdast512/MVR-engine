@@ -6,24 +6,27 @@
 #include "core/debug.slang"
 #include "core/frame.slang"
 #include "gi/nrc.slang"
+#include "lighting/rtxdi_gi_common.slang"
 #include "raytracing/payload.slang"
 
-// M4.2 Custom NRC 0.16 BDA resolve pass.
+// M4.2/M4.4 Custom NRC 0.16 BDA resolve pass.
 // Reads QueryPathInfo + QueryRadiance (12-byte scalar float3 stride), unpacks inferred multi-bounce radiance,
-// and adds prefixThroughput * queryRadiance into indirectRadiance, combinedRadiance, optional NRD demod diff/spec,
-// or writes DebugView::NrcCache / DebugView::RtIndirect into resolvedColor.
+// and adds prefixThroughput * queryRadiance into indirectRadiance + optional NRD demod diff/spec, OR adds into
+// the initial ReSTIR GI reservoir, OR writes primary-cache irradiance / DebugView::NrcCache / DebugView::RtIndirect.
 
-static const uint kNrcResolveFlagWriteNrdDemod   = 1u << 0;
-static const uint kNrcResolveFlagWriteDebugView  = 1u << 1;
-static const uint kNrcResolveFlagDirectCacheView = 1u << 2;
-static const uint kNrcResolveFlagFireflyClamp    = 1u << 3;
+static const uint kNrcResolveFlagWriteNrdDemod     = 1u << 0;
+static const uint kNrcResolveFlagWriteDebugView    = 1u << 1;
+static const uint kNrcResolveFlagDirectCacheView   = 1u << 2;
+static const uint kNrcResolveFlagFireflyClamp      = 1u << 3;
+static const uint kNrcResolveFlagWriteGiReservoir  = 1u << 4;
 
 struct NrcResolvePushData
 {
     uint64_t frameRoot;
     uint64_t nrcData;
+    uint64_t giConstants;
     uint indirectRadianceStorage;
-    uint combinedRadianceStorage;
+    uint primaryCacheStorage;
     uint indirectDemodDiffStorage;
     uint indirectDemodSpecStorage;
     uint indirectDiffFracSampled;
@@ -56,6 +59,7 @@ void nrcResolveMain(uint3 tid : SV_DispatchThreadID)
     const bool writeNrd = (push.flags & kNrcResolveFlagWriteNrdDemod) != 0u;
     const bool writeDebug = (push.flags & kNrcResolveFlagWriteDebugView) != 0u;
     const bool applyClamp = (push.flags & kNrcResolveFlagFireflyClamp) != 0u && push.maxBounceRadiance > 0.0;
+    const bool writeGiReservoir = (push.flags & kNrcResolveFlagWriteGiReservoir) != 0u && push.giConstants != 0;
 
     const uint pathIdx =
         NrcCalculateQueryPathIndex(nrcData.constants.frameDimensions, pix, 0u, nrcData.constants.samplesPerPixel);
@@ -80,7 +84,38 @@ void nrcResolveMain(uint3 tid : SV_DispatchThreadID)
 
     if (directCacheView)
     {
+        if (push.primaryCacheStorage != kNoneIndex)
+        {
+            rwTex2DFloat4(push.primaryCacheStorage)[pix] = float4(nrcContrib, 0.0);
+        }
         if (writeDebug && targets.resolvedColorStorage != kNoneIndex)
+        {
+            const float scale = debugScale(root);
+            const uint channel = debugChannel(root);
+            const float3 outColor = debugApplyChannel(float4(nrcContrib * scale, 1.0), channel);
+            rwTex2DFloat4(targets.resolvedColorStorage)[pix] = float4(outColor, 1.0);
+        }
+        return;
+    }
+
+    if (writeGiReservoir)
+    {
+        const RtxdiGiGpuConstants gi = bdaPtr<RtxdiGiGpuConstants>(push.giConstants)[0];
+        gRtxdiGiReservoirs = rtxdiGiMakeReservoirView(gi);
+        const uint2 resPos = RTXDI_PixelPosToReservoirPos(pix, gi.runtimeParams.activeCheckerboardField);
+        RTXDI_GIReservoir res = RTXDI_LoadGIReservoir(gi.reservoirBufferParams, resPos,
+                                                      gi.bufferIndices.secondarySurfaceReSTIRDIOutputBufferIndex);
+        if (RTXDI_IsValidGIReservoir(res) && any(nrcContrib > float3(0.0, 0.0, 0.0)))
+        {
+            res.radiance = max(res.radiance + nrcContrib, float3(0.0, 0.0, 0.0));
+            if (applyClamp)
+            {
+                res.radiance = ptClampRadiance(res.radiance, push.maxBounceRadiance);
+            }
+            RTXDI_StoreGIReservoir(res, gi.reservoirBufferParams, resPos,
+                                   gi.bufferIndices.secondarySurfaceReSTIRDIOutputBufferIndex);
+        }
+        if (writeDebug && targets.resolvedColorStorage != kNoneIndex && debugMode(root) == kDebugViewNrcCache)
         {
             const float scale = debugScale(root);
             const uint channel = debugChannel(root);
@@ -96,13 +131,6 @@ void nrcResolveMain(uint3 tid : SV_DispatchThreadID)
         indirectVal = rwTex2DFloat4(push.indirectRadianceStorage)[pix];
         indirectVal.rgb = max(indirectVal.rgb + nrcContrib, float3(0.0, 0.0, 0.0));
         rwTex2DFloat4(push.indirectRadianceStorage)[pix] = indirectVal;
-    }
-
-    if (push.combinedRadianceStorage != kNoneIndex)
-    {
-        float4 combinedVal = rwTex2DFloat4(push.combinedRadianceStorage)[pix];
-        combinedVal.rgb = max(combinedVal.rgb + nrcContrib, float3(0.0, 0.0, 0.0));
-        rwTex2DFloat4(push.combinedRadianceStorage)[pix] = combinedVal;
     }
 
     float3 diffFrac = float3(1.0, 1.0, 1.0);

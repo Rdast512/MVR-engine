@@ -289,7 +289,7 @@ int Engine::run()
                            e.button.button == SDL_BUTTON_LEFT) {
                     // SDL may drop relative mode on focus loss until a click
                     setGameFocus(true);
-                } else if (e.type == SDL_EVENT_MOUSE_MOTION && !ui->isOpen()) {
+                } else if (e.type == SDL_EVENT_MOUSE_MOTION && !ui->isOpen() && !checkActive) {
                     camera->rotate(-e.motion.xrel, e.motion.yrel);
                 } else if (e.type == SDL_EVENT_MOUSE_WHEEL && !ui->isOpen()) {
                     camera->addFov(-e.wheel.y * 2.0f); // scroll up = zoom in (narrower FOV)
@@ -314,12 +314,16 @@ int Engine::run()
         if (ui->isEnabled() && !checkActive) {
             const EngineUi::PendingAction action = ui->drawFrame(
                 {.fps = fps, .frameMs = frameMs}, renderer->debugView, renderer->availableDebugFeatures(),
-                renderer->cullingSettings(), renderer->cullingStats(), renderer->asyncComputeSettings(),
-                renderer->asyncComputeStatus(), renderer->ptlasStats(), renderer->directLightingSettings(),
-                renderer->directLightingStats(), renderer->indirectLightingSettings(),
-                renderer->indirectLightingStats(), renderer->nrcSettings(), renderer->nrcStats(),
-                renderer->denoiserSettings(), renderer->nrdSettings(), renderer->denoiserStatus(),
-                renderer->postProcessSettings(), renderer->postProcessStats());
+                renderer->activeLightingPreset(), renderer->cullingSettings(), renderer->cullingStats(),
+                renderer->asyncComputeSettings(), renderer->asyncComputeStatus(), renderer->ptlasStats(),
+                renderer->directLightingSettings(), renderer->directLightingStats(),
+                renderer->indirectLightingSettings(), renderer->indirectLightingStats(), renderer->restirGiSettings(),
+                renderer->restirGiStats(), renderer->nrcSettings(), renderer->nrcStats(), renderer->sharcSettings(),
+                renderer->sharcStats(), renderer->denoiserSettings(), renderer->nrdSettings(),
+                renderer->denoiserStatus(), renderer->postProcessSettings(), renderer->postProcessStats());
+            if (action.applyPreset) {
+                renderer->applyLightingPreset(*action.applyPreset);
+            }
             if (action.unload) {
                 unloadModel(*action.unload);
             }

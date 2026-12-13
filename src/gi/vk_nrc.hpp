@@ -20,6 +20,7 @@ enum class RadianceCacheMode : uint32_t
 {
     Off = 0,
     Nrc = 1,
+    Sharc = 2,
     Count,
 };
 
@@ -30,6 +31,8 @@ enum class RadianceCacheMode : uint32_t
         return "Off (0 ms)";
     case RadianceCacheMode::Nrc:
         return "NRC (Neural)";
+    case RadianceCacheMode::Sharc:
+        return "SHaRC (Spatial Hash)";
     case RadianceCacheMode::Count:
         break;
     }
@@ -49,6 +52,7 @@ struct NrcSettings
     bool skipDeltaVertices = false;
     uint32_t maxTrainingPathVertices = 8u; // 7 real bounces + 1 sentinel slot
     float smallestResolvableFeatureSize = 0.01f;
+    bool primaryCacheWhenIndirectOff = false; // 0-bounce primary NRC query (modulated by Material AO in combine)
     bool requestResetNextFrame = false;
 };
 
@@ -84,11 +88,12 @@ struct NrcUpdateInputs
 struct NrcResolveInputs
 {
     vk::DeviceAddress frameRootAddress = 0;
+    vk::DeviceAddress giConstantsAddress = 0;
     vk::Extent2D renderExtent{};
     vk::Image indirectRadianceImage = nullptr;
     uint32_t indirectRadianceStorage = kNoneIndex;
-    vk::Image combinedRadianceImage = nullptr;
-    uint32_t combinedRadianceStorage = kNoneIndex;
+    vk::Image primaryCacheImage = nullptr;
+    uint32_t primaryCacheStorage = kNoneIndex;
     vk::Image indirectDemodDiffImage = nullptr;
     uint32_t indirectDemodDiffStorage = kNoneIndex;
     vk::Image indirectDemodSpecImage = nullptr;
@@ -100,6 +105,7 @@ struct NrcResolveInputs
     bool writeNrdDemod = false;
     bool writeDebugView = false;
     bool directCacheView = false;
+    bool writeGiReservoir = false;
     bool enableFireflyClamp = true;
 };
 
@@ -147,6 +153,7 @@ public:
     [[nodiscard]] bool isAvailable() const noexcept { return available; }
     [[nodiscard]] bool isActiveThisFrame() const noexcept { return activeThisFrame; }
     [[nodiscard]] bool isDirectCacheViewThisFrame() const noexcept { return directCacheViewThisFrame; }
+    [[nodiscard]] bool isPrimaryCacheModeThisFrame() const noexcept { return primaryCacheModeThisFrame; }
     [[nodiscard]] bool hostWaitFallbackEnabled() const noexcept { return hostWaitFallback; }
     [[nodiscard]] vk::DeviceAddress nrcDataAddress(uint32_t frameSlot) const noexcept
     {
@@ -197,6 +204,7 @@ private:
     bool configured = false;
     bool activeThisFrame = false;
     bool directCacheViewThisFrame = false;
+    bool primaryCacheModeThisFrame = false;
     bool hostWaitFallback = false;
     vk::Extent2D configuredFrameExtent{};
     vk::Extent2D configuredTrainingExtent{};

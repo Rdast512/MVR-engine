@@ -1,6 +1,9 @@
 #pragma once
 #include "../gi/vk_nrc.hpp"
+#include "../gi/vk_sharc.hpp"
+#include "../lighting/vk_combine.hpp"
 #include "../lighting/vk_indirect_pt.hpp"
+#include "../lighting/vk_restir_gi.hpp"
 #include "../lighting/vk_rtxdi.hpp"
 #include "../post/vk_dlss_rr.hpp"
 #include "../post/vk_nrd.hpp"
@@ -39,6 +42,29 @@ struct AsyncComputeStatus
     bool activeThisFrame = false;
     uint64_t timelineValue = 0;
 };
+
+enum class LightingPreset : uint32_t
+{
+    OurDefault = 0, // Streaming RIS + Raw 1-Bounce PT + DLSS-RR (preserves active Radiance Cache)
+    RtxdiDiGi = 1, // ReSTIR DI (T+S, Pairwise) + ReSTIR GI (T+S) + DLSS-RR w/ boiling+perm (preserves Cache)
+    SolisLike = 2, // ReSTIR DI (H=20, S=1/R=32, Pairwise) + Raw 1-Bounce PT + NRD ReLAX + conf (preserves Cache)
+    Custom = 3,
+};
+
+[[nodiscard]] constexpr std::string_view lightingPresetName(LightingPreset preset) noexcept
+{
+    switch (preset) {
+    case LightingPreset::OurDefault:
+        return "Our Default (Streaming RIS)";
+    case LightingPreset::RtxdiDiGi:
+        return "RTXDI (DI + GI)";
+    case LightingPreset::SolisLike:
+        return "Solis-Like (ReSTIR DI + NRD ReLAX)";
+    case LightingPreset::Custom:
+        return "Custom";
+    }
+    return "Custom";
+}
 
 enum class DenoiserMode : uint32_t
 {
@@ -132,9 +158,17 @@ public:
     [[nodiscard]] IndirectLightingSettings& indirectLightingSettings() noexcept { return indirectPt.settings; }
     [[nodiscard]] const IndirectLightingStats& indirectLightingStats() const noexcept { return indirectPt.stats(); }
     [[nodiscard]] const IndirectPathTracer& getIndirectPathTracer() const noexcept { return indirectPt; }
+    [[nodiscard]] RestirGiSettings& restirGiSettings() noexcept { return restirGi.settings; }
+    [[nodiscard]] const RestirGiStats& restirGiStats() const noexcept { return restirGi.stats(); }
+    [[nodiscard]] const RestirGi& getRestirGi() const noexcept { return restirGi; }
     [[nodiscard]] NrcSettings& nrcSettings() noexcept { return nrc.settings; }
     [[nodiscard]] const NrcStats& nrcStats() const noexcept { return nrc.stats(); }
     [[nodiscard]] const NrcRadianceCache& getNrc() const noexcept { return nrc; }
+    [[nodiscard]] SharcSettings& sharcSettings() noexcept { return sharc.settings; }
+    [[nodiscard]] const SharcStats& sharcStats() const noexcept { return sharc.stats(); }
+    [[nodiscard]] const SharcRadianceCache& getSharc() const noexcept { return sharc; }
+    void applyLightingPreset(LightingPreset preset) noexcept;
+    [[nodiscard]] LightingPreset activeLightingPreset() const noexcept;
     [[nodiscard]] DenoiserSettings& denoiserSettings() noexcept { return denoiseSettings; }
     [[nodiscard]] NrdSettings& nrdSettings() noexcept { return nrd.settings; }
     [[nodiscard]] DenoiserStatus denoiserStatus() const noexcept;
@@ -182,6 +216,7 @@ private:
     void recordPostRtLightingAndDenoise(const vk::raii::CommandBuffer& cmd);
     void recordPostRtPreNrcTrain(const vk::raii::CommandBuffer& cmd);
     void recordPostNrcResolveAndDenoise(const vk::raii::CommandBuffer& cmd);
+    void recordCombineAndDenoise(const vk::raii::CommandBuffer& cmd);
     void recordCompositeAndPresent(vk::raii::CommandBuffer& cmd, uint32_t imageIndex);
     void computeSceneBounds(glm::vec3& outMin, glm::vec3& outMax) const noexcept;
     void createVisResources();
@@ -209,7 +244,10 @@ private:
     PtlasScene ptlas;
     RtxdiDirectLighting rtxdi;
     IndirectPathTracer indirectPt;
+    RestirGi restirGi;
+    CombinePass combinePass;
     NrcRadianceCache nrc;
+    SharcRadianceCache sharc;
     DlssRayReconstruction dlssRR;
     NrdDenoiser nrd;
     PostProcessor postProcessor;
@@ -238,8 +276,12 @@ private:
     bool runAccumThisFrame = false;
     bool directRunsThisFrame = false;
     bool indirectRunsThisFrame = false;
+    bool restirGiRunsThisFrame = false;
     bool runNrcThisFrame = false;
     bool nrcDirectCacheOnlyThisFrame = false;
+    bool nrcPrimaryCacheRunsThisFrame = false;
+    bool runSharcThisFrame = false;
+    bool sharcDebugOnlyThisFrame = false;
     bool jitterActiveThisFrame = false;
     uint32_t activeDenoisedSampledIdx = kNoneIndex;
     uint32_t activeNoisySampledIdx = kNoneIndex;

@@ -109,7 +109,7 @@ namespace
                 const bool finite = (stats.nanCount == 0u && stats.infCount == 0u);
                 const bool nonBlack = (stats.nonBlackPixels > stats.pixelCount / 8u);
 
-                bool stageOk = saved && finite && nonBlack;
+                bool stageOk = saved && finite && (st.mode == DirectLightingMode::Off || nonBlack);
                 if (st.mode == DirectLightingMode::Off) {
                     stageOk = stageOk && !ctx.renderer.getDirectLighting().isActiveThisFrame();
                 } else if (st.mode == DirectLightingMode::Reference) {

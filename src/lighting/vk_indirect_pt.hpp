@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../Constants.h"
 #include "../core/vk_allocator.hpp"
 #include "../core/vk_descriptors.hpp"
 #include "../core/vk_device.hpp"
@@ -9,6 +10,7 @@
 
 #include <glm/glm.hpp>
 
+#include <array>
 #include <cstdint>
 #include <string_view>
 
@@ -18,6 +20,7 @@ enum class IndirectLightingMode : uint32_t
 {
     Off = 0,
     RawOneBouncePt = 1,
+    RestirGi = 2,
     Count,
 };
 
@@ -28,6 +31,8 @@ enum class IndirectLightingMode : uint32_t
         return "Off (0 ms)";
     case IndirectLightingMode::RawOneBouncePt:
         return "Raw 1-Bounce PT";
+    case IndirectLightingMode::RestirGi:
+        return "ReSTIR GI";
     case IndirectLightingMode::Count:
         break;
     }
@@ -64,23 +69,27 @@ struct IndirectTraceInputs
 {
     vk::DeviceAddress frameRootAddress = 0;
     vk::DeviceAddress worldLightsAddress = 0;
-    vk::DeviceAddress nrcDataAddress = 0;
+    vk::DeviceAddress cacheDataAddress = 0; // GpuNrcData* when nrcActive, GpuSharcData* when sharcActive
+    vk::DeviceAddress giConstantsAddress = 0; // RtxdiGiGpuConstants* when restirGiActive
     vk::Extent2D renderExtent{};
+    uint32_t frameSlot = 0;
     uint32_t totalLightCount = 0;
-    uint32_t directRadianceSampled = kNoneIndex;
     vk::Image resolvedColorImage = nullptr;
     glm::vec3 sunToLight{0.0f, 1.0f, 0.0f};
     glm::vec3 sunRadiance{0.0f, 0.0f, 0.0f};
     float demodExposure = 1.0f;
-    bool directActive = false;
     bool writeNrdDemod = false;
     bool writeDebugView = false;
     bool unbiasedAccumulation = false;
     bool nrcActive = false;
     bool nrcDirectCacheView = false;
+    bool sharcActive = false;
+    bool sharcMaterialDemod = true;
+    bool sharcDebugView = false;
+    bool restirGiActive = false;
 };
 
-// M4.1 Full-resolution raw uncorrelated 1-bounce (and multi-bounce reference) indirect path tracer.
+// M4.1/M4.4 Full-resolution bounce-1 indirect path tracer (raw uncorrelated PT or ReSTIR GI initial sample trace).
 // Lazily allocates GPU targets only when active and releases them cleanly when switched Off (0.00 ms).
 class IndirectPathTracer
 {
@@ -106,17 +115,6 @@ public:
     [[nodiscard]] bool isAllocated() const noexcept { return indirectRadiance.image != nullptr; }
     [[nodiscard]] const IndirectLightingStats& stats() const noexcept { return lastStats; }
 
-    [[nodiscard]] vk::Image combinedRadianceImage() const noexcept { return *combinedRadiance.image; }
-    [[nodiscard]] vk::ImageView combinedRadianceView() const noexcept { return *combinedRadiance.view; }
-    [[nodiscard]] uint32_t combinedRadianceSampledHeapIndex() const noexcept
-    {
-        return combinedRadiance.sampledHeapIndex;
-    }
-    [[nodiscard]] uint32_t combinedRadianceStorageHeapIndex() const noexcept
-    {
-        return combinedRadiance.storageHeapIndex;
-    }
-
     [[nodiscard]] vk::Image indirectRadianceImage() const noexcept { return *indirectRadiance.image; }
     [[nodiscard]] uint32_t indirectRadianceSampledHeapIndex() const noexcept
     {
@@ -129,6 +127,7 @@ public:
 
     [[nodiscard]] vk::Image specHitDistImage() const noexcept { return *specHitDist.image; }
     [[nodiscard]] vk::ImageView specHitDistView() const noexcept { return *specHitDist.view; }
+    [[nodiscard]] uint32_t specHitDistStorageHeapIndex() const noexcept { return specHitDist.storageHeapIndex; }
     [[nodiscard]] vk::Format specHitDistFormat() const noexcept { return vk::Format::eR16Sfloat; }
 
     [[nodiscard]] vk::Image indirectDemodDiffImage() const noexcept { return *indirectDemodDiff.image; }
@@ -178,11 +177,11 @@ private:
 
     vk::Extent2D extent{};
     vk::raii::ShaderEXT pathtraceShader = nullptr;
+    std::array<HostBuffer, MAX_FRAMES_IN_FLIGHT> paramsBuffers;
 
     // Core targets (lazy while IndirectLightingMode != Off)
     TargetImage indirectRadiance; // RGBA16F (pure indirect + bounce-1 hitDist)
     TargetImage specHitDist; // R16_SFLOAT (DLSS-RR pInSpecularHitDistance)
-    TargetImage combinedRadiance; // RGBA16F (direct + indirect + emissive / sky)
 
     // Lazy NRD demodulated indirect targets (allocated only while NRD DemodulatedNrd is active)
     TargetImage indirectDemodDiff; // RGBA16F

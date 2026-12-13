@@ -216,9 +216,10 @@ inline constexpr std::array<DebugViewSpec, std::to_underlying(DebugView::Count)>
      1.0f, nullptr, 0, true},
 
     // Global Illumination
-    {DebugView::SharcCache, "SHaRC cache", "Spatial hash radiance cache lookup", DebugViewCategory::Gi,
-     DebugViewPass::Gi, DebugViewFeature::Sharc, DebugViewControl::Scale | DebugViewControl::Param, 1.0f, "Cascade", 4,
-     false},
+    {DebugView::SharcCache, "SHaRC cache",
+     "SHaRC spatial hash cache (0=Radiance, 1=Voxel Grid, 2=Cascade Level, 3=Collisions, 4=Occupancy)",
+     DebugViewCategory::Gi, DebugViewPass::Gi, DebugViewFeature::Sharc,
+     DebugViewControl::Scale | DebugViewControl::Channels | DebugViewControl::Param, 1.0f, "Mode", 4, true},
     {DebugView::NrcCache, "NRC cache", "Neural radiance cache (0=Direct Cache @ X1, 1=Bounce-1 Query Delta)",
      DebugViewCategory::Gi, DebugViewPass::Gi, DebugViewFeature::Nrc,
      DebugViewControl::Scale | DebugViewControl::Channels | DebugViewControl::Param, 1.0f, "Mode", 1, true},

@@ -7,51 +7,68 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstring>
 #include <format>
 
 namespace
 {
-    constexpr uint32_t kPtFlagDirectActive = 1u << 0;
-    constexpr uint32_t kPtFlagWriteNrdDemod = 1u << 1;
-    constexpr uint32_t kPtFlagWriteDebugView = 1u << 2;
-    constexpr uint32_t kPtFlagSkyEnabled = 1u << 3;
-    constexpr uint32_t kPtFlagFireflyClamp = 1u << 4;
-    constexpr uint32_t kPtFlagNrcActive = 1u << 5;
+    constexpr uint32_t kPtFlagWriteNrdDemod = 1u << 0;
+    constexpr uint32_t kPtFlagWriteDebugView = 1u << 1;
+    constexpr uint32_t kPtFlagSkyEnabled = 1u << 2;
+    constexpr uint32_t kPtFlagFireflyClamp = 1u << 3;
+    constexpr uint32_t kPtFlagNrcActive = 1u << 4;
+    constexpr uint32_t kPtFlagSharcActive = 1u << 5;
+    constexpr uint32_t kPtFlagSharcMaterialDemod = 1u << 6;
+    constexpr uint32_t kPtFlagSharcDebugView = 1u << 7;
+    constexpr uint32_t kPtFlagRestirGiActive = 1u << 8;
 
-    // Must match PathTracePushData in shaders/passes/pathtrace.slang (128 B scalar layout)
-    struct PathTracePushData
+    // Mirrored in shaders/passes/pathtrace.slang (GpuPathTraceParams, 144 B)
+    struct GpuPathTraceParams
     {
-        uint64_t frameRoot = 0;
         uint64_t worldLights = 0;
-        uint64_t nrcData = 0;
+        uint64_t cacheData = 0;
+        uint64_t giConstants = 0;
         uint32_t totalLightCount = 0;
         uint32_t maxBounces = 1;
+
         uint32_t rrStartBounce = 2;
         uint32_t flags = 0;
-
-        uint32_t directRadianceSampled = kNoneIndex;
         uint32_t indirectRadianceStorage = kNoneIndex;
         uint32_t specHitDistStorage = kNoneIndex;
-        uint32_t combinedRadianceStorage = kNoneIndex;
 
         uint32_t indirectDemodDiffStorage = kNoneIndex;
         uint32_t indirectDemodSpecStorage = kNoneIndex;
         uint32_t indirectDiffFracStorage = kNoneIndex;
         float demodExposure = 1.0f;
+
         float maxBounceRadiance = 20.0f;
         float skyIntensity = 0.85f;
+        uint32_t pad0 = 0;
+        uint32_t pad1 = 0;
 
         glm::vec3 sunToLight{0.0f, 1.0f, 0.0f};
+        float pad2 = 0.0f;
         glm::vec3 skyZenithColor{0.18f, 0.42f, 0.85f};
+        float pad3 = 0.0f;
         glm::vec3 skyHorizonColor{0.68f, 0.78f, 0.92f};
+        float pad4 = 0.0f;
         glm::vec3 sunRadiance{0.0f, 0.0f, 0.0f};
+        float pad5 = 0.0f;
     };
-    static_assert(sizeof(PathTracePushData) == 128);
-    static_assert(offsetof(PathTracePushData, nrcData) == 16);
-    static_assert(offsetof(PathTracePushData, directRadianceSampled) == 40);
-    static_assert(offsetof(PathTracePushData, indirectDiffFracStorage) == 64);
-    static_assert(offsetof(PathTracePushData, sunToLight) == 80);
-    static_assert(offsetof(PathTracePushData, sunRadiance) == 116);
+    static_assert(offsetof(GpuPathTraceParams, giConstants) == 16);
+    static_assert(offsetof(GpuPathTraceParams, rrStartBounce) == 32);
+    static_assert(offsetof(GpuPathTraceParams, indirectDemodDiffStorage) == 48);
+    static_assert(offsetof(GpuPathTraceParams, maxBounceRadiance) == 64);
+    static_assert(offsetof(GpuPathTraceParams, sunToLight) == 80);
+    static_assert(offsetof(GpuPathTraceParams, sunRadiance) == 128);
+    static_assert(sizeof(GpuPathTraceParams) == 144);
+
+    struct PathTracePushData
+    {
+        uint64_t frameRoot = 0;
+        uint64_t ptParams = 0;
+    };
+    static_assert(sizeof(PathTracePushData) == 16);
 
     [[nodiscard]] uint32_t divCeil(uint32_t value, uint32_t divisor) noexcept
     {
@@ -65,7 +82,13 @@ IndirectPathTracer::IndirectPathTracer(const Device& deviceIn, const VkAllocator
 {
 }
 
-IndirectPathTracer::~IndirectPathTracer() { release(); }
+IndirectPathTracer::~IndirectPathTracer()
+{
+    release();
+    for (HostBuffer& buf : paramsBuffers) {
+        destroyHostBuffer(allocator.allocator, buf, nullptr);
+    }
+}
 
 void IndirectPathTracer::destroyTargetImage(TargetImage& target) noexcept
 {
@@ -135,7 +158,6 @@ void IndirectPathTracer::ensureCoreTargets(vk::Extent2D renderExtent)
     extent = renderExtent;
     createTargetImage(indirectRadiance, vk::Format::eR16G16B16A16Sfloat, "IndirectRadiance");
     createTargetImage(specHitDist, vk::Format::eR16Sfloat, "SpecHitDistance");
-    createTargetImage(combinedRadiance, vk::Format::eR16G16B16A16Sfloat, "CombinedRadiance");
     destroyNrdDemodTargets();
 
     logInfo(std::format("Allocated IndirectPathTracer targets {}x{}", extent.width, extent.height), "Lighting");
@@ -145,6 +167,10 @@ void IndirectPathTracer::init(const ShaderObjects& shaderObjects)
 {
     ZoneScopedN("IndirectPathTracer::init");
     pathtraceShader = shaderObjects.createComputeShader("pathtrace.spv", "pathtraceMain", "IndirectPathTrace");
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+        paramsBuffers[i] = createHostBuffer(sizeof(GpuPathTraceParams), allocator.allocator, device.vkdevice,
+                                            device.queueFamilyIndices, std::format("PathTraceParams_{}", i), nullptr);
+    }
     logInfo(std::format("IndirectPathTracer initialized (mode={}, maxBounces={})",
                         indirectLightingModeName(settings.mode), settings.maxBounces),
             "Lighting");
@@ -155,7 +181,6 @@ void IndirectPathTracer::release() noexcept
     destroyNrdDemodTargets();
     destroyTargetImage(indirectRadiance);
     destroyTargetImage(specHitDist);
-    destroyTargetImage(combinedRadiance);
     extent = vk::Extent2D{0u, 0u};
     activeThisFrame = false;
     writeNrdDemodThisFrame = false;
@@ -212,7 +237,8 @@ void IndirectPathTracer::beginFrame(vk::Extent2D renderExtent, bool needNrdDemod
 
     lastStats = IndirectLightingStats{
         .activeMode = settings.mode,
-        .activeBounces = std::clamp(settings.maxBounces, 1u, 8u),
+        .activeBounces =
+            (settings.mode == IndirectLightingMode::RestirGi) ? 1u : std::clamp(settings.maxBounces, 1u, 8u),
         .allocated = isAllocated(),
         .nrdDemodAllocated = (indirectDemodDiff.image != nullptr),
     };
@@ -221,11 +247,18 @@ void IndirectPathTracer::beginFrame(vk::Extent2D renderExtent, bool needNrdDemod
 void IndirectPathTracer::recordTrace(const vk::raii::CommandBuffer& cmd, const IndirectTraceInputs& inputs,
                                      [[maybe_unused]] VkTracyContext* tracyCtx) const
 {
-    const bool directCacheOnly = inputs.nrcActive && inputs.nrcDirectCacheView && (inputs.nrcDataAddress != 0u);
-    if (*pathtraceShader == nullptr || (!directCacheOnly && (!activeThisFrame || !isAllocated()))) {
+    const bool directCacheOnly = inputs.nrcActive && inputs.nrcDirectCacheView && (inputs.cacheDataAddress != 0u);
+    const bool sharcDebugOnly = inputs.sharcActive && inputs.sharcDebugView && (inputs.cacheDataAddress != 0u) &&
+        (!activeThisFrame || !isAllocated());
+    const bool restirGiMode = !directCacheOnly && !sharcDebugOnly && inputs.restirGiActive &&
+        (inputs.giConstantsAddress != 0u) && activeThisFrame && isAllocated();
+    const bool writeIndirectTargets =
+        !directCacheOnly && !sharcDebugOnly && !restirGiMode && activeThisFrame && isAllocated();
+    if (*pathtraceShader == nullptr ||
+        (!directCacheOnly && !sharcDebugOnly && !restirGiMode && !writeIndirectTargets)) {
         return;
     }
-    const vk::Extent2D dispatchExtent = directCacheOnly ? inputs.renderExtent : extent;
+    const vk::Extent2D dispatchExtent = (writeIndirectTargets || restirGiMode) ? extent : inputs.renderExtent;
     if (dispatchExtent.width == 0u || dispatchExtent.height == 0u) {
         return;
     }
@@ -239,29 +272,31 @@ void IndirectPathTracer::recordTrace(const vk::raii::CommandBuffer& cmd, const I
 
     const vk::ImageSubresourceRange colorRange{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
     const bool doNrd =
-        !directCacheOnly && writeNrdDemodThisFrame && inputs.writeNrdDemod && (indirectDemodDiff.image != nullptr);
-    // When NRC is active, nrc_resolve writes DebugView::RtIndirect after adding multi-bounce cache radiance
-    const bool doDebug = !directCacheOnly && !inputs.nrcActive && writeDebugViewThisFrame && inputs.writeDebugView &&
+        writeIndirectTargets && writeNrdDemodThisFrame && inputs.writeNrdDemod && (indirectDemodDiff.image != nullptr);
+    const bool doSharcDebug = inputs.sharcActive && inputs.sharcDebugView && (inputs.cacheDataAddress != 0u) &&
         (inputs.resolvedColorImage != vk::Image{});
+    // When NRC or ReSTIR GI is active, nrc_resolve / rtxdi_gi_shade writes DebugView::RtIndirect instead
+    const bool doDebug = doSharcDebug ||
+        (writeIndirectTargets && !inputs.nrcActive && writeDebugViewThisFrame && inputs.writeDebugView &&
+         (inputs.resolvedColorImage != vk::Image{}));
 
-    std::array<vk::Image, 7> writeImages{};
+    std::array<vk::Image, 6> writeImages{};
     uint32_t writeCount = 0u;
-    if (!directCacheOnly) {
+    if (writeIndirectTargets) {
         writeImages[writeCount++] = *indirectRadiance.image;
         writeImages[writeCount++] = *specHitDist.image;
-        writeImages[writeCount++] = *combinedRadiance.image;
         if (doNrd) {
             writeImages[writeCount++] = *indirectDemodDiff.image;
             writeImages[writeCount++] = *indirectDemodSpec.image;
             writeImages[writeCount++] = *indirectDiffFrac.image;
         }
-        if (doDebug) {
-            writeImages[writeCount++] = inputs.resolvedColorImage;
-        }
+    }
+    if (doDebug) {
+        writeImages[writeCount++] = inputs.resolvedColorImage;
     }
 
     if (writeCount > 0u) {
-        std::array<vk::ImageMemoryBarrier2, 7> preBarriers{};
+        std::array<vk::ImageMemoryBarrier2, 6> preBarriers{};
         for (uint32_t i = 0u; i < writeCount; ++i) {
             preBarriers[i] = vk::ImageMemoryBarrier2{
                 .srcStageMask =
@@ -288,55 +323,68 @@ void IndirectPathTracer::recordTrace(const vk::raii::CommandBuffer& cmd, const I
     cmd.bindShadersEXT(vk::ShaderStageFlagBits::eCompute, *pathtraceShader);
 
     uint32_t flags = 0u;
-    if (!directCacheOnly && inputs.directActive && inputs.directRadianceSampled != kNoneIndex) {
-        flags |= kPtFlagDirectActive;
-    }
     if (doNrd) {
         flags |= kPtFlagWriteNrdDemod;
     }
-    if (doDebug) {
+    if (doDebug && !doSharcDebug) {
         flags |= kPtFlagWriteDebugView;
     }
     if (settings.sky.enabled && settings.sky.intensity > 0.0f) {
         flags |= kPtFlagSkyEnabled;
     }
-    // Keep unbiased multi-bounce Accumulation free of firefly clamping bias
+    // Disable firefly clamp during unbiased Accumulation ground truth so multi-bounce reference stays unbiased
     if (settings.enableFireflyClamp && !inputs.unbiasedAccumulation && settings.maxBounceRadiance > 0.0f) {
         flags |= kPtFlagFireflyClamp;
     }
-    if (inputs.nrcActive && inputs.nrcDataAddress != 0u) {
+    if (inputs.nrcActive && inputs.cacheDataAddress != 0u) {
         flags |= kPtFlagNrcActive;
     }
+    if (!inputs.nrcActive && inputs.sharcActive && inputs.cacheDataAddress != 0u) {
+        flags |= kPtFlagSharcActive;
+        if (inputs.sharcMaterialDemod) {
+            flags |= kPtFlagSharcMaterialDemod;
+        }
+        if (doSharcDebug) {
+            flags |= kPtFlagSharcDebugView;
+        }
+    }
+    if (restirGiMode) {
+        flags |= kPtFlagRestirGiActive;
+    }
 
-    const PathTracePushData push{
-        .frameRoot = inputs.frameRootAddress,
+    const GpuPathTraceParams ptParams{
         .worldLights = inputs.worldLightsAddress,
-        .nrcData = inputs.nrcActive ? inputs.nrcDataAddress : 0u,
+        .cacheData = (inputs.nrcActive || inputs.sharcActive) ? inputs.cacheDataAddress : 0u,
+        .giConstants = restirGiMode ? inputs.giConstantsAddress : 0u,
         .totalLightCount = inputs.totalLightCount,
-        .maxBounces = std::clamp(settings.maxBounces, 1u, 8u),
+        .maxBounces = restirGiMode ? 1u : std::clamp(settings.maxBounces, 1u, 8u),
         .rrStartBounce = std::clamp(settings.rrStartBounce, 1u, 8u),
         .flags = flags,
-        .directRadianceSampled = directCacheOnly ? kNoneIndex : inputs.directRadianceSampled,
-        .indirectRadianceStorage = directCacheOnly ? kNoneIndex : indirectRadiance.storageHeapIndex,
-        .specHitDistStorage = directCacheOnly ? kNoneIndex : specHitDist.storageHeapIndex,
-        .combinedRadianceStorage = directCacheOnly ? kNoneIndex : combinedRadiance.storageHeapIndex,
+        .indirectRadianceStorage = writeIndirectTargets ? indirectRadiance.storageHeapIndex : kNoneIndex,
+        .specHitDistStorage = writeIndirectTargets ? specHitDist.storageHeapIndex : kNoneIndex,
         .indirectDemodDiffStorage = doNrd ? indirectDemodDiff.storageHeapIndex : kNoneIndex,
         .indirectDemodSpecStorage = doNrd ? indirectDemodSpec.storageHeapIndex : kNoneIndex,
         .indirectDiffFracStorage = doNrd ? indirectDiffFrac.storageHeapIndex : kNoneIndex,
-        .demodExposure = std::max(inputs.demodExposure, 1e-4f),
-        .maxBounceRadiance = std::max(settings.maxBounceRadiance, 0.0f),
-        .skyIntensity = std::max(settings.sky.intensity, 0.0f),
+        .demodExposure = inputs.demodExposure,
+        .maxBounceRadiance = settings.maxBounceRadiance,
+        .skyIntensity = settings.sky.enabled ? std::max(settings.sky.intensity, 0.0f) : 0.0f,
         .sunToLight = inputs.sunToLight,
         .skyZenithColor = settings.sky.zenithColor,
         .skyHorizonColor = settings.sky.horizonColor,
         .sunRadiance = inputs.sunRadiance,
     };
+    const uint32_t slot = inputs.frameSlot % MAX_FRAMES_IN_FLIGHT;
+    std::memcpy(paramsBuffers[slot].mapped, &ptParams, sizeof(ptParams));
 
+    const PathTracePushData push{
+        .frameRoot = inputs.frameRootAddress,
+        .ptParams = paramsBuffers[slot].address,
+    };
     cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0u, .data = {.address = &push, .size = sizeof(push)}});
     cmd.dispatch(divCeil(dispatchExtent.width, 8u), divCeil(dispatchExtent.height, 8u), 1u);
 
     if (writeCount > 0u) {
-        std::array<vk::ImageMemoryBarrier2, 7> postBarriers{};
+        std::array<vk::ImageMemoryBarrier2, 6> postBarriers{};
         for (uint32_t i = 0u; i < writeCount; ++i) {
             postBarriers[i] = vk::ImageMemoryBarrier2{
                 .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,

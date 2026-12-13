@@ -180,6 +180,8 @@ public:
     {
         return worldLightAddresses[frameNumber & 1u];
     }
+    [[nodiscard]] vk::DeviceAddress neighborOffsetsAddress() const noexcept { return neighborOffsetsBuffer.address; }
+    [[nodiscard]] uint32_t neighborOffsetCapacity() const noexcept { return neighborOffsetCount; }
     [[nodiscard]] uint32_t totalLightCount() const noexcept { return currTotalLightCount; }
     [[nodiscard]] glm::vec3 activeSunToLightDir() const noexcept;
     [[nodiscard]] glm::vec3 activeSunRadiance() const noexcept;

@@ -65,9 +65,11 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
     hizPyramid(device, allocator, descriptorManager), gpuCulling(device, allocator, descriptorManager),
     gbuffer(device, allocator, descriptorManager), ptlas(device, allocator),
     rtxdi(device, allocator, descriptorManager), indirectPt(device, allocator, descriptorManager),
-    nrc(device, allocator, descriptorManager), dlssRR(device, allocator, descriptorManager),
-    nrd(device, allocator, descriptorManager), postProcessor(device, allocator, descriptorManager),
-    tracyContext(tracyContext), tracyComputeContext(tracyComputeContext), imguiEnabled(imguiEnabled)
+    restirGi(device, allocator, descriptorManager), combinePass(device, allocator, descriptorManager),
+    nrc(device, allocator, descriptorManager), sharc(device, allocator, descriptorManager),
+    dlssRR(device, allocator, descriptorManager), nrd(device, allocator, descriptorManager),
+    postProcessor(device, allocator, descriptorManager), tracyContext(tracyContext),
+    tracyComputeContext(tracyComputeContext), imguiEnabled(imguiEnabled)
 {
     dgc.init();
     hizPyramid.init(shaderObjects);
@@ -76,8 +78,11 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
     ptlas.init(shaderObjects);
     rtxdi.init(shaderObjects);
     indirectPt.init(shaderObjects);
+    restirGi.init(shaderObjects);
+    combinePass.init(shaderObjects);
     const bool nrcOk = nrc.init(shaderObjects);
     nrc.settings.mode = nrcOk ? RadianceCacheMode::Nrc : RadianceCacheMode::Off;
+    sharc.init(shaderObjects);
     nrd.init(shaderObjects);
     postProcessor.init(shaderObjects, frameSync.commandBuffers[0]);
     rtDebugShader = shaderObjects.createComputeShader("rt_debug.spv", "rtDebugMain", "RtDebug");
@@ -109,7 +114,22 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
     }
 
     const bool dlssOk = dlssRR.init();
-    denoiseSettings.mode = dlssOk ? DenoiserMode::DlssRR : DenoiserMode::OffNoAA;
+    // Apply 1.0 default preset (Streaming RIS + Raw 1-Bounce PT + DLSS-RR, keeping active Radiance Cache)
+    applyLightingPreset(LightingPreset::OurDefault);
+
+    if (const char* envPreset = std::getenv("ENGINE_LIGHTING_PRESET"); envPreset != nullptr && *envPreset != '\0') {
+        const std::string_view p(envPreset);
+        if (p == "default" || p == "our_default" || p == "streaming_ris") {
+            applyLightingPreset(LightingPreset::OurDefault);
+        } else if (p == "rtxdi" || p == "rtxdi_digi" || p == "digi") {
+            applyLightingPreset(LightingPreset::RtxdiDiGi);
+        } else if (p == "solis" || p == "solis_like") {
+            applyLightingPreset(LightingPreset::SolisLike);
+        }
+        logInfo(std::format("Initial lighting preset from ENGINE_LIGHTING_PRESET='{}': {}", p,
+                            lightingPresetName(activeLightingPreset())),
+                "Renderer");
+    }
 
     if (const char* envDenoiser = std::getenv("ENGINE_DENOISER"); envDenoiser != nullptr && *envDenoiser != '\0') {
         const std::string_view v(envDenoiser);
@@ -175,6 +195,8 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
             indirectPt.settings.mode = IndirectLightingMode::Off;
         } else if (v == "raw" || v == "1bounce" || v == "pt" || v == "1") {
             indirectPt.settings.mode = IndirectLightingMode::RawOneBouncePt;
+        } else if (v == "restir_gi" || v == "restirgi" || v == "gi" || v == "2") {
+            indirectPt.settings.mode = IndirectLightingMode::RestirGi;
         }
         logInfo(std::format("Initial indirect lighting mode from ENGINE_INDIRECT_MODE='{}': {}", v,
                             indirectLightingModeName(indirectPt.settings.mode)),
@@ -191,6 +213,8 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
             nrc.settings.mode = RadianceCacheMode::Off;
         } else if (v == "nrc" || v == "1" || v == "on") {
             nrc.settings.mode = nrc.isAvailable() ? RadianceCacheMode::Nrc : RadianceCacheMode::Off;
+        } else if (v == "sharc" || v == "2") {
+            nrc.settings.mode = sharc.isReady() ? RadianceCacheMode::Sharc : RadianceCacheMode::Off;
         }
         logInfo(std::format("Initial radiance cache from ENGINE_RADIANCE_CACHE='{}': {}", v,
                             radianceCacheModeName(nrc.settings.mode)),
@@ -244,18 +268,141 @@ uint32_t Renderer::availableDebugFeatures() const noexcept
     if (nrc.isAvailable() && nrc.settings.mode == RadianceCacheMode::Nrc) {
         features |= DebugViewFeature::Nrc;
     }
+    if (sharc.isReady() && nrc.settings.mode == RadianceCacheMode::Sharc) {
+        features |= DebugViewFeature::Sharc;
+    }
     return features;
 }
 
 Renderer::~Renderer()
 {
     destroyAccumResources();
+    sharc.release();
     nrc.shutdown();
     nrd.release();
     dlssRR.releaseFeature();
+    combinePass.release();
+    restirGi.release();
     indirectPt.release();
     destroyAttachment(visBuffer);
     destroyAttachment(depthAttachment);
+}
+
+void Renderer::applyLightingPreset(LightingPreset preset) noexcept
+{
+    if (preset == LightingPreset::Custom) {
+        return;
+    }
+
+    // Presets always preserve the user's active Radiance Cache choice (NRC | SHaRC | Off)
+    if (preset == LightingPreset::OurDefault) {
+        rtxdi.settings.mode = DirectLightingMode::StreamingRis;
+        rtxdi.settings.biasCorrection = DirectBiasCorrection::Basic;
+        rtxdi.settings.maxHistoryLength = 6u;
+        rtxdi.settings.spatialSamples = 2u;
+        rtxdi.settings.spatialRadius = 24.0f;
+        rtxdi.settings.enableVisibilityShortcut = false;
+        rtxdi.settings.reuseFinalVisibility = false;
+        rtxdi.settings.enableMaterialSimilarity = true;
+        rtxdi.settings.discountNaiveSamples = false;
+        rtxdi.settings.enableBoilingFilter = true;
+        rtxdi.settings.boilingFilterStrength = 0.2f;
+        rtxdi.settings.enablePermutationSampling = true;
+        rtxdi.settings.enableFinalVisibility = true;
+
+        indirectPt.settings.mode = IndirectLightingMode::RawOneBouncePt;
+        indirectPt.settings.maxBounces = 1u;
+        nrc.settings.primaryCacheWhenIndirectOff = false;
+
+        denoiseSettings.mode = dlssRR.isAvailable() ? DenoiserMode::DlssRR : DenoiserMode::OffNoAA;
+        denoiseSettings.dlssQuality = DlssQuality::Quality;
+        denoiseSettings.autoApplyNrdRestirDefaults = true;
+    } else if (preset == LightingPreset::RtxdiDiGi) {
+        rtxdi.settings.mode = DirectLightingMode::RestirDiTemporalSpatial;
+        rtxdi.settings.biasCorrection = DirectBiasCorrection::Pairwise;
+        rtxdi.settings.maxHistoryLength = 8u;
+        rtxdi.settings.spatialSamples = 2u;
+        rtxdi.settings.spatialRadius = 24.0f;
+        rtxdi.settings.enableVisibilityShortcut = false;
+        rtxdi.settings.reuseFinalVisibility = false;
+        rtxdi.settings.enableMaterialSimilarity = true;
+        rtxdi.settings.discountNaiveSamples = false;
+        rtxdi.settings.enableBoilingFilter = true;
+        rtxdi.settings.boilingFilterStrength = 0.2f;
+        rtxdi.settings.enablePermutationSampling = true;
+        rtxdi.settings.enableFinalVisibility = true;
+
+        indirectPt.settings.mode = IndirectLightingMode::RestirGi;
+        indirectPt.settings.maxBounces = 1u;
+        restirGi.settings.resamplingMode = RestirGiResamplingMode::TemporalAndSpatial;
+        restirGi.settings.maxHistoryLength = 8u;
+        restirGi.settings.maxReservoirAge = 30u;
+        restirGi.settings.biasCorrection = RestirGiBiasCorrection::Basic;
+        restirGi.settings.enableFallbackSampling = true;
+        restirGi.settings.enablePermutationSampling = true;
+        restirGi.settings.enableBoilingFilter = true;
+        restirGi.settings.boilingFilterStrength = 0.2f;
+        restirGi.settings.spatialSamples = 2u;
+        restirGi.settings.spatialRadius = 32.0f;
+        restirGi.settings.enableFinalVisibility = true;
+        nrc.settings.primaryCacheWhenIndirectOff = false;
+
+        denoiseSettings.mode = dlssRR.isAvailable() ? DenoiserMode::DlssRR : DenoiserMode::NrdRelax;
+        denoiseSettings.dlssQuality = DlssQuality::Quality;
+        denoiseSettings.autoApplyNrdRestirDefaults = false;
+    } else if (preset == LightingPreset::SolisLike) {
+        rtxdi.settings.mode = DirectLightingMode::RestirDiTemporalSpatial;
+        rtxdi.settings.biasCorrection = DirectBiasCorrection::Pairwise;
+        rtxdi.settings.maxHistoryLength = 20u;
+        rtxdi.settings.spatialSamples = 1u;
+        rtxdi.settings.spatialRadius = 32.0f;
+        rtxdi.settings.enableVisibilityShortcut = false;
+        rtxdi.settings.reuseFinalVisibility = false;
+        rtxdi.settings.enableMaterialSimilarity = true;
+        rtxdi.settings.discountNaiveSamples = true;
+        rtxdi.settings.enableBoilingFilter = true;
+        rtxdi.settings.boilingFilterStrength = 0.2f;
+        rtxdi.settings.enablePermutationSampling = true;
+        rtxdi.settings.enableFinalVisibility = true;
+
+        indirectPt.settings.mode = IndirectLightingMode::RawOneBouncePt;
+        indirectPt.settings.maxBounces = 1u;
+        nrc.settings.primaryCacheWhenIndirectOff = false;
+
+        denoiseSettings.mode = DenoiserMode::NrdRelax;
+        denoiseSettings.autoApplyNrdRestirDefaults = false;
+        nrd.settings.enableGradientConfidence = true;
+    }
+
+    denoiserResetNextFrame = true;
+    accumSampleCount = 0u;
+    rtxdi.invalidateHistory();
+    restirGi.invalidateHistory();
+}
+
+LightingPreset Renderer::activeLightingPreset() const noexcept
+{
+    const DirectLightingSettings& d = rtxdi.settings;
+    const IndirectLightingSettings& ind = indirectPt.settings;
+    const DenoiserMode dm = denoiseSettings.mode;
+
+    const bool dlssOrOff = (dm == DenoiserMode::DlssRR) || (!dlssRR.isAvailable() && dm == DenoiserMode::OffNoAA);
+    if ((d.mode == DirectLightingMode::StreamingRis || d.mode == DirectLightingMode::RestirDiTemporal) &&
+        ind.mode == IndirectLightingMode::RawOneBouncePt && dlssOrOff) {
+        return LightingPreset::OurDefault;
+    }
+    if (d.mode == DirectLightingMode::RestirDiTemporalSpatial && ind.mode == IndirectLightingMode::RestirGi &&
+        (dm == DenoiserMode::DlssRR || dm == DenoiserMode::NrdRelax)) {
+        return LightingPreset::RtxdiDiGi;
+    }
+    if (d.mode == DirectLightingMode::RestirDiTemporalSpatial && d.maxHistoryLength == 20u && d.spatialSamples == 1u &&
+        !d.enableVisibilityShortcut && !d.reuseFinalVisibility && d.enableMaterialSimilarity &&
+        d.discountNaiveSamples &&
+        (ind.mode == IndirectLightingMode::RawOneBouncePt || ind.mode == IndirectLightingMode::Off) &&
+        dm == DenoiserMode::NrdRelax && nrd.settings.enableGradientConfidence) {
+        return LightingPreset::SolisLike;
+    }
+    return LightingPreset::Custom;
 }
 
 void Renderer::setTracyContext(VkTracyContext* tracyContextIn) { tracyContext = tracyContextIn; }
@@ -341,8 +488,21 @@ uint64_t Renderer::computeLightingStateHash() const noexcept
     hashCombine(h, std::bit_cast<uint32_t>(ind.sky.horizonColor.b));
     hashCombine(h, static_cast<uint64_t>(nrc.settings.mode));
     hashCombine(h, static_cast<uint64_t>(nrc.settings.trainCache));
+    hashCombine(h, static_cast<uint64_t>(nrc.settings.primaryCacheWhenIndirectOff));
     hashCombine(h, static_cast<uint64_t>(nrc.settings.trainingIterations));
     hashCombine(h, std::bit_cast<uint32_t>(nrc.settings.terminationHeuristicThreshold));
+    hashCombine(h, static_cast<uint64_t>(restirGi.settings.resamplingMode));
+    hashCombine(h, static_cast<uint64_t>(restirGi.settings.biasCorrection));
+    hashCombine(h, static_cast<uint64_t>(restirGi.settings.maxHistoryLength));
+    hashCombine(h, static_cast<uint64_t>(restirGi.settings.spatialSamples));
+    hashCombine(h, static_cast<uint64_t>(restirGi.settings.enableBoilingFilter));
+    hashCombine(h, static_cast<uint64_t>(restirGi.settings.enablePermutationSampling));
+    hashCombine(h, static_cast<uint64_t>(restirGi.settings.enableFinalVisibility));
+    hashCombine(h, static_cast<uint64_t>(sharc.settings.updateCache));
+    hashCombine(h, static_cast<uint64_t>(sharc.settings.capacityLog2));
+    hashCombine(h, static_cast<uint64_t>(sharc.settings.materialDemodulation));
+    hashCombine(h, std::bit_cast<uint32_t>(sharc.settings.sceneScale));
+    hashCombine(h, std::bit_cast<uint32_t>(sharc.settings.levelBias));
     return h;
 }
 
@@ -530,6 +690,8 @@ void Renderer::recreateRenderResolutionResources(vk::Extent2D newRenderExtent)
     gbuffer.recreate(renderExtent);
     rtxdi.recreate(renderExtent);
     indirectPt.recreate(renderExtent);
+    restirGi.recreate(renderExtent);
+    combinePass.recreate(renderExtent);
     gpuCulling.onResize();
 }
 
@@ -540,8 +702,10 @@ void Renderer::updateDenoiserState()
         return;
     }
 
-    const bool lightingEnabled =
-        (rtxdi.settings.mode != DirectLightingMode::Off) || (indirectPt.settings.mode != IndirectLightingMode::Off);
+    const bool primaryCacheEnabled =
+        nrc.isAvailable() && (nrc.settings.mode == RadianceCacheMode::Nrc) && nrc.settings.primaryCacheWhenIndirectOff;
+    const bool lightingEnabled = (rtxdi.settings.mode != DirectLightingMode::Off) ||
+        (indirectPt.settings.mode != IndirectLightingMode::Off) || primaryCacheEnabled;
     DenoiserMode targetMode = denoiseSettings.mode;
     if (targetMode == DenoiserMode::DlssRR && !dlssRR.isAvailable()) {
         targetMode = DenoiserMode::OffNoAA;
@@ -634,6 +798,7 @@ void Renderer::updateDenoiserState()
         denoiserResetNextFrame = true;
         accumSampleCount = 0u;
         rtxdi.invalidateHistory();
+        restirGi.invalidateHistory();
     } else if (isNrdDenoiserMode(effectiveMode)) {
         // Keep NRD confidence output flag synced with live UI checkbox
         rtxdi.settings.enableConfidenceOutputs =
@@ -645,6 +810,7 @@ void Renderer::updateDenoiserState()
         denoiserResetNextFrame = true;
         accumSampleCount = 0u;
         rtxdi.invalidateHistory();
+        restirGi.invalidateHistory();
     }
 }
 
@@ -812,10 +978,16 @@ void Renderer::drawFrame()
     if (camera.movedThisFrame() || lightingChanged) {
         accumSampleCount = 0u;
     }
+    if (lightingChanged) {
+        denoiserResetNextFrame = true;
+        restirGi.invalidateHistory();
+    }
     if (camera.cutThisFrame()) {
         denoiserResetNextFrame = true;
         rtxdi.invalidateHistory();
+        restirGi.invalidateHistory();
     }
+    TracyPlot("GI/ActivePreset", static_cast<int64_t>(activeLightingPreset()));
 
     vk::Result result{};
     uint32_t imageIndex{0};
@@ -843,7 +1015,9 @@ void Renderer::drawFrame()
     gpuCulling.beginFrame(currentFrame, camera, frameData, hizPyramid, renderExtent);
     ptlas.beginFrame(currentFrame, frameData, scene, assetBuffers);
     const bool nrcRequested = nrc.isAvailable() && (nrc.settings.mode == RadianceCacheMode::Nrc);
-    const bool needWorldLights = (indirectPt.settings.mode != IndirectLightingMode::Off) || nrcRequested;
+    const bool sharcRequested = sharc.isReady() && (nrc.settings.mode == RadianceCacheMode::Sharc);
+    const bool needWorldLights =
+        (indirectPt.settings.mode != IndirectLightingMode::Off) || nrcRequested || sharcRequested;
     rtxdi.beginFrame(currentFrame, frameNumber, renderExtent, scene.lightStore, frameData.sceneVersion(),
                      debugView.view, needWorldLights);
     const bool needNrdDemod =
@@ -863,23 +1037,58 @@ void Renderer::drawFrame()
     }
     nrc.beginFrame(currentFrame, renderExtent, sceneMin, sceneMax, debugView.view, debugView.param,
                    indirectRunsThisFrame, unbiasedAccum);
+    sharc.beginFrame(currentFrame, renderExtent, camera.cameraData.cameraPos, nrc.settings.mode, debugView.view,
+                     indirectRunsThisFrame, unbiasedAccum, frameData.sceneVersion());
 
     runNrcThisFrame = nrc.isActiveThisFrame() && !isRtDebugView && gbuffer.isValid();
-    nrcDirectCacheOnlyThisFrame = runNrcThisFrame && nrc.isDirectCacheViewThisFrame();
+    nrcPrimaryCacheRunsThisFrame =
+        runNrcThisFrame && nrc.isPrimaryCacheModeThisFrame() && (debugView.view != DebugView::NrcCache);
+    nrcDirectCacheOnlyThisFrame = runNrcThisFrame && nrc.isDirectCacheViewThisFrame() && !nrcPrimaryCacheRunsThisFrame;
+    runSharcThisFrame = !runNrcThisFrame && sharc.isActiveThisFrame() && !isRtDebugView && gbuffer.isValid();
+    sharcDebugOnlyThisFrame = runSharcThisFrame && (debugView.view == DebugView::SharcCache) && !indirectRunsThisFrame;
 
-    const bool lightingRuns = !nrcDirectCacheOnlyThisFrame && (directRunsThisFrame || indirectRunsThisFrame);
-    runDlssThisFrame = lightingRuns && (activeDenoiserMode == DenoiserMode::DlssRR) && dlssRR.isReady();
-    runNrdThisFrame = lightingRuns && isNrdDenoiserMode(activeDenoiserMode) && nrd.isReady();
-    runAccumThisFrame =
-        lightingRuns && (activeDenoiserMode == DenoiserMode::OffAccumulation) && (accumOutput.image != nullptr);
+    const bool wantRestirGi = indirectRunsThisFrame && !nrcDirectCacheOnlyThisFrame && !sharcDebugOnlyThisFrame &&
+        (indirectPt.settings.mode == IndirectLightingMode::RestirGi);
+    restirGi.beginFrame(
+        currentFrame,
+        RestirGiFrameInputs{
+            .renderExtent = renderExtent,
+            .frameNumber = frameNumber,
+            .neighborOffsetsAddress = rtxdi.neighborOffsetsAddress(),
+            .neighborOffsetCapacity = rtxdi.neighborOffsetCapacity(),
+            .indirectRadianceStorage = wantRestirGi ? indirectPt.indirectRadianceStorageHeapIndex() : kNoneIndex,
+            .specHitDistStorage = wantRestirGi ? indirectPt.specHitDistStorageHeapIndex() : kNoneIndex,
+            .indirectDemodDiffStorage =
+                (wantRestirGi && needNrdDemod) ? indirectPt.indirectDemodDiffStorageHeapIndex() : kNoneIndex,
+            .indirectDemodSpecStorage =
+                (wantRestirGi && needNrdDemod) ? indirectPt.indirectDemodSpecStorageHeapIndex() : kNoneIndex,
+            .demodExposure = rtxdi.settings.demodExposure,
+            .maxBounceRadiance = indirectPt.settings.maxBounceRadiance,
+            .enabled = wantRestirGi,
+            .writeNrdDemod = wantRestirGi && needNrdDemod,
+            .writeDebugView = wantRestirGi && (debugView.view == DebugView::RtIndirect),
+            .enableFireflyClamp = indirectPt.settings.enableFireflyClamp && !unbiasedAccum,
+        });
+    restirGiRunsThisFrame = wantRestirGi && restirGi.isActiveThisFrame();
 
-    const uint32_t noisySampledIdx = indirectRunsThisFrame
-        ? indirectPt.combinedRadianceSampledHeapIndex()
-        : (directRunsThisFrame ? rtxdi.directRadianceSampledHeapIndex() : kNoneIndex);
+    const bool combineRunsThisFrame =
+        !isRtDebugView && !nrcDirectCacheOnlyThisFrame && !sharcDebugOnlyThisFrame && gbuffer.isValid();
+    combinePass.beginFrame(renderExtent, combineRunsThisFrame && needNrdDemod, nrcPrimaryCacheRunsThisFrame);
+
+    const bool lightingRuns =
+        combineRunsThisFrame && (directRunsThisFrame || indirectRunsThisFrame || nrcPrimaryCacheRunsThisFrame);
+    runDlssThisFrame =
+        lightingRuns && (activeDenoiserMode == DenoiserMode::DlssRR) && dlssRR.isReady() && combinePass.isReady();
+    runNrdThisFrame = lightingRuns && isNrdDenoiserMode(activeDenoiserMode) && nrd.isReady() && combinePass.isReady();
+    runAccumThisFrame = lightingRuns && (activeDenoiserMode == DenoiserMode::OffAccumulation) &&
+        (accumOutput.image != nullptr) && combinePass.isReady();
+
+    const uint32_t noisySampledIdx =
+        (combineRunsThisFrame && combinePass.isReady()) ? combinePass.noisyColorSampledHeapIndex() : kNoneIndex;
     activeNoisySampledIdx = noisySampledIdx;
 
     uint32_t denoisedSampledIdx = kNoneIndex;
-    if (lightingRuns) {
+    if (combineRunsThisFrame && combinePass.isReady()) {
         if (runDlssThisFrame) {
             denoisedSampledIdx = dlssRR.outputSampledHeapIndex();
         } else if (runNrdThisFrame) {
@@ -887,7 +1096,7 @@ void Renderer::drawFrame()
         } else if (runAccumThisFrame) {
             denoisedSampledIdx = accumOutput.sampledHeapIndex;
         } else {
-            // Off - No AA: 0.00 ms direct linear HDR passthrough
+            // Off - No AA or Emissive/Sky-only: 0.00 ms direct linear HDR passthrough
             denoisedSampledIdx = noisySampledIdx;
         }
     }
@@ -928,8 +1137,8 @@ void Renderer::drawFrame()
         const GBuffer::GuideView normG = gbuffer.normalRoughness(frameNumber);
         const GBuffer::GuideView motG = gbuffer.motion(frameNumber);
         const DlssEvalInputs dlssInputs{
-            .noisyColorImage = indirectRunsThisFrame ? indirectPt.combinedRadianceImage() : rtxdi.directRadianceImage(),
-            .noisyColorView = indirectRunsThisFrame ? indirectPt.combinedRadianceView() : rtxdi.directRadianceView(),
+            .noisyColorImage = combinePass.noisyColorImage(),
+            .noisyColorView = combinePass.noisyColorView(),
             .noisyColorFormat = vk::Format::eR16G16B16A16Sfloat,
             .depthImage = *depthAttachment.image,
             .depthView = *depthAttachment.view,
@@ -1549,71 +1758,83 @@ void Renderer::recordPostRtLightingAndDenoise(const vk::raii::CommandBuffer& cmd
             .subresourceRange = colorRange,
         };
         cmd.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &toRead});
-    } else if ((directRunsThisFrame || indirectRunsThisFrame) && gbuffer.isValid()) {
+    } else if (gbuffer.isValid()) {
         // 8b. RTXDI direct lighting (Streaming RIS / ReSTIR DI / Reference) after PTLAS & LightWorld timeline join
-        if (directRunsThisFrame) {
+        if (directRunsThisFrame && !sharcDebugOnlyThisFrame) {
             rtxdi.recordDirectLighting(cmd, currentFrame, frameNumber, frameData.frameRootAddress(currentFrame),
                                        gbuffer.resolvedColorImage(), tracyContext);
         }
 
-        // 8b2. M4.1 full-resolution raw uncorrelated 1-bounce (or multi-bounce reference) indirect path tracing
-        if (indirectRunsThisFrame) {
+        // 8b1. M4.3 SHaRC sparse multi-bounce update + temporal resolve (runs before inline pathtrace query)
+        if (runSharcThisFrame) {
+            const SharcUpdateInputs sharcInputs{
+                .frameRootAddress = frameData.frameRootAddress(currentFrame),
+                .worldLightsAddress = rtxdi.worldLightsAddress(frameNumber),
+                .totalLightCount = rtxdi.totalLightCount(),
+                .frameIndex = frameNumber,
+                .sunToLight = rtxdi.activeSunToLightDir(),
+                .sunRadiance = rtxdi.activeSunRadiance(),
+                .skyZenithColor = indirectPt.settings.sky.zenithColor,
+                .skyHorizonColor = indirectPt.settings.sky.horizonColor,
+                .skyIntensity = indirectPt.settings.sky.intensity,
+                .maxBounceRadiance = indirectPt.settings.maxBounceRadiance,
+                .skyEnabled = indirectPt.settings.sky.enabled,
+                .enableFireflyClamp = indirectPt.settings.enableFireflyClamp,
+            };
+            sharc.recordUpdateAndResolve(cmd, currentFrame, sharcInputs, tracyContext);
+        }
+
+        // 8b2. M4.1/M4.3/M4.4 bounce-1 indirect PT (+ inline SHaRC query/debug or initial ReSTIR GI reservoir)
+        if (restirGiRunsThisFrame) {
+            restirGi.recordClearIfNeeded(cmd);
+        }
+        if (indirectRunsThisFrame || sharcDebugOnlyThisFrame) {
             const IndirectTraceInputs ptInputs{
                 .frameRootAddress = frameData.frameRootAddress(currentFrame),
                 .worldLightsAddress = rtxdi.worldLightsAddress(frameNumber),
-                .nrcDataAddress = 0u,
+                .cacheDataAddress = runSharcThisFrame ? sharc.sharcDataAddress(currentFrame) : 0u,
+                .giConstantsAddress = restirGiRunsThisFrame ? restirGi.constantsAddress(currentFrame) : 0u,
                 .renderExtent = renderExtent,
+                .frameSlot = currentFrame,
                 .totalLightCount = rtxdi.totalLightCount(),
-                .directRadianceSampled = directRunsThisFrame ? rtxdi.directRadianceSampledHeapIndex() : kNoneIndex,
                 .resolvedColorImage = gbuffer.resolvedColorImage(),
                 .sunToLight = rtxdi.activeSunToLightDir(),
                 .sunRadiance = rtxdi.activeSunRadiance(),
                 .demodExposure = rtxdi.settings.demodExposure,
-                .directActive = directRunsThisFrame,
                 .writeNrdDemod = runNrdThisFrame && (activeDenoiserMode != DenoiserMode::NrdReference),
                 .writeDebugView = (debugView.view == DebugView::RtIndirect),
                 .unbiasedAccumulation = runAccumThisFrame,
                 .nrcActive = false,
                 .nrcDirectCacheView = false,
+                .sharcActive = runSharcThisFrame,
+                .sharcMaterialDemod = sharc.settings.materialDemodulation,
+                .sharcDebugView = runSharcThisFrame && (debugView.view == DebugView::SharcCache),
+                .restirGiActive = restirGiRunsThisFrame,
             };
             indirectPt.recordTrace(cmd, ptInputs, tracyContext);
         }
 
-        // 8c. Active denoiser (NRD or Accumulation runs inline; DLSS-RR runs in its own isolated primary cmdbuf)
-        if (runNrdThisFrame) {
-            const GBuffer::GuideView normG = gbuffer.normalRoughness(frameNumber);
-            const GBuffer::GuideView motG = gbuffer.motion(frameNumber);
-            const bool hasConf = directRunsThisFrame && rtxdi.hasConfidenceInputsThisFrame();
-            const NrdEvalInputs nrdInputs{
-                .frameRootAddress = frameData.frameRootAddress(currentFrame),
-                .rawDiffHitDistSampled = directRunsThisFrame ? rtxdi.diffuseHitDistSampledHeapIndex() : kNoneIndex,
-                .rawSpecHitDistSampled = directRunsThisFrame ? rtxdi.specularHitDistSampledHeapIndex() : kNoneIndex,
-                .indirectDiffHitDistSampled =
-                    indirectRunsThisFrame ? indirectPt.indirectDemodDiffSampledHeapIndex() : kNoneIndex,
-                .indirectSpecHitDistSampled =
-                    indirectRunsThisFrame ? indirectPt.indirectDemodSpecSampledHeapIndex() : kNoneIndex,
-                .noisyColorSampled = activeNoisySampledIdx,
-                .normalRoughnessImage = normG.image,
-                .normalRoughnessView = normG.view,
-                .motionImage = motG.image,
-                .motionView = motG.view,
-                .currLuminanceSampled = hasConf ? rtxdi.luminanceSampledHeapIndex(frameNumber) : kNoneIndex,
-                .prevLuminanceSampled = hasConf ? rtxdi.prevLuminanceSampledHeapIndex(frameNumber) : kNoneIndex,
-                .temporalSamplePosSampled = hasConf ? rtxdi.temporalSamplePosSampledHeapIndex() : kNoneIndex,
-                .view = camera.cameraData.view,
-                .prevView = camera.framePrevView,
-                .proj = camera.cameraData.proj,
-                .prevProj = camera.framePrevProj,
-                .jitter = camera.cameraData.jitterOffset,
-                .prevJitter = camera.cameraData.prevJitterOffset,
-                .demodExposure = rtxdi.settings.demodExposure,
-                .frameNumber = frameNumber,
-                .historyValid = hasConf && rtxdi.hasConfidenceHistoryThisFrame(),
-                .reset = denoiserResetNextFrame,
-            };
-            nrd.recordDenoise(cmd, currentFrame, nrdInputs, tracyContext);
-        } else if (runAccumThisFrame) {
-            recordAccumulate(cmd);
+        // 8b3. M4.4 optional ReSTIR GI temporal + spatial resampling & final shading
+        if (restirGiRunsThisFrame) {
+            const bool writeNrdDemod = runNrdThisFrame && (activeDenoiserMode != DenoiserMode::NrdReference);
+            restirGi.recordResampleAndShade(
+                cmd, currentFrame,
+                RestirGiShadeTargets{
+                    .frameRootAddress = frameData.frameRootAddress(currentFrame),
+                    .indirectRadianceImage = indirectPt.indirectRadianceImage(),
+                    .specHitDistImage = indirectPt.specHitDistImage(),
+                    .indirectDemodDiffImage = writeNrdDemod ? indirectPt.indirectDemodDiffImage() : vk::Image{},
+                    .indirectDemodSpecImage = writeNrdDemod ? indirectPt.indirectDemodSpecImage() : vk::Image{},
+                    .resolvedColorImage = gbuffer.resolvedColorImage(),
+                    .writeNrdDemod = writeNrdDemod,
+                    .writeDebugView = (debugView.view == DebugView::RtIndirect),
+                },
+                tracyContext);
+        }
+
+        // 8c. M4.4 combine active lighting stages + active denoiser (NRD / Accumulation; DLSS-RR is isolated)
+        if (!sharcDebugOnlyThisFrame) {
+            recordCombineAndDenoise(cmd);
         }
     }
 }
@@ -1630,24 +1851,32 @@ void Renderer::recordPostRtPreNrcTrain(const vk::raii::CommandBuffer& cmd)
                                    gbuffer.resolvedColorImage(), tracyContext);
     }
 
-    if (indirectRunsThisFrame || nrcDirectCacheOnlyThisFrame) {
+    if (restirGiRunsThisFrame) {
+        restirGi.recordClearIfNeeded(cmd);
+    }
+
+    if (indirectRunsThisFrame || nrcDirectCacheOnlyThisFrame || nrcPrimaryCacheRunsThisFrame) {
         const IndirectTraceInputs ptInputs{
             .frameRootAddress = frameData.frameRootAddress(currentFrame),
             .worldLightsAddress = rtxdi.worldLightsAddress(frameNumber),
-            .nrcDataAddress = nrc.nrcDataAddress(currentFrame),
+            .cacheDataAddress = nrc.nrcDataAddress(currentFrame),
+            .giConstantsAddress = restirGiRunsThisFrame ? restirGi.constantsAddress(currentFrame) : 0u,
             .renderExtent = renderExtent,
+            .frameSlot = currentFrame,
             .totalLightCount = rtxdi.totalLightCount(),
-            .directRadianceSampled = directRunsThisFrame ? rtxdi.directRadianceSampledHeapIndex() : kNoneIndex,
             .resolvedColorImage = gbuffer.resolvedColorImage(),
             .sunToLight = rtxdi.activeSunToLightDir(),
             .sunRadiance = rtxdi.activeSunRadiance(),
             .demodExposure = rtxdi.settings.demodExposure,
-            .directActive = directRunsThisFrame && !nrcDirectCacheOnlyThisFrame,
             .writeNrdDemod = runNrdThisFrame && (activeDenoiserMode != DenoiserMode::NrdReference),
             .writeDebugView = (debugView.view == DebugView::RtIndirect),
             .unbiasedAccumulation = runAccumThisFrame,
             .nrcActive = true,
-            .nrcDirectCacheView = nrcDirectCacheOnlyThisFrame,
+            .nrcDirectCacheView = nrcDirectCacheOnlyThisFrame || nrcPrimaryCacheRunsThisFrame,
+            .sharcActive = false,
+            .sharcMaterialDemod = false,
+            .sharcDebugView = false,
+            .restirGiActive = restirGiRunsThisFrame,
         };
         indirectPt.recordTrace(cmd, ptInputs, tracyContext);
     }
@@ -1672,29 +1901,41 @@ void Renderer::recordPostNrcResolveAndDenoise(const vk::raii::CommandBuffer& cmd
 {
     ZoneScoped;
     const bool writeNrdDemod = runNrdThisFrame && (activeDenoiserMode != DenoiserMode::NrdReference);
+    const bool nrcDirectView = nrcDirectCacheOnlyThisFrame || nrcPrimaryCacheRunsThisFrame;
     const NrcResolveInputs resolveInputs{
         .frameRootAddress = frameData.frameRootAddress(currentFrame),
+        .giConstantsAddress = restirGiRunsThisFrame ? restirGi.constantsAddress(currentFrame) : 0u,
         .renderExtent = renderExtent,
-        .indirectRadianceImage = indirectRunsThisFrame ? indirectPt.indirectRadianceImage() : vk::Image{},
-        .indirectRadianceStorage = indirectRunsThisFrame ? indirectPt.indirectRadianceStorageHeapIndex() : kNoneIndex,
-        .combinedRadianceImage = indirectRunsThisFrame ? indirectPt.combinedRadianceImage() : vk::Image{},
-        .combinedRadianceStorage = indirectRunsThisFrame ? indirectPt.combinedRadianceStorageHeapIndex() : kNoneIndex,
-        .indirectDemodDiffImage =
-            (indirectRunsThisFrame && writeNrdDemod) ? indirectPt.indirectDemodDiffImage() : vk::Image{},
-        .indirectDemodDiffStorage =
-            (indirectRunsThisFrame && writeNrdDemod) ? indirectPt.indirectDemodDiffStorageHeapIndex() : kNoneIndex,
-        .indirectDemodSpecImage =
-            (indirectRunsThisFrame && writeNrdDemod) ? indirectPt.indirectDemodSpecImage() : vk::Image{},
-        .indirectDemodSpecStorage =
-            (indirectRunsThisFrame && writeNrdDemod) ? indirectPt.indirectDemodSpecStorageHeapIndex() : kNoneIndex,
-        .indirectDiffFracSampled =
-            (indirectRunsThisFrame && writeNrdDemod) ? indirectPt.indirectDiffFracSampledHeapIndex() : kNoneIndex,
+        .indirectRadianceImage =
+            (indirectRunsThisFrame && !restirGiRunsThisFrame) ? indirectPt.indirectRadianceImage() : vk::Image{},
+        .indirectRadianceStorage = (indirectRunsThisFrame && !restirGiRunsThisFrame)
+            ? indirectPt.indirectRadianceStorageHeapIndex()
+            : kNoneIndex,
+        .primaryCacheImage = nrcPrimaryCacheRunsThisFrame ? combinePass.primaryCacheImage() : vk::Image{},
+        .primaryCacheStorage = nrcPrimaryCacheRunsThisFrame ? combinePass.primaryCacheStorageHeapIndex() : kNoneIndex,
+        .indirectDemodDiffImage = (indirectRunsThisFrame && !restirGiRunsThisFrame && writeNrdDemod)
+            ? indirectPt.indirectDemodDiffImage()
+            : vk::Image{},
+        .indirectDemodDiffStorage = (indirectRunsThisFrame && !restirGiRunsThisFrame && writeNrdDemod)
+            ? indirectPt.indirectDemodDiffStorageHeapIndex()
+            : kNoneIndex,
+        .indirectDemodSpecImage = (indirectRunsThisFrame && !restirGiRunsThisFrame && writeNrdDemod)
+            ? indirectPt.indirectDemodSpecImage()
+            : vk::Image{},
+        .indirectDemodSpecStorage = (indirectRunsThisFrame && !restirGiRunsThisFrame && writeNrdDemod)
+            ? indirectPt.indirectDemodSpecStorageHeapIndex()
+            : kNoneIndex,
+        .indirectDiffFracSampled = (indirectRunsThisFrame && !restirGiRunsThisFrame && writeNrdDemod)
+            ? indirectPt.indirectDiffFracSampledHeapIndex()
+            : kNoneIndex,
         .resolvedColorImage = gbuffer.resolvedColorImage(),
         .demodExposure = rtxdi.settings.demodExposure,
         .maxBounceRadiance = indirectPt.settings.maxBounceRadiance,
-        .writeNrdDemod = writeNrdDemod,
-        .writeDebugView = (debugView.view == DebugView::NrcCache || debugView.view == DebugView::RtIndirect),
-        .directCacheView = nrcDirectCacheOnlyThisFrame,
+        .writeNrdDemod = writeNrdDemod && !restirGiRunsThisFrame,
+        .writeDebugView = (debugView.view == DebugView::NrcCache) ||
+            (!restirGiRunsThisFrame && debugView.view == DebugView::RtIndirect),
+        .directCacheView = nrcDirectView,
+        .writeGiReservoir = restirGiRunsThisFrame,
         .enableFireflyClamp = indirectPt.settings.enableFireflyClamp,
     };
     nrc.recordResolve(cmd, currentFrame, resolveInputs, tracyContext);
@@ -1703,18 +1944,65 @@ void Renderer::recordPostNrcResolveAndDenoise(const vk::raii::CommandBuffer& cmd
         return;
     }
 
+    if (restirGiRunsThisFrame) {
+        restirGi.recordResampleAndShade(
+            cmd, currentFrame,
+            RestirGiShadeTargets{
+                .frameRootAddress = frameData.frameRootAddress(currentFrame),
+                .indirectRadianceImage = indirectPt.indirectRadianceImage(),
+                .specHitDistImage = indirectPt.specHitDistImage(),
+                .indirectDemodDiffImage = writeNrdDemod ? indirectPt.indirectDemodDiffImage() : vk::Image{},
+                .indirectDemodSpecImage = writeNrdDemod ? indirectPt.indirectDemodSpecImage() : vk::Image{},
+                .resolvedColorImage = gbuffer.resolvedColorImage(),
+                .writeNrdDemod = writeNrdDemod,
+                .writeDebugView = (debugView.view == DebugView::RtIndirect),
+            },
+            tracyContext);
+    }
+
+    recordCombineAndDenoise(cmd);
+}
+
+void Renderer::recordCombineAndDenoise(const vk::raii::CommandBuffer& cmd)
+{
+    const bool writeNrdDemod = runNrdThisFrame && (activeDenoiserMode != DenoiserMode::NrdReference);
+    const CombineInputs combineInputs{
+        .frameRootAddress = frameData.frameRootAddress(currentFrame),
+        .frameSlot = currentFrame,
+        .directRadianceSampled = directRunsThisFrame ? rtxdi.directRadianceSampledHeapIndex() : kNoneIndex,
+        .indirectRadianceSampled = indirectRunsThisFrame ? indirectPt.indirectRadianceSampledHeapIndex() : kNoneIndex,
+        .directDemodDiffSampled =
+            (directRunsThisFrame && writeNrdDemod) ? rtxdi.diffuseHitDistSampledHeapIndex() : kNoneIndex,
+        .directDemodSpecSampled =
+            (directRunsThisFrame && writeNrdDemod) ? rtxdi.specularHitDistSampledHeapIndex() : kNoneIndex,
+        .indirectDemodDiffSampled =
+            (indirectRunsThisFrame && writeNrdDemod) ? indirectPt.indirectDemodDiffSampledHeapIndex() : kNoneIndex,
+        .indirectDemodSpecSampled =
+            (indirectRunsThisFrame && writeNrdDemod) ? indirectPt.indirectDemodSpecSampledHeapIndex() : kNoneIndex,
+        .sunToLight = rtxdi.activeSunToLightDir(),
+        .sunRadiance = rtxdi.activeSunRadiance(),
+        .skyZenithColor = indirectPt.settings.sky.zenithColor,
+        .skyHorizonColor = indirectPt.settings.sky.horizonColor,
+        .skyIntensity = indirectPt.settings.sky.intensity,
+        .demodExposure = rtxdi.settings.demodExposure,
+        .directActive = directRunsThisFrame,
+        .indirectActive = indirectRunsThisFrame,
+        .primaryCacheActive = nrcPrimaryCacheRunsThisFrame,
+        .skyEnabled = indirectPt.settings.sky.enabled,
+        .outputNrdDemod = writeNrdDemod,
+    };
+    combinePass.recordCombine(cmd, combineInputs, tracyContext);
+
     if (runNrdThisFrame) {
         const GBuffer::GuideView normG = gbuffer.normalRoughness(frameNumber);
         const GBuffer::GuideView motG = gbuffer.motion(frameNumber);
         const bool hasConf = directRunsThisFrame && rtxdi.hasConfidenceInputsThisFrame();
         const NrdEvalInputs nrdInputs{
             .frameRootAddress = frameData.frameRootAddress(currentFrame),
-            .rawDiffHitDistSampled = directRunsThisFrame ? rtxdi.diffuseHitDistSampledHeapIndex() : kNoneIndex,
-            .rawSpecHitDistSampled = directRunsThisFrame ? rtxdi.specularHitDistSampledHeapIndex() : kNoneIndex,
-            .indirectDiffHitDistSampled =
-                indirectRunsThisFrame ? indirectPt.indirectDemodDiffSampledHeapIndex() : kNoneIndex,
-            .indirectSpecHitDistSampled =
-                indirectRunsThisFrame ? indirectPt.indirectDemodSpecSampledHeapIndex() : kNoneIndex,
+            .rawDiffHitDistSampled = writeNrdDemod ? combinePass.combinedDemodDiffSampledHeapIndex() : kNoneIndex,
+            .rawSpecHitDistSampled = writeNrdDemod ? combinePass.combinedDemodSpecSampledHeapIndex() : kNoneIndex,
+            .indirectDiffHitDistSampled = kNoneIndex,
+            .indirectSpecHitDistSampled = kNoneIndex,
             .noisyColorSampled = activeNoisySampledIdx,
             .normalRoughnessImage = normG.image,
             .normalRoughnessView = normG.view,

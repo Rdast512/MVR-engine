@@ -1,5 +1,6 @@
 #define ENABLE_NRC 1
 #define NRC_QUERY 1
+#define SHARC_QUERY 1
 
 #include "types.slang"
 #include "core/binding.slang"
@@ -7,47 +8,63 @@
 #include "core/frame.slang"
 #include "core/math.slang"
 #include "gi/nrc.slang"
+#include "gi/sharc.slang"
+#include "lighting/rtxdi_gi_common.slang"
 #include "material/brdf.slang"
 #include "raytracing/hit.slang"
 #include "raytracing/payload.slang"
 #include "raytracing/trace.slang"
 
-// M4.1/M4.2 Full-resolution raw uncorrelated 1-bounce (and multi-bounce ground truth) indirect path tracing
-// with optional NRC 0.16 query creation at bounce-1 hit X2 (or vertex 0 for DebugView::NrcCache).
+// M4.1/M4.2/M4.3/M4.4 Full-resolution bounce-1 indirect path tracing (raw uncorrelated PT or ReSTIR GI initial sample)
+// with mutually exclusive NRC 0.16 query creation OR SHaRC 1.8.3 inline hash-grid query & debug views.
 
-static const uint kPtFlagDirectActive   = 1u << 0;
-static const uint kPtFlagWriteNrdDemod  = 1u << 1;
-static const uint kPtFlagWriteDebugView = 1u << 2;
-static const uint kPtFlagSkyEnabled     = 1u << 3;
-static const uint kPtFlagFireflyClamp   = 1u << 4;
-static const uint kPtFlagNrcActive      = 1u << 5;
+static const uint kPtFlagWriteNrdDemod      = 1u << 0;
+static const uint kPtFlagWriteDebugView     = 1u << 1;
+static const uint kPtFlagSkyEnabled         = 1u << 2;
+static const uint kPtFlagFireflyClamp       = 1u << 3;
+static const uint kPtFlagNrcActive          = 1u << 4;
+static const uint kPtFlagSharcActive        = 1u << 5;
+static const uint kPtFlagSharcMaterialDemod = 1u << 6;
+static const uint kPtFlagSharcDebugView     = 1u << 7;
+static const uint kPtFlagRestirGiActive     = 1u << 8;
 
-struct PathTracePushData
+struct GpuPathTraceParams
 {
-    uint64_t frameRoot;
     uint64_t worldLights;
-    uint64_t nrcData;
+    uint64_t cacheData;   // GpuNrcData* when kPtFlagNrcActive, GpuSharcData* when kPtFlagSharcActive
+    uint64_t giConstants; // RtxdiGiGpuConstants* when kPtFlagRestirGiActive
     uint totalLightCount;
     uint maxBounces;
+
     uint rrStartBounce;
     uint flags;
-
-    uint directRadianceSampled;
     uint indirectRadianceStorage;
     uint specHitDistStorage;
-    uint combinedRadianceStorage;
 
     uint indirectDemodDiffStorage;
     uint indirectDemodSpecStorage;
     uint indirectDiffFracStorage;
     float demodExposure;
+
     float maxBounceRadiance;
     float skyIntensity;
+    uint pad0;
+    uint pad1;
 
     float3 sunToLight;
+    float pad2;
     float3 skyZenithColor;
+    float pad3;
     float3 skyHorizonColor;
+    float pad4;
     float3 sunRadiance;
+    float pad5;
+};
+
+struct PathTracePushData
+{
+    uint64_t frameRoot;
+    uint64_t ptParams;
 };
 
 [[vk::push_constant]] ConstantBuffer<PathTracePushData> push;
@@ -64,23 +81,96 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
         return;
     }
 
+    const GpuPathTraceParams params = bdaPtr<GpuPathTraceParams>(push.ptParams)[0];
     const GpuCameraData camera = loadCamera(root);
     const PtPrimarySurface primary = ptLoadPrimarySurface(camera, targets, int2(pix));
-    const bool directActive = (push.flags & kPtFlagDirectActive) != 0u && push.directRadianceSampled != kNoneIndex;
-    const bool skyEnabled = (push.flags & kPtFlagSkyEnabled) != 0u && push.skyIntensity > 0.0;
-    const bool writeNrd = (push.flags & kPtFlagWriteNrdDemod) != 0u;
-    const bool applyClamp = (push.flags & kPtFlagFireflyClamp) != 0u && push.maxBounceRadiance > 0.0;
-    const bool nrcActive = (push.flags & kPtFlagNrcActive) != 0u && push.nrcData != 0;
+    const bool skyEnabled = (params.flags & kPtFlagSkyEnabled) != 0u && params.skyIntensity > 0.0;
+    const bool writeNrd = (params.flags & kPtFlagWriteNrdDemod) != 0u;
+    const bool applyClamp = (params.flags & kPtFlagFireflyClamp) != 0u && params.maxBounceRadiance > 0.0;
+    const bool nrcActive = (params.flags & kPtFlagNrcActive) != 0u && params.cacheData != 0;
+    const bool sharcActive = !nrcActive && (params.flags & kPtFlagSharcActive) != 0u && params.cacheData != 0;
+    const bool sharcDemod = (params.flags & kPtFlagSharcMaterialDemod) != 0u;
+    const bool sharcDebugView = sharcActive && (params.flags & kPtFlagSharcDebugView) != 0u;
+    const bool restirGiActive = (params.flags & kPtFlagRestirGiActive) != 0u && params.giConstants != 0;
+
+    RtxdiGiGpuConstants giConst = (RtxdiGiGpuConstants)0;
+    if (restirGiActive)
+    {
+        giConst = bdaPtr<RtxdiGiGpuConstants>(params.giConstants)[0];
+        gRtxdiGiReservoirs = rtxdiGiMakeReservoirView(giConst);
+    }
 
     GpuNrcData nrcData = (GpuNrcData)0;
     NrcContext nrcCtx = (NrcContext)0;
     NrcPathState nrcState = (NrcPathState)0;
     if (nrcActive)
     {
-        nrcData = nrcLoadData(push.nrcData);
+        nrcData = nrcLoadData(params.cacheData);
         const NrcBuffers nrcBuffers = nrcMakeBuffers(nrcData);
         nrcCtx = NrcCreateContext(nrcData.constants, nrcBuffers, pix);
         nrcState = NrcCreatePathState(nrcData.constants, 0.5);
+    }
+
+    GpuSharcData sharcData = (GpuSharcData)0;
+    SharcParameters sharcParams = (SharcParameters)0;
+    if (sharcActive)
+    {
+        sharcData = sharcLoadData(params.cacheData);
+        sharcParams = sharcMakeParameters(sharcData);
+    }
+
+    // DebugView::SharcCache inspection (0=Cache Radiance, 1=Voxel Grid, 2=Cascade Level, 3=Collisions, 4=Occupancy)
+    if (sharcDebugView && targets.resolvedColorStorage != kNoneIndex)
+    {
+        const uint param = debugParam(root);
+        const float scale = debugScale(root);
+        const uint channel = debugChannel(root);
+        float3 debugColor = float3(0.0, 0.0, 0.0);
+
+        if (param == 4u)
+        {
+            debugColor = HashGridDebugOccupancy(pix, uint2(targets.renderWidth, targets.renderHeight),
+                                                sharcParams.hashGridData);
+        }
+        else if (primary.valid)
+        {
+            if (param == 0u)
+            {
+                float3 emissive = float3(0.0, 0.0, 0.0);
+                if (targets.emissiveSampled != kNoneIndex)
+                {
+                    emissive = max(tex2D(targets.emissiveSampled).Load(int3(int2(pix), 0)).rgb, float3(0.0, 0.0, 0.0));
+                }
+                const SharcHitData primaryHit = sharcMakeHitData(primary.worldPos, primary.worldGeoNormal,
+                                                                 primary.diffuseAlbedo, primary.f0, emissive, sharcDemod);
+                float3 cached = float3(0.0, 0.0, 0.0);
+                if (SharcGetCachedRadiance(sharcParams, primaryHit, cached, false))
+                {
+                    cached = all(isfinite(cached)) ? max(cached, float3(0.0, 0.0, 0.0)) : float3(0.0, 0.0, 0.0);
+                    debugColor = debugApplyChannel(float4(cached * scale, 1.0), channel);
+                }
+            }
+            else if (param == 1u)
+            {
+                debugColor =
+                    HashGridDebugColoredHash(primary.worldPos, primary.worldGeoNormal, sharcParams.hashGridParameters);
+            }
+            else if (param == 2u)
+            {
+                const uint level = HashGridGetLevel(primary.worldPos, sharcParams.hashGridParameters);
+                debugColor = debugHeatmap(float(level) * 0.1 * scale);
+            }
+            else if (param == 3u)
+            {
+                debugColor = HashGridDebugHashCollisions(primary.worldPos, primary.worldGeoNormal,
+                                                         sharcParams.hashGridParameters, sharcParams.hashGridData);
+            }
+        }
+        rwTex2DFloat4(targets.resolvedColorStorage)[pix] = float4(debugColor, 1.0);
+        if (params.indirectRadianceStorage == kNoneIndex && !restirGiActive)
+        {
+            return;
+        }
     }
 
     // Sky / unlit primary pixel
@@ -91,42 +181,28 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
             NrcUpdateOnMiss(nrcState);
             NrcWriteFinalPathInfo(nrcCtx, nrcState, float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0));
         }
-
-        if (push.indirectRadianceStorage != kNoneIndex)
+        if (restirGiActive)
         {
-            float3 combined = float3(0.0, 0.0, 0.0);
-            if (primary.unlit)
+            const uint2 resPos = RTXDI_PixelPosToReservoirPos(pix, giConst.runtimeParams.activeCheckerboardField);
+            RTXDI_StoreGIReservoir(RTXDI_EmptyGIReservoir(), giConst.reservoirBufferParams, resPos,
+                                   giConst.bufferIndices.secondarySurfaceReSTIRDIOutputBufferIndex);
+            return;
+        }
+        if (params.indirectRadianceStorage != kNoneIndex)
+        {
+            rwTex2DFloat4(params.indirectRadianceStorage)[pix] = float4(0.0, 0.0, 0.0, 0.0);
+            rwTex2DFloat(params.specHitDistStorage)[pix] = 0.0;
+            if (writeNrd && params.indirectDemodDiffStorage != kNoneIndex && params.indirectDemodSpecStorage != kNoneIndex)
             {
-                combined = (targets.emissiveSampled != kNoneIndex)
-                               ? max(tex2D(targets.emissiveSampled).Load(int3(int2(pix), 0)).rgb, float3(0.0, 0.0, 0.0))
-                               : float3(0.0, 0.0, 0.0);
-            }
-            else if (skyEnabled)
-            {
-                float3 rayOrigin;
-                float3 rayDir;
-                float tNear;
-                float tFar;
-                computePrimaryRay(camera, pix, uint2(targets.renderWidth, targets.renderHeight), rayOrigin, rayDir,
-                                  tNear, tFar);
-                combined = ptEvalProceduralSky(rayDir, push.sunToLight, push.skyZenithColor, push.skyHorizonColor,
-                                               push.skyIntensity, true, push.sunRadiance);
-            }
-
-            rwTex2DFloat4(push.indirectRadianceStorage)[pix] = float4(0.0, 0.0, 0.0, 0.0);
-            rwTex2DFloat(push.specHitDistStorage)[pix] = 0.0;
-            rwTex2DFloat4(push.combinedRadianceStorage)[pix] = float4(combined, 0.0);
-            if (writeNrd && push.indirectDemodDiffStorage != kNoneIndex && push.indirectDemodSpecStorage != kNoneIndex)
-            {
-                rwTex2DFloat4(push.indirectDemodDiffStorage)[pix] = float4(0.0, 0.0, 0.0, 0.0);
-                rwTex2DFloat4(push.indirectDemodSpecStorage)[pix] = float4(0.0, 0.0, 0.0, 0.0);
-                if (push.indirectDiffFracStorage != kNoneIndex)
+                rwTex2DFloat4(params.indirectDemodDiffStorage)[pix] = float4(0.0, 0.0, 0.0, 0.0);
+                rwTex2DFloat4(params.indirectDemodSpecStorage)[pix] = float4(0.0, 0.0, 0.0, 0.0);
+                if (params.indirectDiffFracStorage != kNoneIndex)
                 {
-                    rwTex2DFloat4(push.indirectDiffFracStorage)[pix] = float4(1.0, 1.0, 1.0, 0.0);
+                    rwTex2DFloat4(params.indirectDiffFracStorage)[pix] = float4(1.0, 1.0, 1.0, 0.0);
                 }
             }
         }
-        if ((push.flags & kPtFlagWriteDebugView) != 0u && targets.resolvedColorStorage != kNoneIndex)
+        if ((params.flags & kPtFlagWriteDebugView) != 0u && !sharcDebugView && targets.resolvedColorStorage != kNoneIndex)
         {
             rwTex2DFloat4(targets.resolvedColorStorage)[pix] = float4(0.0, 0.0, 0.0, 1.0);
         }
@@ -149,7 +225,7 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
 
         if (primaryProgress != NrcProgressState::Continue)
         {
-            // DirectCacheView (DebugView::NrcCache param == 0): query created at vertex 0, skip bounce-1 trace
+            // DirectCacheView (DebugView::NrcCache param == 0 or primary-cache mode): query at X1, skip bounce-1 trace
             NrcWriteFinalPathInfo(nrcCtx, nrcState, nrcTp, nrcRad);
             return;
         }
@@ -169,6 +245,13 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
     float bounce1HitDist = 0.0;
     float specHitDist = 0.0;
 
+    // Initial 1-sample ReSTIR GI reservoir state (populated only when restirGiActive)
+    bool giHaveSample = false;
+    float3 giSamplePos = float3(0.0, 0.0, 0.0);
+    float3 giSampleNormal = float3(0.0, 1.0, 0.0);
+    float3 giSampleRadiance = float3(0.0, 0.0, 0.0);
+    float3 giContinuationTp = float3(1.0, 1.0, 1.0);
+
     if (firstSample.valid && dot(primary.worldGeoNormal, firstSample.direction) > 0.0)
     {
         const bool primaryIsSpecular = (firstSample.lobe != kBrdfLobeDiffuse);
@@ -184,9 +267,12 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
 
         float3 rayOrigin = primary.rayOriginOffset;
         float3 rayDir = firstSample.direction;
+        uint prevLobe = firstSample.lobe;
         float prevRoughness = primary.roughness;
 
-        const uint bounces = clamp(push.maxBounces, 1u, 8u);
+        // Under SHaRC, allow 1 fallback continuation bounce when bounce-1 falls inside a corner voxel or glossy mirror
+        const uint baseBounces = restirGiActive ? 1u : clamp(params.maxBounces, 1u, 8u);
+        const uint bounces = sharcActive ? max(baseBounces, 2u) : baseBounces;
         for (uint bounce = 0u; bounce < bounces; ++bounce)
         {
             ++rayCounter;
@@ -196,11 +282,28 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
                 if (skyEnabled)
                 {
                     // Omit sun disk on indirect bounces because directional sun is already evaluated via NEE
-                    const float3 skyRad = ptEvalProceduralSky(rayDir, push.sunToLight, push.skyZenithColor,
-                                                              push.skyHorizonColor, push.skyIntensity, false,
-                                                              push.sunRadiance);
-                    indirectDiff += throughputDiff * skyRad;
-                    indirectSpec += throughputSpec * skyRad;
+                    const float3 skyRad = ptEvalProceduralSky(rayDir, params.sunToLight, params.skyZenithColor,
+                                                              params.skyHorizonColor, params.skyIntensity, false,
+                                                              params.sunRadiance);
+                    if (restirGiActive)
+                    {
+                        if (bounce == 0u)
+                        {
+                            giHaveSample = true;
+                            giSamplePos = primary.worldPos + rayDir * 1000.0;
+                            giSampleNormal = -rayDir;
+                            giSampleRadiance = skyRad;
+                        }
+                        else
+                        {
+                            giSampleRadiance += giContinuationTp * skyRad;
+                        }
+                    }
+                    else
+                    {
+                        indirectDiff += throughputDiff * skyRad;
+                        indirectSpec += throughputSpec * skyRad;
+                    }
                 }
                 if (bounce == 0u)
                 {
@@ -231,23 +334,60 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
             const float mipLod = clamp(log2(max(coneSpread, 1.0)), 0.0, 6.0);
             const DecodedHit hitSurf = decodeHit(root, hit, rayDir, mipLod);
 
+            if (restirGiActive && bounce == 0u)
+            {
+                giHaveSample = true;
+                giSamplePos = hitSurf.worldPos;
+                giSampleNormal = hitSurf.worldNormal;
+            }
+
             float3 hitEmission = max(hitSurf.material.emissive, float3(0.0, 0.0, 0.0));
             const float3 hitViewDir = -rayDir;
             const float hitRoughness = max(hitSurf.material.roughness, 0.045);
 
-            // Unlit surfaces emit only; lit surfaces evaluate 1-ray NEE + NRC query or subsequent bounces
-            float3 hitRadiance = hitEmission;
             const bool hitUnlit = (hitSurf.material.flags & kMaterialFlagUnlit) != 0u;
             if (!hitUnlit)
             {
+                // M4.3 SHaRC inline query: full outgoing radiance (direct + emissive + bounces 2..inf), skips NEE ray
+                if (sharcActive && sharcCanQuery(sharcParams, hitSurf.worldPos, hit.hitT, prevLobe, prevRoughness))
+                {
+                    const SharcHitData sharcHit =
+                        sharcMakeHitData(hitSurf.worldPos, hitSurf.worldGeoNormal, hitSurf.material.diffuseAlbedo,
+                                         hitSurf.material.f0, hitEmission, sharcDemod);
+                    float3 cachedRad = float3(0.0, 0.0, 0.0);
+                    if (SharcGetCachedRadiance(sharcParams, sharcHit, cachedRad, false))
+                    {
+                        cachedRad = all(isfinite(cachedRad)) ? max(cachedRad, float3(0.0, 0.0, 0.0))
+                                                             : float3(0.0, 0.0, 0.0);
+                        if (restirGiActive)
+                        {
+                            giSampleRadiance += giContinuationTp * cachedRad;
+                        }
+                        else
+                        {
+                            indirectDiff += throughputDiff * cachedRad;
+                            indirectSpec += throughputSpec * cachedRad;
+                        }
+                        break;
+                    }
+                }
+
                 const BrdfSurface hitBs = makeBrdfSurface(hitSurf.worldNormal, hitSurf.material.diffuseAlbedo,
                                                           hitSurf.material.f0, hitRoughness);
-                hitRadiance += ptEvaluateBounceNee(root.tlas, push.worldLights, push.totalLightCount, hitSurf.worldPos,
-                                                   hitSurf.rayOriginOffset, hitSurf.worldNormal, hitSurf.worldGeoNormal,
-                                                   hitViewDir, hitBs, rng, rayCounter);
+                const float3 hitRadiance = hitEmission +
+                    ptEvaluateBounceNee(root.tlas, params.worldLights, params.totalLightCount, hitSurf.worldPos,
+                                        hitSurf.rayOriginOffset, hitSurf.worldNormal, hitSurf.worldGeoNormal,
+                                        hitViewDir, hitBs, rng, rayCounter);
 
-                indirectDiff += throughputDiff * hitRadiance;
-                indirectSpec += throughputSpec * hitRadiance;
+                if (restirGiActive)
+                {
+                    giSampleRadiance += giContinuationTp * hitRadiance;
+                }
+                else
+                {
+                    indirectDiff += throughputDiff * hitRadiance;
+                    indirectSpec += throughputSpec * hitRadiance;
+                }
 
                 // M4.2 NRC query at bounce-1 hit X2 (includeDirectLighting = false: predicts bounces 2..inf)
                 if (nrcActive)
@@ -257,7 +397,8 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
                     const NrcSurfaceAttributes hitAttr = nrcMakeSurfaceAttributes(
                         hitSurf.worldPos, hitSurf.worldNormal, hitViewDir, hitSurf.material.diffuseAlbedo,
                         hitSurf.material.f0, hitRoughness, hitDelta, nrcData.constants);
-                    float3 nrcTp = throughput;
+                    // Under ReSTIR GI, pass throughput = 1.0 so nrc_resolve unpacks outgoing L_multi(X2 -> X1) directly
+                    float3 nrcTp = restirGiActive ? float3(1.0, 1.0, 1.0) : throughput;
                     float3 nrcRad = float3(0.0, 0.0, 0.0);
                     const NrcProgressState progress =
                         NrcUpdateOnHit(nrcCtx, nrcState, hitAttr, hit.hitT, bounce + 1u, nrcTp, nrcRad);
@@ -278,16 +419,23 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
                     break;
                 }
 
-                throughputDiff *= nextSample.weight;
-                throughputSpec *= nextSample.weight;
-                throughput *= nextSample.weight;
+                if (restirGiActive)
+                {
+                    giContinuationTp *= nextSample.weight;
+                }
+                else
+                {
+                    throughputDiff *= nextSample.weight;
+                    throughputSpec *= nextSample.weight;
+                    throughput *= nextSample.weight;
+                }
                 if (nrcActive)
                 {
                     NrcSetBrdfPdf(nrcState, nextSample.pdf);
                 }
 
                 // Unbiased Russian roulette starting at rrStartBounce (default 2)
-                if (bounce + 1u >= push.rrStartBounce)
+                if (!restirGiActive && bounce + 1u >= params.rrStartBounce)
                 {
                     const float pSurvive = clamp(brdfMax3(throughput), 0.05, 0.95);
                     if (ptNextFloat(rng) > pSurvive)
@@ -302,12 +450,20 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
 
                 rayOrigin = hitSurf.rayOriginOffset;
                 rayDir = nextSample.direction;
+                prevLobe = nextSample.lobe;
                 prevRoughness = hitRoughness;
             }
             else
             {
-                indirectDiff += throughputDiff * hitRadiance;
-                indirectSpec += throughputSpec * hitRadiance;
+                if (restirGiActive)
+                {
+                    giSampleRadiance += giContinuationTp * hitEmission;
+                }
+                else
+                {
+                    indirectDiff += throughputDiff * hitEmission;
+                    indirectSpec += throughputSpec * hitEmission;
+                }
                 if (nrcActive)
                 {
                     NrcUpdateOnMiss(nrcState);
@@ -326,7 +482,26 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
         NrcWriteFinalPathInfo(nrcCtx, nrcState, float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0));
     }
 
-    if (push.indirectRadianceStorage == kNoneIndex)
+    if (restirGiActive)
+    {
+        RTXDI_GIReservoir initRes = RTXDI_EmptyGIReservoir();
+        if (giHaveSample && firstSample.pdf > 1e-6)
+        {
+            giSampleRadiance = all(isfinite(giSampleRadiance)) ? max(giSampleRadiance, float3(0.0, 0.0, 0.0))
+                                                               : float3(0.0, 0.0, 0.0);
+            if (applyClamp)
+            {
+                giSampleRadiance = ptClampRadiance(giSampleRadiance, params.maxBounceRadiance);
+            }
+            initRes = RTXDI_MakeGIReservoir(giSamplePos, giSampleNormal, giSampleRadiance, firstSample.pdf);
+        }
+        const uint2 resPos = RTXDI_PixelPosToReservoirPos(pix, giConst.runtimeParams.activeCheckerboardField);
+        RTXDI_StoreGIReservoir(initRes, giConst.reservoirBufferParams, resPos,
+                               giConst.bufferIndices.secondarySurfaceReSTIRDIOutputBufferIndex);
+        return;
+    }
+
+    if (params.indirectRadianceStorage == kNoneIndex)
     {
         return;
     }
@@ -336,44 +511,30 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
 
     if (applyClamp)
     {
-        indirectDiff = ptClampRadiance(indirectDiff, push.maxBounceRadiance);
-        indirectSpec = ptClampRadiance(indirectSpec, push.maxBounceRadiance);
+        indirectDiff = ptClampRadiance(indirectDiff, params.maxBounceRadiance);
+        indirectSpec = ptClampRadiance(indirectSpec, params.maxBounceRadiance);
     }
 
     const float3 indirectTotal = indirectDiff + indirectSpec;
-    rwTex2DFloat4(push.indirectRadianceStorage)[pix] = float4(indirectTotal, bounce1HitDist);
-    rwTex2DFloat(push.specHitDistStorage)[pix] = specHitDist;
+    rwTex2DFloat4(params.indirectRadianceStorage)[pix] = float4(indirectTotal, bounce1HitDist);
+    rwTex2DFloat(params.specHitDistStorage)[pix] = specHitDist;
 
-    // Combine with direct + emissive (directRadiance already includes emissive when direct is active)
-    float3 baseHdr = float3(0.0, 0.0, 0.0);
-    if (directActive)
-    {
-        baseHdr = tex2D(push.directRadianceSampled).Load(int3(int2(pix), 0)).rgb;
-        baseHdr = all(isfinite(baseHdr)) ? max(baseHdr, float3(0.0, 0.0, 0.0)) : float3(0.0, 0.0, 0.0);
-    }
-    else if (targets.emissiveSampled != kNoneIndex)
-    {
-        baseHdr = max(tex2D(targets.emissiveSampled).Load(int3(int2(pix), 0)).rgb, float3(0.0, 0.0, 0.0));
-    }
-
-    rwTex2DFloat4(push.combinedRadianceStorage)[pix] = float4(baseHdr + indirectTotal, bounce1HitDist);
-
-    if (writeNrd && push.indirectDemodDiffStorage != kNoneIndex && push.indirectDemodSpecStorage != kNoneIndex)
+    if (writeNrd && params.indirectDemodDiffStorage != kNoneIndex && params.indirectDemodSpecStorage != kNoneIndex)
     {
         const float3 diffFactor = max(primary.diffuseAlbedo, float3(0.03, 0.03, 0.03));
         const float3 specFactor = max(primary.specGuide, float3(0.03, 0.03, 0.03));
-        const float expScale = push.demodExposure;
+        const float expScale = params.demodExposure;
         const float diffHit = max(bounce1HitDist, 0.001);
         const float specHit = (specHitDist > 0.0) ? specHitDist : diffHit;
-        rwTex2DFloat4(push.indirectDemodDiffStorage)[pix] = float4((indirectDiff / diffFactor) * expScale, diffHit);
-        rwTex2DFloat4(push.indirectDemodSpecStorage)[pix] = float4((indirectSpec / specFactor) * expScale, specHit);
-        if (push.indirectDiffFracStorage != kNoneIndex)
+        rwTex2DFloat4(params.indirectDemodDiffStorage)[pix] = float4((indirectDiff / diffFactor) * expScale, diffHit);
+        rwTex2DFloat4(params.indirectDemodSpecStorage)[pix] = float4((indirectSpec / specFactor) * expScale, specHit);
+        if (params.indirectDiffFracStorage != kNoneIndex)
         {
-            rwTex2DFloat4(push.indirectDiffFracStorage)[pix] = float4(diffFrac, 0.0);
+            rwTex2DFloat4(params.indirectDiffFracStorage)[pix] = float4(diffFrac, 0.0);
         }
     }
 
-    if ((push.flags & kPtFlagWriteDebugView) != 0u && targets.resolvedColorStorage != kNoneIndex)
+    if ((params.flags & kPtFlagWriteDebugView) != 0u && !sharcDebugView && targets.resolvedColorStorage != kNoneIndex)
     {
         const uint param = debugParam(root);
         const float scale = debugScale(root);
