@@ -315,12 +315,13 @@ int Engine::run()
             const EngineUi::PendingAction action = ui->drawFrame(
                 {.fps = fps, .frameMs = frameMs}, renderer->debugView, renderer->availableDebugFeatures(),
                 renderer->activeLightingPreset(), renderer->cullingSettings(), renderer->cullingStats(),
-                renderer->asyncComputeSettings(), renderer->asyncComputeStatus(), renderer->ptlasStats(),
-                renderer->directLightingSettings(), renderer->directLightingStats(),
-                renderer->indirectLightingSettings(), renderer->indirectLightingStats(), renderer->restirGiSettings(),
-                renderer->restirGiStats(), renderer->nrcSettings(), renderer->nrcStats(), renderer->sharcSettings(),
-                renderer->sharcStats(), renderer->denoiserSettings(), renderer->nrdSettings(),
-                renderer->denoiserStatus(), renderer->postProcessSettings(), renderer->postProcessStats());
+                renderer->materialBinSettings(), renderer->materialBinStats(), renderer->asyncComputeSettings(),
+                renderer->asyncComputeStatus(), renderer->ptlasStats(), renderer->directLightingSettings(),
+                renderer->directLightingStats(), renderer->indirectLightingSettings(),
+                renderer->indirectLightingStats(), renderer->restirGiSettings(), renderer->restirGiStats(),
+                renderer->nrcSettings(), renderer->nrcStats(), renderer->sharcSettings(), renderer->sharcStats(),
+                renderer->denoiserSettings(), renderer->nrdSettings(), renderer->denoiserStatus(),
+                renderer->postProcessSettings(), renderer->postProcessStats());
             if (action.applyPreset) {
                 renderer->applyLightingPreset(*action.applyPreset);
             }

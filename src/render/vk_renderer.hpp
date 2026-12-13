@@ -21,6 +21,7 @@
 #include "vk_dgc.hpp"
 #include "vk_gbuffer.hpp"
 #include "vk_hiz.hpp"
+#include "vk_material_bins.hpp"
 #include "vk_shader_objects.hpp"
 
 #include <chrono>
@@ -148,6 +149,8 @@ public:
     [[nodiscard]] uint32_t depthSampledHeapIndex() const noexcept { return depthAttachment.sampledHeapIndex; }
     [[nodiscard]] CullingSettings& cullingSettings() noexcept { return gpuCulling.settings; }
     [[nodiscard]] const CullingStats& cullingStats() const noexcept { return gpuCulling.stats(); }
+    [[nodiscard]] MaterialBinSettings& materialBinSettings() noexcept { return materialBins.settings; }
+    [[nodiscard]] const MaterialBinStats& materialBinStats() const noexcept { return materialBins.stats(); }
     [[nodiscard]] AsyncComputeSettings& asyncComputeSettings() noexcept { return asyncSettings; }
     [[nodiscard]] AsyncComputeStatus asyncComputeStatus() const noexcept;
     [[nodiscard]] const PtlasStats& ptlasStats() const noexcept { return ptlas.stats(); }
@@ -242,6 +245,7 @@ private:
     HiZPyramid hizPyramid;
     GpuCulling gpuCulling;
     GBuffer gbuffer;
+    MaterialBins materialBins;
     PtlasScene ptlas;
     RtxdiDirectLighting rtxdi;
     IndirectPathTracer indirectPt;

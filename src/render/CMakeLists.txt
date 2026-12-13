@@ -3,6 +3,7 @@ set(RENDER_SOURCES
     vk_dgc.cpp
     vk_gbuffer.cpp
     vk_hiz.cpp
+    vk_material_bins.cpp
     vk_renderer.cpp
     vk_shader_objects.cpp
     ../gi/vk_nrc.cpp

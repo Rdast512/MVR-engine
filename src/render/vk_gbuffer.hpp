@@ -39,6 +39,13 @@ public:
                        vk::Extent2D displayExtent, uint32_t denoisedColorSampled = kNoneIndex,
                        uint32_t noisyColorSampled = kNoneIndex);
 
+    // Transitions visBuffer/depth -> compute read and all 7 guide targets -> GENERAL storage write.
+    void recordPreResolveBarriers(const vk::raii::CommandBuffer& cmd, uint32_t frameNumber, vk::Image visImage,
+                                  vk::Image depthImage) const;
+    // Dispatches monolithic 8x8 vis_resolve (fallback when MaterialBins is disabled).
+    void recordMonolithicResolve(const vk::raii::CommandBuffer& cmd, vk::DeviceAddress frameRootAddress) const;
+    // Transitions all 7 guide targets -> ShaderReadOnlyOptimal for downstream lighting/composite passes.
+    void recordPostResolveBarriers(const vk::raii::CommandBuffer& cmd, uint32_t frameNumber) const;
     // Transitions visBuffer/depth -> compute read, runs 8x8 vis_resolve, transitions guide targets -> read-only.
     void recordResolve(const vk::raii::CommandBuffer& cmd, uint32_t frameNumber, vk::DeviceAddress frameRootAddress,
                        vk::Image visImage, vk::Image depthImage) const;

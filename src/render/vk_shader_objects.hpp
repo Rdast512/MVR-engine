@@ -32,9 +32,10 @@ public:
         vk::raii::ShaderEXT fragment = nullptr;
     };
 
-    // Standalone compute shader object (eDescriptorHeap, zero pipelines).
+    // Standalone compute shader object (eDescriptorHeap, zero pipelines; extraFlags e.g. eIndirectBindable).
     [[nodiscard]] vk::raii::ShaderEXT createComputeShader(std::string_view spvFile, const char* entry,
-                                                          std::string_view debugName) const;
+                                                          std::string_view debugName,
+                                                          vk::ShaderCreateFlagsEXT extraFlags = {}) const;
 
     // Linked vertex + fragment fullscreen shader object pair (eLinkStage | eDescriptorHeap).
     [[nodiscard]] FullscreenShaderPair createFullscreenShaderPair(std::string_view spvFile, const char* vertexEntry,

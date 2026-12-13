@@ -59,6 +59,7 @@ public:
     [[nodiscard]] PendingAction
     drawFrame(const FrameStats& stats, DebugViewSettings& debugView, uint32_t availableDebugFeatures,
               LightingPreset activePreset, CullingSettings& cullingSettings, const CullingStats& cullingStats,
+              MaterialBinSettings& materialBinSettings, const MaterialBinStats& materialBinStats,
               AsyncComputeSettings& asyncSettings, const AsyncComputeStatus& asyncStatus, const PtlasStats& ptlasStats,
               DirectLightingSettings& directSettings, const DirectLightingStats& directStats,
               IndirectLightingSettings& indirectSettings, const IndirectLightingStats& indirectStats,
@@ -84,6 +85,7 @@ private:
                                   DenoiserSettings& denoiserSettings, const DenoiserStatus& denoiserStatus,
                                   PostProcessSettings& postSettings);
     void drawCullingPanel(CullingSettings& cullingSettings, const CullingStats& cullingStats,
+                          MaterialBinSettings& materialBinSettings, const MaterialBinStats& materialBinStats,
                           AsyncComputeSettings& asyncSettings, const AsyncComputeStatus& asyncStatus,
                           const PtlasStats& ptlasStats) const;
     void drawDirectLightingPanel(DirectLightingSettings& directSettings, const DirectLightingStats& directStats) const;

@@ -292,6 +292,8 @@ engine_add_slang_pass(passes/cull_build_draws.slang ENTRIES buildPhase1DrawsMain
 engine_add_slang_pass(passes/vis_raster.slang ENTRIES visMeshIndirectMain visMeshDgcMain visFragMain)
 engine_add_slang_pass(passes/vis_raster_alpha.slang ENTRIES visAlphaMeshIndirectMain visAlphaMeshDgcMain visAlphaFragMain)
 engine_add_slang_pass(passes/vis_resolve.slang ENTRIES visResolveMain)
+engine_add_slang_pass(passes/vis_classify.slang ENTRIES visClassifyMain visBuildResolveArgsMain)
+engine_add_slang_pass(passes/vis_resolve_bin.slang ENTRIES visResolveBin0Main visResolveBin1Main visResolveBin2Main visResolveBin3Main)
 engine_add_slang_pass(passes/hiz_build.slang ENTRIES hizFirstMain hizFirstMsaaMain hizNextMain)
 engine_add_slang_pass(passes/hiz_debug.slang ENTRIES hizDebugVertMain hizDebugFragMain)
 engine_add_slang_pass(passes/rt_debug.slang ENTRIES rtDebugMain)

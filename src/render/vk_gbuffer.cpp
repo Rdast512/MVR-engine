@@ -214,8 +214,8 @@ GBuffer::GuideView GBuffer::motion(uint32_t frameNumber) const noexcept
     return {.image = *g.image, .view = *g.view, .format = g.format, .sampledHeapIndex = g.sampledHeapIndex};
 }
 
-void GBuffer::recordResolve(const vk::raii::CommandBuffer& cmd, uint32_t frameNumber,
-                            vk::DeviceAddress frameRootAddress, vk::Image visImage, vk::Image depthImage) const
+void GBuffer::recordPreResolveBarriers(const vk::raii::CommandBuffer& cmd, uint32_t frameNumber, vk::Image visImage,
+                                       vk::Image depthImage) const
 {
     if (!isValid()) {
         return;
@@ -275,6 +275,13 @@ void GBuffer::recordResolve(const vk::raii::CommandBuffer& cmd, uint32_t frameNu
         .imageMemoryBarrierCount = static_cast<uint32_t>(preBarriers.size()),
         .pImageMemoryBarriers = preBarriers.data(),
     });
+}
+
+void GBuffer::recordMonolithicResolve(const vk::raii::CommandBuffer& cmd, vk::DeviceAddress frameRootAddress) const
+{
+    if (!isValid()) {
+        return;
+    }
 
     cmd.bindResourceHeapEXT(descriptorManager.resourceHeapInfo);
     cmd.bindSamplerHeapEXT(descriptorManager.samplerHeapInfo);
@@ -283,6 +290,20 @@ void GBuffer::recordResolve(const vk::raii::CommandBuffer& cmd, uint32_t frameNu
     const VisResolvePushData push{.frameRoot = frameRootAddress};
     cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &push, .size = sizeof(push)}});
     cmd.dispatch(divCeil(extent.width, 8u), divCeil(extent.height, 8u), 1u);
+}
+
+void GBuffer::recordPostResolveBarriers(const vk::raii::CommandBuffer& cmd, uint32_t frameNumber) const
+{
+    if (!isValid()) {
+        return;
+    }
+
+    const GuideSet& curr = sets[frameNumber & 1u];
+    const vk::ImageSubresourceRange colorRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+    const std::array<vk::Image, 7> writeTargets = {
+        *curr.normalRoughness.image, *curr.diffuseAlbedo.image, *curr.specAlbedo.image, *curr.emissive.image,
+        *curr.motion.image,          *curr.surface.image,       *resolvedColor.image,
+    };
 
     // transition all 7 guide & resolved outputs -> shader read-only for downstream / composite passes
     std::array<vk::ImageMemoryBarrier2, 7> postBarriers{};
@@ -304,4 +325,12 @@ void GBuffer::recordResolve(const vk::raii::CommandBuffer& cmd, uint32_t frameNu
         .imageMemoryBarrierCount = static_cast<uint32_t>(postBarriers.size()),
         .pImageMemoryBarriers = postBarriers.data(),
     });
+}
+
+void GBuffer::recordResolve(const vk::raii::CommandBuffer& cmd, uint32_t frameNumber,
+                            vk::DeviceAddress frameRootAddress, vk::Image visImage, vk::Image depthImage) const
+{
+    recordPreResolveBarriers(cmd, frameNumber, visImage, depthImage);
+    recordMonolithicResolve(cmd, frameRootAddress);
+    recordPostResolveBarriers(cmd, frameNumber);
 }

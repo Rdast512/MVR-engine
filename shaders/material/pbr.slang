@@ -400,6 +400,156 @@ MaterialSample sampleMaterialGrad(GpuFrameRoot root, GpuMaterial mat, MaterialSu
     return evaluateMaterial(root, mat, surf, false);
 }
 
+// Fast specialized path for Bin 1 (Standard metallic-roughness: no extension row, no unlit, no spec-gloss).
+// Bit-identical to sampleMaterialGrad for standard materials with zero pbrExtensions pointer traffic.
+MaterialSample sampleMaterialStandardGrad(GpuMaterial mat, MaterialSurfaceInput surf)
+{
+    MaterialSample outMat;
+    outMat.worldNormal = surf.worldNormal;
+    outMat.worldGeoNormal = surf.worldGeoNormal;
+    outMat.worldTangent = float3(1.0, 0.0, 0.0);
+    outMat.worldBitangent = float3(0.0, 1.0, 0.0);
+    outMat.baseColor = mat.baseColorFactor * surf.vertexColor;
+    outMat.diffuseAlbedo = float3(0.0, 0.0, 0.0);
+    outMat.specAlbedo = float3(0.0, 0.0, 0.0);
+    outMat.f0 = float3(0.04, 0.04, 0.04);
+    outMat.f90 = 1.0;
+    outMat.metallic = mat.metallicFactor;
+    outMat.roughness = mat.roughnessFactor;
+    outMat.ao = 1.0;
+    outMat.emissive = mat.emissiveFactor;
+    outMat.ior = 1.5;
+    outMat.clearcoat = 0.0;
+    outMat.clearcoatRoughness = 0.0;
+    outMat.clearcoatNormal = surf.worldNormal;
+    outMat.sheenColor = float3(0.0, 0.0, 0.0);
+    outMat.sheenRoughness = 0.0;
+    outMat.transmission = 0.0;
+    outMat.thickness = 0.0;
+    outMat.attenuationColor = float3(1.0, 1.0, 1.0);
+    outMat.attenuationDistance = 0.0;
+    outMat.dispersion = 0.0;
+    outMat.iridescence = 0.0;
+    outMat.iridescenceIor = 1.3;
+    outMat.iridescenceThickness = 100.0;
+    outMat.anisotropyStrength = 0.0;
+    outMat.anisotropyDirection = float2(1.0, 0.0);
+    outMat.diffuseTransmission = 0.0;
+    outMat.diffuseTransmissionColor = float3(1.0, 1.0, 1.0);
+
+    const float gradScale = exp2(surf.mipLodBias);
+
+    if (mat.baseColorTex != kNoneIndex && mat.baseColorSamp != kNoneIndex)
+    {
+        const float2 uv = (uint(mat.baseColorUv) == 1u) ? surf.uv1 : surf.uv0;
+        const float2 dx = ((uint(mat.baseColorUv) == 1u) ? surf.uv1Dx : surf.uv0Dx) * gradScale;
+        const float2 dy = ((uint(mat.baseColorUv) == 1u) ? surf.uv1Dy : surf.uv0Dy) * gradScale;
+        outMat.baseColor *= tex2D(mat.baseColorTex).SampleGrad(samplerOf(mat.baseColorSamp), uv, dx, dy);
+    }
+
+    if (mat.normalTex != kNoneIndex && mat.normalSamp != kNoneIndex)
+    {
+        const float2 uv = (uint(mat.normalUv) == 1u) ? surf.uv1 : surf.uv0;
+        const float2 dx = ((uint(mat.normalUv) == 1u) ? surf.uv1Dx : surf.uv0Dx) * gradScale;
+        const float2 dy = ((uint(mat.normalUv) == 1u) ? surf.uv1Dy : surf.uv0Dy) * gradScale;
+        const float4 normTex = tex2D(mat.normalTex).SampleGrad(samplerOf(mat.normalSamp), uv, dx, dy);
+        outMat.worldNormal = applyNormalMap(surf.worldNormal, surf.worldTangent, normTex.xyz, mat.normalScale);
+        if (dot(outMat.worldNormal, surf.worldGeoNormal) < 0.0)
+        {
+            outMat.worldNormal = normalize(
+                outMat.worldNormal - surf.worldGeoNormal * dot(outMat.worldNormal, surf.worldGeoNormal) * 1.01);
+        }
+    }
+
+    if (mat.occlusionTex != kNoneIndex && mat.occlusionSamp != kNoneIndex)
+    {
+        const float2 uv = (uint(mat.occlusionUv) == 1u) ? surf.uv1 : surf.uv0;
+        const float2 dx = ((uint(mat.occlusionUv) == 1u) ? surf.uv1Dx : surf.uv0Dx) * gradScale;
+        const float2 dy = ((uint(mat.occlusionUv) == 1u) ? surf.uv1Dy : surf.uv0Dy) * gradScale;
+        const float4 occTex = tex2D(mat.occlusionTex).SampleGrad(samplerOf(mat.occlusionSamp), uv, dx, dy);
+        outMat.ao = lerp(1.0, occTex.r, mat.occlusionStrength);
+    }
+
+    if (mat.emissiveTex != kNoneIndex && mat.emissiveSamp != kNoneIndex)
+    {
+        const float2 uv = (uint(mat.emissiveUv) == 1u) ? surf.uv1 : surf.uv0;
+        const float2 dx = ((uint(mat.emissiveUv) == 1u) ? surf.uv1Dx : surf.uv0Dx) * gradScale;
+        const float2 dy = ((uint(mat.emissiveUv) == 1u) ? surf.uv1Dy : surf.uv0Dy) * gradScale;
+        const float4 emisTex = tex2D(mat.emissiveTex).SampleGrad(samplerOf(mat.emissiveSamp), uv, dx, dy);
+        outMat.emissive = mat.emissiveFactor * emisTex.rgb;
+    }
+
+    float4 mrTex = float4(1.0, 1.0, 1.0, 1.0);
+    if (mat.metalRoughTex != kNoneIndex && mat.metalRoughSamp != kNoneIndex)
+    {
+        const float2 uv = (uint(mat.metalRoughUv) == 1u) ? surf.uv1 : surf.uv0;
+        const float2 dx = ((uint(mat.metalRoughUv) == 1u) ? surf.uv1Dx : surf.uv0Dx) * gradScale;
+        const float2 dy = ((uint(mat.metalRoughUv) == 1u) ? surf.uv1Dy : surf.uv0Dy) * gradScale;
+        mrTex = tex2D(mat.metalRoughTex).SampleGrad(samplerOf(mat.metalRoughSamp), uv, dx, dy);
+    }
+
+    outMat.roughness = clamp(mrTex.g * mat.roughnessFactor, 0.045, 1.0);
+    outMat.metallic = saturate(mrTex.b * mat.metallicFactor);
+    const float iorRatio = (1.5 - 1.0) / (1.5 + 1.0);
+    const float baseDielectricF0 = iorRatio * iorRatio;
+    const float3 dielectricF0 = float3(baseDielectricF0, baseDielectricF0, baseDielectricF0);
+    outMat.diffuseAlbedo = outMat.baseColor.rgb * (1.0 - outMat.metallic);
+    outMat.f0 = lerp(dielectricF0, outMat.baseColor.rgb, outMat.metallic);
+    const float NdotV = saturate(dot(outMat.worldNormal, surf.viewDir));
+    outMat.specAlbedo = envBrdfApprox(outMat.f0, 1.0, NdotV, outMat.roughness);
+    return outMat;
+}
+
+// Fast specialized path for Bin 2 (Unlit): skips normal/MR/AO/emissive maps and BRDF packing.
+MaterialSample sampleMaterialUnlitGrad(GpuFrameRoot root, GpuMaterial mat, MaterialSurfaceInput surf)
+{
+    MaterialSample outMat;
+    outMat.worldNormal = surf.worldNormal;
+    outMat.worldGeoNormal = surf.worldGeoNormal;
+    outMat.worldTangent = float3(1.0, 0.0, 0.0);
+    outMat.worldBitangent = float3(0.0, 1.0, 0.0);
+    outMat.diffuseAlbedo = float3(0.0, 0.0, 0.0);
+    outMat.specAlbedo = float3(0.0, 0.0, 0.0);
+    outMat.f0 = float3(0.0, 0.0, 0.0);
+    outMat.f90 = 0.0;
+    outMat.metallic = 0.0;
+    outMat.roughness = 1.0;
+    outMat.ao = 1.0;
+    outMat.ior = 1.5;
+    outMat.clearcoat = 0.0;
+    outMat.clearcoatRoughness = 0.0;
+    outMat.clearcoatNormal = surf.worldNormal;
+    outMat.sheenColor = float3(0.0, 0.0, 0.0);
+    outMat.sheenRoughness = 0.0;
+    outMat.transmission = 0.0;
+    outMat.thickness = 0.0;
+    outMat.attenuationColor = float3(1.0, 1.0, 1.0);
+    outMat.attenuationDistance = 0.0;
+    outMat.dispersion = 0.0;
+    outMat.iridescence = 0.0;
+    outMat.iridescenceIor = 1.3;
+    outMat.iridescenceThickness = 100.0;
+    outMat.anisotropyStrength = 0.0;
+    outMat.anisotropyDirection = float2(1.0, 0.0);
+    outMat.diffuseTransmission = 0.0;
+    outMat.diffuseTransmissionColor = float3(1.0, 1.0, 1.0);
+
+    GpuUvMatrix identityUv;
+    identityUv.row0 = float3(1.0, 0.0, 0.0);
+    identityUv.row1 = float3(0.0, 1.0, 0.0);
+
+    const bool hasExt = (mat.extensionIndex != kNoneIndex);
+    GpuMaterialExtension* ext = hasExt ? materialExtensionPtr(root, mat.extensionIndex) : (GpuMaterialExtension*)0;
+    const uint extFlags = hasExt ? ext->flags : 0u;
+    const bool hasBaseXform = (extFlags & kMaterialExtFlagUvTransformBaseColor) != 0u;
+    const float4 baseTex = sampleTexAuto(
+        mat.baseColorTex, mat.baseColorSamp, uint(mat.baseColorUv), hasBaseXform,
+        hasBaseXform ? ext->uvMatrices[0] : identityUv, surf, false, float4(1.0, 1.0, 1.0, 1.0));
+    outMat.baseColor = mat.baseColorFactor * surf.vertexColor * baseTex;
+    outMat.emissive = outMat.baseColor.rgb;
+    return outMat;
+}
+
 // Ray-hit overload using explicit mip level (SampleLevel).
 MaterialSample sampleMaterialLod(GpuFrameRoot root, GpuMaterial mat, MaterialSurfaceInput surf)
 {

@@ -63,18 +63,19 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
     assetBuffers(assetBuffers), frameData(frameData), descriptorManager(descriptorManager),
     shaderObjects(shaderObjects), camera(camera), dgc(device, allocator, descriptorManager, shaderObjects),
     hizPyramid(device, allocator, descriptorManager), gpuCulling(device, allocator, descriptorManager),
-    gbuffer(device, allocator, descriptorManager), ptlas(device, allocator),
-    rtxdi(device, allocator, descriptorManager), indirectPt(device, allocator, descriptorManager),
-    restirGi(device, allocator, descriptorManager), combinePass(device, allocator, descriptorManager),
-    nrc(device, allocator, descriptorManager), sharc(device, allocator, descriptorManager),
-    dlssRR(device, allocator, descriptorManager), nrd(device, allocator, descriptorManager),
-    postProcessor(device, allocator, descriptorManager), tracyContext(tracyContext),
-    tracyComputeContext(tracyComputeContext), imguiEnabled(imguiEnabled)
+    gbuffer(device, allocator, descriptorManager), materialBins(device, allocator, descriptorManager, shaderObjects),
+    ptlas(device, allocator), rtxdi(device, allocator, descriptorManager),
+    indirectPt(device, allocator, descriptorManager), restirGi(device, allocator, descriptorManager),
+    combinePass(device, allocator, descriptorManager), nrc(device, allocator, descriptorManager),
+    sharc(device, allocator, descriptorManager), dlssRR(device, allocator, descriptorManager),
+    nrd(device, allocator, descriptorManager), postProcessor(device, allocator, descriptorManager),
+    tracyContext(tracyContext), tracyComputeContext(tracyComputeContext), imguiEnabled(imguiEnabled)
 {
     dgc.init();
     hizPyramid.init(shaderObjects);
     gpuCulling.init(shaderObjects);
     gbuffer.init(shaderObjects);
+    materialBins.init();
     ptlas.init(shaderObjects);
     rtxdi.init(shaderObjects);
     indirectPt.init(shaderObjects);
@@ -688,6 +689,7 @@ void Renderer::recreateRenderResolutionResources(vk::Extent2D newRenderExtent)
     createDepthResources();
     hizPyramid.recreate(renderExtent);
     gbuffer.recreate(renderExtent);
+    materialBins.recreate(renderExtent);
     rtxdi.recreate(renderExtent);
     indirectPt.recreate(renderExtent);
     restirGi.recreate(renderExtent);
@@ -1017,6 +1019,7 @@ void Renderer::drawFrame()
     debugView.sanitize(availableDebugFeatures());
 
     gpuCulling.beginFrame(currentFrame, camera, frameData, hizPyramid, renderExtent);
+    materialBins.beginFrame(currentFrame, frameData.frameRootAddress(currentFrame), gpuCulling.isUsingDgcThisFrame());
     ptlas.beginFrame(currentFrame, frameData, scene, assetBuffers);
     const bool nrcRequested = nrc.isAvailable() && (nrc.settings.mode == RadianceCacheMode::Nrc);
     const bool sharcRequested = sharc.isReady() && (nrc.settings.mode == RadianceCacheMode::Sharc);
@@ -1722,14 +1725,31 @@ void Renderer::recordPreRtPasses(const vk::raii::CommandBuffer& cmd)
     }
 
     // 7. Compute visibility resolve (8x8): decodes visBuffer + depth -> §9.2 guide targets + resolvedColor
-    {
+    gbuffer.recordPreResolveBarriers(cmd, frameNumber, *visBuffer.image, *depthAttachment.image);
+    if (materialBins.isEnabled()) {
+        {
+            ZoneScopedN("VisClassify");
+#ifdef TRACY_ENABLE
+            TracyVkNamedZone(gpuCtx, gpuZoneVisClassify, *cmd, "GPU_VisClassify", gpuTrace);
+#endif
+            materialBins.recordClassify(cmd, currentFrame, useDgc);
+        }
+        {
+            ZoneScopedN("VisResolveBinned");
+#ifdef TRACY_ENABLE
+            TracyVkNamedZone(gpuCtx, gpuZoneVisResolveBinned, *cmd, "GPU_VisResolveBinned", gpuTrace);
+#endif
+            materialBins.recordResolve(cmd, currentFrame, frameData.frameRootAddress(currentFrame), useDgc);
+        }
+        materialBins.recordReadback(cmd, currentFrame);
+    } else {
         ZoneScopedN("VisResolve");
 #ifdef TRACY_ENABLE
         TracyVkNamedZone(gpuCtx, gpuZoneVisResolve, *cmd, "GPU_VisResolve", gpuTrace);
 #endif
-        gbuffer.recordResolve(cmd, frameNumber, frameData.frameRootAddress(currentFrame), *visBuffer.image,
-                              *depthAttachment.image);
+        gbuffer.recordMonolithicResolve(cmd, frameData.frameRootAddress(currentFrame));
     }
+    gbuffer.recordPostResolveBarriers(cmd, frameNumber);
 }
 
 void Renderer::recordAsyncComputePasses(const vk::raii::CommandBuffer& cmd, bool onAsyncQueue)

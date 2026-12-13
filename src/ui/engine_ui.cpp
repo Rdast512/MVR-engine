@@ -359,9 +359,10 @@ EngineUi::PendingAction EngineUi::drawFrame(
     [[maybe_unused]] const FrameStats& stats, [[maybe_unused]] DebugViewSettings& debugView,
     [[maybe_unused]] uint32_t availableDebugFeatures, [[maybe_unused]] LightingPreset activePreset,
     [[maybe_unused]] CullingSettings& cullingSettings, [[maybe_unused]] const CullingStats& cullingStats,
-    [[maybe_unused]] AsyncComputeSettings& asyncSettings, [[maybe_unused]] const AsyncComputeStatus& asyncStatus,
-    [[maybe_unused]] const PtlasStats& ptlasStats, [[maybe_unused]] DirectLightingSettings& directSettings,
-    [[maybe_unused]] const DirectLightingStats& directStats,
+    [[maybe_unused]] MaterialBinSettings& materialBinSettings,
+    [[maybe_unused]] const MaterialBinStats& materialBinStats, [[maybe_unused]] AsyncComputeSettings& asyncSettings,
+    [[maybe_unused]] const AsyncComputeStatus& asyncStatus, [[maybe_unused]] const PtlasStats& ptlasStats,
+    [[maybe_unused]] DirectLightingSettings& directSettings, [[maybe_unused]] const DirectLightingStats& directStats,
     [[maybe_unused]] IndirectLightingSettings& indirectSettings,
     [[maybe_unused]] const IndirectLightingStats& indirectStats, [[maybe_unused]] RestirGiSettings& restirGiSettings,
     [[maybe_unused]] const RestirGiStats& restirGiStats, [[maybe_unused]] NrcSettings& nrcSettings,
@@ -415,8 +416,12 @@ EngineUi::PendingAction EngineUi::drawFrame(
                      [&]() { drawRadianceCachePanel(nrcSettings, nrcStats, sharcSettings, sharcStats); });
             runPanel("Denoiser", [&]() { drawDenoiserPanel(denoiserSettings, nrdSettings, denoiserStatus); });
             runPanel("PostProcess", [&]() { drawPostProcessPanel(postSettings, postStats); });
-            runPanel("Culling", [&]()
-                     { drawCullingPanel(cullingSettings, cullingStats, asyncSettings, asyncStatus, ptlasStats); });
+            runPanel("Culling",
+                     [&]()
+                     {
+                         drawCullingPanel(cullingSettings, cullingStats, materialBinSettings, materialBinStats,
+                                          asyncSettings, asyncStatus, ptlasStats);
+                     });
         }
         ImGui::End();
     }
@@ -678,6 +683,8 @@ void EngineUi::drawDebugViewPanel([[maybe_unused]] DebugViewSettings& settings,
 
 void EngineUi::drawCullingPanel([[maybe_unused]] CullingSettings& cullingSettings,
                                 [[maybe_unused]] const CullingStats& cullingStats,
+                                [[maybe_unused]] MaterialBinSettings& materialBinSettings,
+                                [[maybe_unused]] const MaterialBinStats& materialBinStats,
                                 [[maybe_unused]] AsyncComputeSettings& asyncSettings,
                                 [[maybe_unused]] const AsyncComputeStatus& asyncStatus,
                                 [[maybe_unused]] const PtlasStats& ptlasStats) const
@@ -720,6 +727,16 @@ void EngineUi::drawCullingPanel([[maybe_unused]] CullingSettings& cullingSetting
         cullingSettings.useDgc = true;
     }
     ImGui::SetItemTooltip("Switches between IndirectCount2EXT and VK_EXT_device_generated_commands at frame boundary");
+
+    ImGui::Checkbox("Binned vis resolve (M6.1)", &materialBinSettings.enabled);
+    ImGui::SetItemTooltip(
+        "8x8 tile classification into Background/Standard/Unlit/PbrExtended bins (OFF uses monolithic vis_resolve)");
+    if (materialBinSettings.enabled && materialBinStats.totalTiles > 0u) {
+        const auto& b = materialBinStats.counters.binTileCounts;
+        ImGui::TextDisabled("Resolve bins (%s): %u tiles [bg=%u std=%u unlit=%u ext=%u]",
+                            materialBinStats.usingDgc ? "DGC" : "Indirect", materialBinStats.totalTiles, b[0], b[1],
+                            b[2], b[3]);
+    }
 
     ImGui::Checkbox("Frustum", &cullingSettings.enableFrustum);
     ImGui::SameLine();

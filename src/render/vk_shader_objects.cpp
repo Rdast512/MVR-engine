@@ -140,13 +140,14 @@ void ShaderObjects::bindVisRasterState(const vk::raii::CommandBuffer& cmd, bool 
 }
 
 vk::raii::ShaderEXT ShaderObjects::createComputeShader(std::string_view spvFile, const char* entry,
-                                                       std::string_view debugName) const
+                                                       std::string_view debugName,
+                                                       vk::ShaderCreateFlagsEXT extraFlags) const
 {
     const auto passDir = std::filesystem::path(ENGINE_SHADER_DIR) / "passes";
     const auto spirv = readFile((passDir / spvFile).string());
 
     const vk::ShaderCreateInfoEXT createInfo{
-        .flags = vk::ShaderCreateFlagBitsEXT::eDescriptorHeap,
+        .flags = vk::ShaderCreateFlagBitsEXT::eDescriptorHeap | extraFlags,
         .stage = vk::ShaderStageFlagBits::eCompute,
         .nextStage = {},
         .codeType = vk::ShaderCodeTypeEXT::eSpirv,
