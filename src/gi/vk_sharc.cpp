@@ -45,12 +45,13 @@ namespace
     static_assert(offsetof(GpuSharcData, capacity) == 64);
     static_assert(offsetof(GpuSharcData, levelBias) == 92);
 
-    // Mirrored in shaders/passes/sharc_update.slang (104 B scalar layout)
+    // Mirrored in shaders/passes/sharc_update.slang (112 B scalar layout)
     struct SharcUpdatePushData
     {
         uint64_t frameRoot = 0;
         uint64_t worldLights = 0;
         uint64_t sharcData = 0;
+        uint64_t lightPresample = 0;
         uint32_t totalLightCount = 0;
         uint32_t flags = 0;
         float maxBounceRadiance = 20.0f;
@@ -64,7 +65,7 @@ namespace
         glm::vec3 sunRadiance{0.0f, 0.0f, 0.0f};
         float pad3 = 0.0f;
     };
-    static_assert(sizeof(SharcUpdatePushData) == 104);
+    static_assert(sizeof(SharcUpdatePushData) == 112);
 
     // Mirrored in shaders/passes/sharc_resolve.slang (16 B)
     struct SharcResolvePushData
@@ -344,6 +345,7 @@ void SharcRadianceCache::recordUpdateAndResolve(const vk::raii::CommandBuffer& c
             .frameRoot = inputs.frameRootAddress,
             .worldLights = inputs.worldLightsAddress,
             .sharcData = sharcDataBuffers[frameSlot].address,
+            .lightPresample = inputs.lightPresampleAddress,
             .totalLightCount = inputs.totalLightCount,
             .flags = flags,
             .maxBounceRadiance = inputs.maxBounceRadiance,

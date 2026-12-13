@@ -10,6 +10,8 @@
 #include "lighting/rtxdi_bridge/rab_light_sampling.slang"
 #include "lighting/rtxdi_bridge/rab_visibility.slang"
 
+// M6 §4 workaround: wrap 1.3 KB ReGIR_Parameters in 8-byte BDA view so Slang never spills 52-ring arrays by value.
+#define ReGIR_Parameters RegirParametersView
 #include <Rtxdi/Utils/RandomSamplerPerPassSeeds.hlsli>
 #include <Rtxdi/DI/InitialSampling.hlsli>
 #include <Rtxdi/DI/ReservoirStorage.hlsli>

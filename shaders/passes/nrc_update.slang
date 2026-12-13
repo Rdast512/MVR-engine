@@ -23,6 +23,7 @@ struct NrcUpdatePushData
     uint64_t frameRoot;
     uint64_t worldLights;
     uint64_t nrcData;
+    uint64_t lightPresample;
     uint totalLightCount;
     uint flags;
     float maxBounceRadiance;
@@ -114,7 +115,7 @@ void nrcUpdateMain(uint3 tid : SV_DispatchThreadID)
         primaryEmission = max(tex2D(targets.emissiveSampled).Load(int3(int2(gBufferPix), 0)).rgb, float3(0.0, 0.0, 0.0));
     }
     float3 primaryLocal = primaryEmission +
-        ptEvaluateBounceNee(root.tlas, push.worldLights, push.totalLightCount, primary.worldPos,
+        ptEvaluateBounceNee(root.tlas, push.worldLights, push.totalLightCount, push.lightPresample, primary.worldPos,
                             primary.rayOriginOffset, primary.worldNormal, primary.worldGeoNormal, primary.viewDir,
                             primaryBs, rng, rayCounter);
     if (applyClamp)
@@ -182,8 +183,9 @@ void nrcUpdateMain(uint3 tid : SV_DispatchThreadID)
             }
             else
             {
-                hitEmission *=
-                    ptEmissiveMisWeight(prevBrdfPdf, hit.hitT, hitSurf.worldTriArea, cosLight, push.totalLightCount);
+                const bool hitDoubleSided = (hitSurf.material.flags & kMaterialFlagDoubleSided) != 0u;
+                hitEmission *= ptEmissiveMisWeight(prevBrdfPdf, hit.hitT, hitSurf.worldTriArea, cosLight, hitEmission,
+                                                   hitDoubleSided, push.totalLightCount, push.lightPresample);
             }
         }
         if (applyClamp)
@@ -213,9 +215,9 @@ void nrcUpdateMain(uint3 tid : SV_DispatchThreadID)
         const BrdfSurface hitBs = makeBrdfSurface(hitSurf.worldNormal, hitSurf.material.diffuseAlbedo,
                                                   hitSurf.material.f0, hitRoughness);
         float3 localRad = hitEmission +
-            ptEvaluateBounceNee(root.tlas, push.worldLights, push.totalLightCount, hitSurf.worldPos,
-                                hitSurf.rayOriginOffset, hitSurf.worldNormal, hitSurf.worldGeoNormal, hitViewDir, hitBs,
-                                rng, rayCounter);
+            ptEvaluateBounceNee(root.tlas, push.worldLights, push.totalLightCount, push.lightPresample,
+                                hitSurf.worldPos, hitSurf.rayOriginOffset, hitSurf.worldNormal,
+                                hitSurf.worldGeoNormal, hitViewDir, hitBs, rng, rayCounter);
         if (applyClamp)
         {
             localRad = ptClampRadiance(localRad, push.maxBounceRadiance);

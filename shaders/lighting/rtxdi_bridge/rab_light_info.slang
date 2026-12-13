@@ -63,7 +63,29 @@ bool RAB_StoreCompactLightInfo(uint linearIndex, RAB_LightInfo lightInfo)
 
 float RAB_GetLightTargetPdfForVolume(RAB_LightInfo light, float3 volumeCenter, float volumeRadius)
 {
-    return 0.0;
+    if ((light.flags & kWorldLightFlagActive) == 0u || light.flux <= 0.0 || !isfinite(light.flux))
+    {
+        return 0.0;
+    }
+
+    float3 lightPos = light.position;
+    float lightRadius = 0.0;
+    if (light.type == kLightTypeTriangle)
+    {
+        const float3 w1 = light.position + light.direction;
+        const float3 w2 = light.position + light.edge2;
+        lightPos = (light.position + w1 + w2) * (1.0 / 3.0);
+        lightRadius = max(length(light.position - lightPos), max(length(w1 - lightPos), length(w2 - lightPos)));
+    }
+
+    const float distCenter = length(volumeCenter - lightPos);
+    if (light.type != kLightTypeTriangle && light.range > 0.0 && (distCenter - volumeRadius) > light.range)
+    {
+        return 0.0;
+    }
+
+    const float minDist = max(distCenter - volumeRadius - lightRadius, max(volumeRadius * 0.25, 0.1));
+    return light.flux / (minDist * minDist);
 }
 
 #endif

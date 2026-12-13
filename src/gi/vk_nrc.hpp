@@ -74,6 +74,7 @@ struct NrcUpdateInputs
 {
     vk::DeviceAddress frameRootAddress = 0;
     vk::DeviceAddress worldLightsAddress = 0;
+    vk::DeviceAddress lightPresampleAddress = 0;
     uint32_t totalLightCount = 0;
     glm::vec3 sunToLight{0.0f, 1.0f, 0.0f};
     glm::vec3 sunRadiance{0.0f, 0.0f, 0.0f};

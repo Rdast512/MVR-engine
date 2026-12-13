@@ -65,11 +65,15 @@ namespace
         RTXDI_BoilingFilterParameters boilingFilterParams{};
         RTXDI_DISpatialResamplingParameters spatialResamplingParams{};
         RTXDI_ShadingParameters shadingParams{};
+        RTXDI_RISBufferSegmentParameters localLightRisSegment{};
+        RTXDI_RISBufferSegmentParameters envLightRisSegment{};
 
         uint64_t worldLightsCurr = 0;
         uint64_t worldLightsPrev = 0;
         uint64_t reservoirBuffer = 0;
         uint64_t neighborOffsetsBuffer = 0;
+        uint64_t risBuffer = 0;
+        uint64_t regirParams = 0;
 
         uint32_t currTotalLightCount = 0;
         uint32_t prevTotalLightCount = 0;
@@ -88,7 +92,7 @@ namespace
 
         float previewExposure = 0.6f;
         float demodExposure = 1.0f;
-        uint32_t pad0 = 0;
+        uint32_t risBufferCapacity = 0;
         uint32_t pad1 = 0;
     };
     static_assert(offsetof(RtxdiGpuConstants, worldLightsCurr) % 8 == 0);
@@ -150,7 +154,8 @@ namespace
 
 RtxdiDirectLighting::RtxdiDirectLighting(const Device& deviceIn, const VkAllocator& allocatorIn,
                                          DescriptorManager& descriptorManagerIn) :
-    device(deviceIn), allocator(allocatorIn), descriptorManager(descriptorManagerIn)
+    device(deviceIn), allocator(allocatorIn), descriptorManager(descriptorManagerIn),
+    presampler(deviceIn, allocatorIn, descriptorManagerIn)
 {
 }
 
@@ -281,8 +286,13 @@ void RtxdiDirectLighting::init(const ShaderObjects& shaderObjects)
     shadeShader = shaderObjects.createComputeShader("rtxdi_direct.spv", "rtxdiShadeMain", "RtxdiShade");
     referenceShader = shaderObjects.createComputeShader("rtxdi_direct.spv", "rtxdiReferenceMain", "RtxdiReference");
 
-    logInfo(std::format("RtxdiDirectLighting initialized (mode={}, neighborOffsets={})",
-                        directLightingModeName(settings.mode), neighborOffsetCount),
+    presampler.settings = settings.presampling;
+    presampler.init(shaderObjects);
+    settings.presampling = presampler.settings;
+
+    logInfo(std::format("RtxdiDirectLighting initialized (mode={}, presample={}, neighborOffsets={})",
+                        directLightingModeName(settings.mode), localLightPresamplingModeName(settings.presampling.mode),
+                        neighborOffsetCount),
             "Lighting");
 }
 
@@ -537,10 +547,11 @@ glm::vec3 RtxdiDirectLighting::activeSunRadiance() const noexcept
 
 void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, vk::Extent2D renderExtent,
                                      const Scene& scene, const AssetBuffers& assetBuffers, uint64_t sceneVersion,
-                                     DebugView activeDebugView, bool needWorldLights)
+                                     glm::vec3 cameraPos, DebugView activeDebugView, bool needWorldLights)
 {
     ZoneScopedN("RtxdiDirectLighting::beginFrame");
     const LightStore& lightStore = scene.lightStore;
+    presampler.settings = settings.presampling;
 
     if (settings.mode == DirectLightingMode::Off || renderExtent.width == 0 || renderExtent.height == 0) {
         activeThisFrame = false;
@@ -549,7 +560,7 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
         confidenceHistoryValidThisFrame = false;
         prevMode = DirectLightingMode::Off;
 
-        // Still prepare worldLights when indirect PT runs with direct lighting disabled
+        // Still prepare worldLights & presampling when indirect PT runs with direct lighting disabled
         if (needWorldLights && renderExtent.width > 0 && renderExtent.height > 0) {
             rebuildLightMapIfNeeded(scene, assetBuffers, sceneVersion);
             const uint32_t punctualCount = sceneLocalCount + sceneInfiniteCount;
@@ -563,6 +574,7 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
                 ensureWorldLightCapacity(currTotalLightCount);
             }
             worldLightsActiveThisFrame = (currTotalLightCount > 0u);
+            presampler.beginFrame(frameSlot, localCount, currTotalLightCount, cameraPos);
             lastStats = DirectLightingStats{
                 .activeMode = DirectLightingMode::Off,
                 .sceneLightCount = punctualCount + sceneEmissiveCount,
@@ -572,14 +584,17 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
                 .infiniteLightCount = infiniteCount,
                 .totalLightCount = currTotalLightCount,
                 .fallbackSunActive = fallbackSunActive,
+                .presampling = presampler.stats(),
             };
         } else {
             worldLightsActiveThisFrame = false;
             currTotalLightCount = 0u;
+            presampler.beginFrame(frameSlot, 0u, 0u, cameraPos);
             lastStats = DirectLightingStats{
                 .activeMode = DirectLightingMode::Off,
                 .sceneLightCount = lightStore.uploadedCount(),
                 .punctualLightCount = lightStore.uploadedCount(),
+                .presampling = presampler.stats(),
             };
         }
 #ifdef TRACY_ENABLE
@@ -615,18 +630,21 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
     const uint32_t punctualCount = sceneLocalCount + sceneInfiniteCount;
     fallbackSunActive =
         settings.fallbackSun.forceEnabled || (settings.fallbackSun.autoWhenNoSceneLights && punctualCount == 0u);
-    if (fallbackSunActive != prevFallbackSunActive || settings.mode != prevMode) {
-        invalidateHistory();
-        prevFallbackSunActive = fallbackSunActive;
-        prevMode = settings.mode;
-    }
-
     const uint32_t localCount = sceneLocalCount + sceneEmissiveCount;
     const uint32_t infiniteCount = sceneInfiniteCount + (fallbackSunActive ? 1u : 0u);
     currTotalLightCount = localCount + infiniteCount;
     if (currTotalLightCount > worldLightCapacity) {
         device.vkdevice.waitIdle();
         ensureWorldLightCapacity(currTotalLightCount);
+    }
+
+    presampler.beginFrame(frameSlot, localCount, currTotalLightCount, cameraPos);
+    if (fallbackSunActive != prevFallbackSunActive || settings.mode != prevMode ||
+        presampler.effectiveMode() != prevPresampleMode) {
+        invalidateHistory();
+        prevFallbackSunActive = fallbackSunActive;
+        prevMode = settings.mode;
+        prevPresampleMode = presampler.effectiveMode();
     }
 
     if (usesReservoirs(settings.mode)) {
@@ -649,7 +667,7 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
         initParams.numInfiniteLightSamples = std::clamp(settings.initialInfiniteSamples, 1u, 16u);
         initParams.numEnvironmentSamples = 0u;
         initParams.numBrdfSamples = 0u;
-        initParams.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode::Uniform;
+        initParams.localLightSamplingMode = presampler.rtxdiLocalSamplingMode();
         initParams.enableInitialVisibility = settings.enableInitialVisibility ? 1u : 0u;
         rtxdiContext->SetInitialSamplingParameters(initParams);
 
@@ -712,7 +730,7 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
         gpu.initialSamplingParams.numInfiniteLightSamples = std::clamp(settings.initialInfiniteSamples, 1u, 16u);
         gpu.initialSamplingParams.numEnvironmentSamples = 0u;
         gpu.initialSamplingParams.numBrdfSamples = 0u;
-        gpu.initialSamplingParams.localLightSamplingMode = ReSTIRDI_LocalLightSamplingMode::Uniform;
+        gpu.initialSamplingParams.localLightSamplingMode = presampler.rtxdiLocalSamplingMode();
         gpu.initialSamplingParams.enableInitialVisibility = 0u;
 
         gpu.shadingParams = rtxdi::GetDefaultReSTIRDIShadingParams();
@@ -739,12 +757,17 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
         .pad2 = 0u,
     };
 
+    gpu.localLightRisSegment = presampler.localRisSegment();
+    gpu.envLightRisSegment = RTXDI_RISBufferSegmentParameters{};
+
     const uint32_t currIdx = frameNumber & 1u;
     const uint32_t prevIdx = currIdx ^ 1u;
     gpu.worldLightsCurr = worldLightAddresses[currIdx];
     gpu.worldLightsPrev = worldLightAddresses[prevIdx];
     gpu.reservoirBuffer = reservoirAddress;
     gpu.neighborOffsetsBuffer = neighborOffsetsBuffer.address;
+    gpu.risBuffer = presampler.risBufferAddress();
+    gpu.regirParams = presampler.regirParamsAddress(frameSlot);
 
     gpu.currTotalLightCount = currTotalLightCount;
     gpu.prevTotalLightCount = historyValid ? prevTotalLightCount : 0u;
@@ -784,6 +807,8 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
     gpu.flags = flags;
     gpu.previewExposure = std::max(settings.previewExposure, 0.001f);
     gpu.demodExposure = std::max(settings.demodExposure, 1e-4f);
+    gpu.risBufferCapacity = presampler.risBufferCapacity();
+    gpu.pad1 = 0u;
 
     std::memcpy(constantsBuffers[frameSlot].mapped, &gpu, sizeof(RtxdiGpuConstants));
 
@@ -798,6 +823,7 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
         .fallbackSunActive = fallbackSunActive,
         .historyValid = historyValid,
         .reservoirBytes = reservoirBytes,
+        .presampling = presampler.stats(),
     };
 
 #ifdef TRACY_ENABLE
@@ -809,7 +835,7 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
 #endif
 }
 
-void RtxdiDirectLighting::recordLightWorld(const vk::raii::CommandBuffer& cmd, uint32_t frameNumber,
+void RtxdiDirectLighting::recordLightWorld(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot, uint32_t frameNumber,
                                            vk::DeviceAddress frameRootAddress, bool onAsyncQueue,
                                            [[maybe_unused]] VkTracyContext* tracyCtx) const
 {
@@ -817,38 +843,44 @@ void RtxdiDirectLighting::recordLightWorld(const vk::raii::CommandBuffer& cmd, u
         return;
     }
 
-    ZoneScopedN("LightWorld");
+    const uint32_t currIdx = frameNumber & 1u;
+    {
+        ZoneScopedN("LightWorld");
 #ifdef TRACY_ENABLE
-    const bool gpuTrace = tracyCtx != nullptr && tracyCtx->isActive();
-    TracyVkCtx const gpuCtx = gpuTrace ? tracyCtx->getHandle() : nullptr;
-    TracyVkNamedZone(gpuCtx, gpuZoneLightWorld, *cmd, "GPU_LightWorld", gpuTrace);
+        const bool gpuTrace = tracyCtx != nullptr && tracyCtx->isActive();
+        TracyVkCtx const gpuCtx = gpuTrace ? tracyCtx->getHandle() : nullptr;
+        TracyVkNamedZone(gpuCtx, gpuZoneLightWorld, *cmd, "GPU_LightWorld", gpuTrace);
 #endif
 
-    const uint32_t currIdx = frameNumber & 1u;
-    const LightWorldPushData push{
-        .frameRoot = frameRootAddress,
-        .sourceIndexMap = sourceIndexMapBuffer.address,
-        .emissiveBatches = (emissiveBatchCount > 0u) ? emissiveBatchesBuffer.address : 0u,
-        .outWorldLights = worldLightAddresses[currIdx],
-        .punctualLocalCount = sceneLocalCount,
-        .emissiveTriCount = sceneEmissiveCount,
-        .punctualInfiniteCount = sceneInfiniteCount,
-        .emissiveBatchCount = emissiveBatchCount,
-        .totalLightCount = currTotalLightCount,
-        .hasFallbackSun = fallbackSunActive ? 1u : 0u,
-        .pad0 = 0u,
-        .pad1 = 0u,
-        .sunDirection = computeSunTravelDirection(settings.fallbackSun.elevationDeg, settings.fallbackSun.azimuthDeg),
-        .sunIntensity = settings.fallbackSun.intensity,
-        .sunColor = settings.fallbackSun.color,
-        .sunAngularRadius = glm::radians(std::max(settings.fallbackSun.angularRadiusDeg, 0.0f)),
-    };
+        const LightWorldPushData push{
+            .frameRoot = frameRootAddress,
+            .sourceIndexMap = sourceIndexMapBuffer.address,
+            .emissiveBatches = (emissiveBatchCount > 0u) ? emissiveBatchesBuffer.address : 0u,
+            .outWorldLights = worldLightAddresses[currIdx],
+            .punctualLocalCount = sceneLocalCount,
+            .emissiveTriCount = sceneEmissiveCount,
+            .punctualInfiniteCount = sceneInfiniteCount,
+            .emissiveBatchCount = emissiveBatchCount,
+            .totalLightCount = currTotalLightCount,
+            .hasFallbackSun = fallbackSunActive ? 1u : 0u,
+            .pad0 = 0u,
+            .pad1 = 0u,
+            .sunDirection =
+                computeSunTravelDirection(settings.fallbackSun.elevationDeg, settings.fallbackSun.azimuthDeg),
+            .sunIntensity = settings.fallbackSun.intensity,
+            .sunColor = settings.fallbackSun.color,
+            .sunAngularRadius = glm::radians(std::max(settings.fallbackSun.angularRadiusDeg, 0.0f)),
+        };
 
-    cmd.bindShadersEXT(vk::ShaderStageFlagBits::eCompute, *lightWorldShader);
-    cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &push, .size = sizeof(push)}});
-    cmd.dispatch(divCeil(currTotalLightCount, 64u), 1u, 1u);
+        cmd.bindShadersEXT(vk::ShaderStageFlagBits::eCompute, *lightWorldShader);
+        cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &push, .size = sizeof(push)}});
+        cmd.dispatch(divCeil(currTotalLightCount, 64u), 1u, 1u);
+    }
 
-    if (!onAsyncQueue) {
+    // Chain light_pdf_mips -> rtxdi_presample on the same async compute queue before rtTimelineSemaphore signal
+    if (presampler.isActiveThisFrame()) {
+        presampler.recordPresample(cmd, frameSlot, frameNumber, worldLightAddresses[currIdx], onAsyncQueue, tracyCtx);
+    } else if (!onAsyncQueue) {
         // Serial graphics fallback needs an explicit compute->compute barrier before RTXDI reads worldLights
         const vk::MemoryBarrier2 barrier{
             .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,

@@ -421,6 +421,28 @@ struct GpuEmissiveLightBatch
     uint pad1;
 };
 
+static const uint kLightPresampleUniform  = 0u;
+static const uint kLightPresamplePowerRis = 1u;
+static const uint kLightPresampleRegirRis = 2u;
+
+struct GpuLightPresampleParams
+{
+    uint64_t risBuffer;
+    uint64_t regirParams;
+    uint risBufferCapacity;
+    uint localLightSamplingMode;
+    uint localLightCount;
+    uint totalLightCount;
+    uint localRisBufferOffset;
+    uint localRisTileSize;
+    uint localRisTileCount;
+    uint pdfTextureSampled;
+    uint pdfTopMip;
+    uint pdfTexelCount;
+    uint pad0;
+    uint pad1;
+};
+
 struct GpuTextureRef
 {
     uint tex;        // kNoneIndex = absent

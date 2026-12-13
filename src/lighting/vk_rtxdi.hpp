@@ -9,6 +9,7 @@
 #include "../render/debug_view.hpp"
 #include "../render/vk_shader_objects.hpp"
 #include "../util/vk_utils.hpp"
+#include "vk_light_presample.hpp"
 
 #include <Rtxdi/DI/ReSTIRDI.h>
 
@@ -109,6 +110,7 @@ struct DirectLightingSettings
     float previewExposure = 0.6f;
     float demodExposure = 1.0f;
     FallbackSunSettings fallbackSun{};
+    LightPresamplingSettings presampling{};
 };
 
 struct DirectLightingStats
@@ -123,6 +125,7 @@ struct DirectLightingStats
     bool fallbackSunActive = false;
     bool historyValid = false;
     vk::DeviceSize reservoirBytes = 0;
+    LightPresamplingStats presampling{};
 };
 
 // Async world-light preparation (light_world.slang) + NVIDIA RTXDI 3.2 direct lighting passes.
@@ -142,12 +145,12 @@ public:
     void invalidateHistory() noexcept;
 
     void beginFrame(uint32_t frameSlot, uint32_t frameNumber, vk::Extent2D renderExtent, const Scene& scene,
-                    const AssetBuffers& assetBuffers, uint64_t sceneVersion, DebugView activeDebugView,
-                    bool needWorldLights = false);
+                    const AssetBuffers& assetBuffers, uint64_t sceneVersion, glm::vec3 cameraPos,
+                    DebugView activeDebugView, bool needWorldLights = false);
 
-    // Async compute pass (overlaps graphics stages 1-9 before rtTimelineSemaphore signal).
-    void recordLightWorld(const vk::raii::CommandBuffer& cmd, uint32_t frameNumber, vk::DeviceAddress frameRootAddress,
-                          bool onAsyncQueue, VkTracyContext* tracyCtx) const;
+    // Async compute passes: light_world -> light_pdf_mips -> rtxdi_presample (overlaps graphics stages 1-9).
+    void recordLightWorld(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot, uint32_t frameNumber,
+                          vk::DeviceAddress frameRootAddress, bool onAsyncQueue, VkTracyContext* tracyCtx) const;
 
     // Graphics post-RT pass (after rtTimelineSemaphore join, before composite).
     void recordDirectLighting(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot, uint32_t frameNumber,
@@ -189,6 +192,10 @@ public:
     [[nodiscard]] uint32_t neighborOffsetCapacity() const noexcept { return neighborOffsetCount; }
     [[nodiscard]] uint32_t totalLightCount() const noexcept { return currTotalLightCount; }
     [[nodiscard]] uint32_t emissiveLightCount() const noexcept { return sceneEmissiveCount; }
+    [[nodiscard]] vk::DeviceAddress presampleParamsAddress(uint32_t frameSlot) const noexcept
+    {
+        return presampler.presampleParamsAddress(frameSlot);
+    }
     [[nodiscard]] glm::vec3 activeSunToLightDir() const noexcept;
     [[nodiscard]] glm::vec3 activeSunRadiance() const noexcept;
     [[nodiscard]] bool hasValidHistory() const noexcept { return historyValid; }
@@ -233,6 +240,8 @@ private:
 
     vk::Extent2D extent{};
     std::unique_ptr<rtxdi::ReSTIRDIContext> rtxdiContext;
+    LightPresampler presampler;
+    LocalLightPresamplingMode prevPresampleMode = LocalLightPresamplingMode::Uniform;
 
     // Shaders
     vk::raii::ShaderEXT lightWorldShader = nullptr;

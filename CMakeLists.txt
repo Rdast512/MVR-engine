@@ -299,6 +299,16 @@ engine_add_slang_pass(passes/hiz_debug.slang ENTRIES hizDebugVertMain hizDebugFr
 engine_add_slang_pass(passes/rt_debug.slang ENTRIES rtDebugMain)
 engine_add_slang_pass(passes/light_world.slang ENTRIES lightWorldMain)
 engine_add_slang_pass(
+    passes/light_pdf_mips.slang
+    ENTRIES lightPdfInitMain lightPdfDownsampleMain
+    FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/rtxdi/Include" -warnings-disable 30081
+)
+engine_add_slang_pass(
+    passes/rtxdi_presample.slang
+    ENTRIES rtxdiPresampleLocalMain rtxdiPresampleRegirMain
+    FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/rtxdi/Include" -warnings-disable 30081
+)
+engine_add_slang_pass(
     passes/rtxdi_direct.slang
     ENTRIES rtxdiStreamingRisMain rtxdiInitialSampleMain rtxdiTemporalMain rtxdiSpatialMain rtxdiShadeMain rtxdiReferenceMain
     FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/rtxdi/Include" -warnings-disable 30081
@@ -313,7 +323,11 @@ engine_add_slang_pass(
     ENTRIES rtxdiGiShadeMain
     FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/rtxdi/Include" -warnings-disable 30081
 )
-engine_add_slang_pass(passes/combine.slang ENTRIES combineMain)
+engine_add_slang_pass(
+    passes/combine.slang
+    ENTRIES combineMain
+    FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/rtxdi/Include" -warnings-disable 30081
+)
 engine_add_slang_pass(
     passes/pathtrace.slang
     ENTRIES pathtraceMain
@@ -322,7 +336,7 @@ engine_add_slang_pass(
 engine_add_slang_pass(
     passes/nrc_update.slang
     ENTRIES nrcUpdateMain
-    FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/nrc/Include" -warnings-disable 30081
+    FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/rtxdi/Include" -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/nrc/Include" -warnings-disable 30081
 )
 engine_add_slang_pass(
     passes/nrc_resolve.slang
@@ -332,7 +346,7 @@ engine_add_slang_pass(
 engine_add_slang_pass(
     passes/sharc_update.slang
     ENTRIES sharcUpdateMain
-    FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/sharc/include" -warnings-disable 30081,41018
+    FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/rtxdi/Include" -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/sharc/include" -warnings-disable 30081,41018
 )
 engine_add_slang_pass(
     passes/sharc_resolve.slang

@@ -73,6 +73,7 @@ namespace
         uint64_t frameRoot = 0;
         uint64_t worldLights = 0;
         uint64_t nrcData = 0;
+        uint64_t lightPresample = 0;
         uint32_t totalLightCount = 0;
         uint32_t flags = 0;
         float maxBounceRadiance = 20.0f;
@@ -86,7 +87,7 @@ namespace
         glm::vec3 sunRadiance{0.0f, 0.0f, 0.0f};
         float pad3 = 0.0f;
     };
-    static_assert(sizeof(NrcUpdatePushData) == 104);
+    static_assert(sizeof(NrcUpdatePushData) == 112);
 
     // Mirrored in shaders/passes/nrc_resolve.slang
     struct NrcResolvePushData
@@ -815,6 +816,7 @@ void NrcRadianceCache::recordUpdate(const vk::raii::CommandBuffer& cmd, uint32_t
         .frameRoot = inputs.frameRootAddress,
         .worldLights = inputs.worldLightsAddress,
         .nrcData = nrcDataBuffers[frameSlot].address,
+        .lightPresample = inputs.lightPresampleAddress,
         .totalLightCount = inputs.totalLightCount,
         .flags = flags,
         .maxBounceRadiance = inputs.maxBounceRadiance,

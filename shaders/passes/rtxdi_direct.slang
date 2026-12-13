@@ -192,7 +192,9 @@ void rtxdiStreamingRisMain(uint3 tid : SV_DispatchThreadID)
 
         RAB_LightSample lightSample;
         RTXDI_DIReservoir reservoir = RTXDI_SampleLightsForSurface(
-            rng, tileRng, surface, gRtxdi.initialSamplingParams, gRtxdi.lightBufferParams, lightSample);
+            rng, tileRng, surface, gRtxdi.initialSamplingParams, gRtxdi.lightBufferParams,
+            gRtxdi.localLightRisSegment, gRtxdi.envLightRisSegment, makeRegirParametersView(gRtxdi.regirParams),
+            lightSample);
 
         (void)shadeWithReservoir(reservoir, surface, lightSample, false, diffuse, specular, hitDistance, visReused);
     }
@@ -232,7 +234,9 @@ void rtxdiInitialSampleMain(uint3 tid : SV_DispatchThreadID)
 
         RAB_LightSample lightSample;
         reservoir = RTXDI_SampleLightsForSurface(
-            rng, tileRng, surface, gRtxdi.initialSamplingParams, gRtxdi.lightBufferParams, lightSample);
+            rng, tileRng, surface, gRtxdi.initialSamplingParams, gRtxdi.lightBufferParams,
+            gRtxdi.localLightRisSegment, gRtxdi.envLightRisSegment, makeRegirParametersView(gRtxdi.regirParams),
+            lightSample);
 
         if (gRtxdi.initialSamplingParams.enableInitialVisibility != 0u && RTXDI_IsValidDIReservoir(reservoir))
         {
@@ -474,7 +478,9 @@ void rtxdiReferenceMain(uint3 tid : SV_DispatchThreadID)
                                         RTXDI_DI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED);
             RAB_LightSample lightSample;
             RTXDI_DIReservoir reservoir = RTXDI_SampleLightsForSurface(
-                rng, tileRng, surface, gRtxdi.initialSamplingParams, gRtxdi.lightBufferParams, lightSample);
+                rng, tileRng, surface, gRtxdi.initialSamplingParams, gRtxdi.lightBufferParams,
+                gRtxdi.localLightRisSegment, gRtxdi.envLightRisSegment, makeRegirParametersView(gRtxdi.regirParams),
+                lightSample);
             bool visReused = false;
             (void)shadeWithReservoir(reservoir, surface, lightSample, false, diffuse, specular, hitDistance, visReused);
         }

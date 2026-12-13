@@ -330,6 +330,36 @@ struct GpuEmissiveLightBatch
 };
 static_assert(sizeof(GpuEmissiveLightBatch) == 32);
 
+namespace LightPresampleMode
+{
+    inline constexpr uint32_t Uniform = 0;
+    inline constexpr uint32_t PowerRis = 1;
+    inline constexpr uint32_t RegirRis = 2;
+} // namespace LightPresampleMode
+
+// Per-frame presampled light parameters consumed by RTXDI direct & bounce NEE (64 B, 16-byte aligned).
+struct alignas(16) GpuLightPresampleParams
+{
+    vk::DeviceAddress risBuffer = 0; // uint2[risBufferCapacity] (Power_RIS tiles + optional ReGIR cells)
+    vk::DeviceAddress regirParams = 0; // ReGIR_Parameters* (0 when ReGIR inactive)
+    uint32_t risBufferCapacity = 0;
+    uint32_t localLightSamplingMode = LightPresampleMode::Uniform;
+    uint32_t localLightCount = 0; // [0 .. localLightCount) local; [localLightCount .. totalLightCount) infinite
+    uint32_t totalLightCount = 0;
+    uint32_t localRisBufferOffset = 0;
+    uint32_t localRisTileSize = 0;
+    uint32_t localRisTileCount = 0;
+    uint32_t pdfTextureSampled = kNoneIndex; // sampled heap index of local light PDF mip texture
+    uint32_t pdfTopMip = 0; // mip level of 1x1 top texel (avgFlux)
+    uint32_t pdfTexelCount = 0; // pdfWidth * pdfHeight (totalLocalFlux = topMipVal * pdfTexelCount)
+    uint32_t pad0 = 0;
+    uint32_t pad1 = 0;
+};
+static_assert(sizeof(GpuLightPresampleParams) == 64);
+static_assert(offsetof(GpuLightPresampleParams, risBufferCapacity) == 16);
+static_assert(offsetof(GpuLightPresampleParams, localRisBufferOffset) == 32);
+static_assert(offsetof(GpuLightPresampleParams, pdfTopMip) == 48);
+
 namespace AuxOwnerKind
 {
     inline constexpr uint32_t Model = 0;

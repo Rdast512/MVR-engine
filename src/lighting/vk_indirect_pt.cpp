@@ -23,12 +23,13 @@ namespace
     constexpr uint32_t kPtFlagRestirGiActive = 1u << 8;
     constexpr uint32_t kPtFlagDirectActive = 1u << 9;
 
-    // Mirrored in shaders/passes/pathtrace.slang (GpuPathTraceParams, 144 B)
+    // Mirrored in shaders/passes/pathtrace.slang (GpuPathTraceParams, 160 B)
     struct GpuPathTraceParams
     {
         uint64_t worldLights = 0;
         uint64_t cacheData = 0;
         uint64_t giConstants = 0;
+        uint64_t lightPresample = 0;
         uint32_t totalLightCount = 0;
         uint32_t maxBounces = 1;
 
@@ -46,6 +47,8 @@ namespace
         float skyIntensity = 0.85f;
         uint32_t emissiveLightCount = 0;
         uint32_t pad1 = 0;
+        uint32_t pad6 = 0;
+        uint32_t pad7 = 0;
 
         glm::vec3 sunToLight{0.0f, 1.0f, 0.0f};
         float pad2 = 0.0f;
@@ -57,12 +60,13 @@ namespace
         float pad5 = 0.0f;
     };
     static_assert(offsetof(GpuPathTraceParams, giConstants) == 16);
-    static_assert(offsetof(GpuPathTraceParams, rrStartBounce) == 32);
-    static_assert(offsetof(GpuPathTraceParams, indirectDemodDiffStorage) == 48);
-    static_assert(offsetof(GpuPathTraceParams, maxBounceRadiance) == 64);
-    static_assert(offsetof(GpuPathTraceParams, sunToLight) == 80);
-    static_assert(offsetof(GpuPathTraceParams, sunRadiance) == 128);
-    static_assert(sizeof(GpuPathTraceParams) == 144);
+    static_assert(offsetof(GpuPathTraceParams, lightPresample) == 24);
+    static_assert(offsetof(GpuPathTraceParams, rrStartBounce) == 40);
+    static_assert(offsetof(GpuPathTraceParams, indirectDemodDiffStorage) == 56);
+    static_assert(offsetof(GpuPathTraceParams, maxBounceRadiance) == 72);
+    static_assert(offsetof(GpuPathTraceParams, sunToLight) == 96);
+    static_assert(offsetof(GpuPathTraceParams, sunRadiance) == 144);
+    static_assert(sizeof(GpuPathTraceParams) == 160);
 
     struct PathTracePushData
     {
@@ -360,6 +364,7 @@ void IndirectPathTracer::recordTrace(const vk::raii::CommandBuffer& cmd, const I
         .worldLights = inputs.worldLightsAddress,
         .cacheData = (inputs.nrcActive || inputs.sharcActive) ? inputs.cacheDataAddress : 0u,
         .giConstants = restirGiMode ? inputs.giConstantsAddress : 0u,
+        .lightPresample = inputs.lightPresampleAddress,
         .totalLightCount = inputs.totalLightCount,
         .maxBounces = restirGiMode ? 1u : std::clamp(settings.maxBounces, 1u, 8u),
         .rrStartBounce = std::clamp(settings.rrStartBounce, 1u, 8u),

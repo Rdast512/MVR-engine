@@ -10,6 +10,7 @@ set(RENDER_SOURCES
     ../gi/vk_sharc.cpp
     ../lighting/vk_combine.cpp
     ../lighting/vk_indirect_pt.cpp
+    ../lighting/vk_light_presample.cpp
     ../lighting/vk_restir_gi.cpp
     ../lighting/vk_rtxdi.cpp
     ../post/vk_dlss_rr.cpp

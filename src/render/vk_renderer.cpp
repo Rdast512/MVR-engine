@@ -1026,7 +1026,7 @@ void Renderer::drawFrame()
     const bool needWorldLights =
         (indirectPt.settings.mode != IndirectLightingMode::Off) || nrcRequested || sharcRequested;
     rtxdi.beginFrame(currentFrame, frameNumber, renderExtent, scene, assetBuffers, frameData.sceneVersion(),
-                     debugView.view, needWorldLights);
+                     camera.cameraData.cameraPos, debugView.view, needWorldLights);
     const bool needNrdDemod =
         isNrdDenoiserMode(activeDenoiserMode) && (activeDenoiserMode != DenoiserMode::NrdReference);
     indirectPt.beginFrame(renderExtent, needNrdDemod, debugView.view);
@@ -1772,7 +1772,8 @@ void Renderer::recordAsyncComputePasses(const vk::raii::CommandBuffer& cmd, bool
         ZoneScopedN("AsyncRtPrep");
         VkTracyContext* activeCtx = onAsyncQueue ? tracyComputeContext : tracyContext;
         ptlas.recordUpdate(cmd, currentFrame, frameData.frameRootAddress(currentFrame), activeCtx);
-        rtxdi.recordLightWorld(cmd, frameNumber, frameData.frameRootAddress(currentFrame), onAsyncQueue, activeCtx);
+        rtxdi.recordLightWorld(cmd, currentFrame, frameNumber, frameData.frameRootAddress(currentFrame), onAsyncQueue,
+                               activeCtx);
     }
 
     if (onAsyncQueue && tracyComputeContext) {
@@ -1847,6 +1848,7 @@ void Renderer::recordPostRtLightingAndDenoise(const vk::raii::CommandBuffer& cmd
             const SharcUpdateInputs sharcInputs{
                 .frameRootAddress = frameData.frameRootAddress(currentFrame),
                 .worldLightsAddress = rtxdi.worldLightsAddress(frameNumber),
+                .lightPresampleAddress = rtxdi.presampleParamsAddress(currentFrame),
                 .totalLightCount = rtxdi.totalLightCount(),
                 .frameIndex = frameNumber,
                 .sunToLight = rtxdi.activeSunToLightDir(),
@@ -1871,6 +1873,7 @@ void Renderer::recordPostRtLightingAndDenoise(const vk::raii::CommandBuffer& cmd
                 .worldLightsAddress = rtxdi.worldLightsAddress(frameNumber),
                 .cacheDataAddress = runSharcThisFrame ? sharc.sharcDataAddress(currentFrame) : 0u,
                 .giConstantsAddress = restirGiRunsThisFrame ? restirGi.constantsAddress(currentFrame) : 0u,
+                .lightPresampleAddress = rtxdi.presampleParamsAddress(currentFrame),
                 .renderExtent = renderExtent,
                 .frameSlot = currentFrame,
                 .totalLightCount = rtxdi.totalLightCount(),
@@ -1940,6 +1943,7 @@ void Renderer::recordPostRtPreNrcTrain(const vk::raii::CommandBuffer& cmd)
             .worldLightsAddress = rtxdi.worldLightsAddress(frameNumber),
             .cacheDataAddress = nrc.nrcDataAddress(currentFrame),
             .giConstantsAddress = restirGiRunsThisFrame ? restirGi.constantsAddress(currentFrame) : 0u,
+            .lightPresampleAddress = rtxdi.presampleParamsAddress(currentFrame),
             .renderExtent = renderExtent,
             .frameSlot = currentFrame,
             .totalLightCount = rtxdi.totalLightCount(),
@@ -1965,6 +1969,7 @@ void Renderer::recordPostRtPreNrcTrain(const vk::raii::CommandBuffer& cmd)
     const NrcUpdateInputs updateInputs{
         .frameRootAddress = frameData.frameRootAddress(currentFrame),
         .worldLightsAddress = rtxdi.worldLightsAddress(frameNumber),
+        .lightPresampleAddress = rtxdi.presampleParamsAddress(currentFrame),
         .totalLightCount = rtxdi.totalLightCount(),
         .sunToLight = rtxdi.activeSunToLightDir(),
         .sunRadiance = rtxdi.activeSunRadiance(),

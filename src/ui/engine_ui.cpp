@@ -791,6 +791,35 @@ void EngineUi::drawDirectLightingPanel([[maybe_unused]] DirectLightingSettings& 
                         directStats.infiniteLightCount, directStats.fallbackSunActive ? ", +sun" : "",
                         formatSize(directStats.reservoirBytes).c_str(), directStats.historyValid ? "valid" : "reset");
 
+    {
+        const auto& ps = directStats.presampling;
+        int psModeIdx = static_cast<int>(directSettings.presampling.mode);
+        constexpr std::array<const char*, 3> kPresampleNames = {"Uniform", "Power_RIS", "ReGIR_RIS"};
+        if (ImGui::Combo("Local light presampling", &psModeIdx, kPresampleNames.data(),
+                         static_cast<int>(kPresampleNames.size()))) {
+            directSettings.presampling.mode = static_cast<LocalLightPresamplingMode>(psModeIdx);
+        }
+        if (ps.active) {
+            ImGui::TextDisabled(
+                "Presample: %s | PDF: %ux%u (%u mips) | RIS: %s%s", localLightPresamplingModeName(ps.effectiveMode),
+                ps.pdfWidth, ps.pdfHeight, ps.pdfMipLevels, formatSize(ps.risBufferBytes).c_str(),
+                ps.regirCellCount > 0u ? std::format(" | ReGIR: {} cells", ps.regirCellCount).c_str() : "");
+        } else {
+            ImGui::TextDisabled("Presample: %s (inactive — 0 local lights or Uniform)",
+                                localLightPresamplingModeName(ps.effectiveMode));
+        }
+        if (directSettings.presampling.mode == LocalLightPresamplingMode::RegirRis &&
+            ImGui::TreeNode("ReGIR Onion Parameters")) {
+            ImGui::DragFloat("Cell size (m)", &directSettings.presampling.regirCellSize, 0.1f, 0.25f, 32.0f, "%.2f");
+            ImGui::SliderFloat("Sampling jitter", &directSettings.presampling.regirSamplingJitter, 0.0f, 2.0f, "%.2f");
+            int buildSamples = static_cast<int>(directSettings.presampling.regirNumBuildSamples);
+            if (ImGui::SliderInt("Build samples / slot", &buildSamples, 1, 32)) {
+                directSettings.presampling.regirNumBuildSamples = static_cast<uint32_t>(buildSamples);
+            }
+            ImGui::TreePop();
+        }
+    }
+
     if (directSettings.mode == DirectLightingMode::Off) {
         return;
     }

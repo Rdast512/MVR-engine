@@ -71,6 +71,7 @@ struct IndirectTraceInputs
     vk::DeviceAddress worldLightsAddress = 0;
     vk::DeviceAddress cacheDataAddress = 0; // GpuNrcData* when nrcActive, GpuSharcData* when sharcActive
     vk::DeviceAddress giConstantsAddress = 0; // RtxdiGiGpuConstants* when restirGiActive
+    vk::DeviceAddress lightPresampleAddress = 0; // GpuLightPresampleParams* (0 when Uniform / inactive)
     vk::Extent2D renderExtent{};
     uint32_t frameSlot = 0;
     uint32_t totalLightCount = 0;

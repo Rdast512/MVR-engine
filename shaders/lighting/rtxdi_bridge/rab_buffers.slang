@@ -5,14 +5,16 @@
 #include "core/binding.slang"
 #include "core/frame.slang"
 
-// RTXDI 3.2 compile-time bridge switches: punctual-only in M3.2 (presampling added in M6 for emissives).
-#define RTXDI_ENABLE_PRESAMPLING 0
+// RTXDI 3.2 compile-time bridge switches: Power_RIS + ReGIR Onion presampling enabled (M6.3).
+#define RTXDI_ENABLE_PRESAMPLING 1
+#define RTXDI_REGIR_MODE RTXDI_REGIR_ONION
 #define RTXDI_ALLOWED_BIAS_CORRECTION RTXDI_BIAS_CORRECTION_RAY_TRACED
 #define RTXDI_ENABLE_BOILING_FILTER 1
 #define RTXDI_BOILING_FILTER_GROUP_SIZE 16
 
 #include <Rtxdi/RtxdiParameters.h>
 #include <Rtxdi/DI/ReSTIRDIParameters.h>
+#include "lighting/rtxdi_bridge/regir_view.slang"
 
 // Per-frame RTXDI constants block written to a HostBuffer; must match RtxdiGpuConstants in src/lighting/vk_rtxdi.cpp.
 static const uint kRtxdiOutputCombined       = 0u;
@@ -34,11 +36,15 @@ struct RtxdiGpuConstants
     RTXDI_BoilingFilterParameters boilingFilterParams;
     RTXDI_DISpatialResamplingParameters spatialResamplingParams;
     RTXDI_ShadingParameters shadingParams;
+    RTXDI_RISBufferSegmentParameters localLightRisSegment;
+    RTXDI_RISBufferSegmentParameters envLightRisSegment;
 
     uint64_t worldLightsCurr;       // GpuWorldLight[currTotalLightCount]
     uint64_t worldLightsPrev;       // GpuWorldLight[prevTotalLightCount]
     uint64_t reservoirBuffer;       // RTXDI_PackedDIReservoir[reservoirCapacity]
     uint64_t neighborOffsetsBuffer; // float2[neighborOffsetCapacity]
+    uint64_t risBuffer;             // uint2[risBufferCapacity] (Power_RIS tiles + ReGIR Onion cells)
+    uint64_t regirParams;           // ReGIR_Parameters* (0 when ReGIR inactive)
 
     uint currTotalLightCount;
     uint prevTotalLightCount;
@@ -57,7 +63,7 @@ struct RtxdiGpuConstants
 
     float previewExposure;          // M3.2 Lit preview exposure until M3.4 auto_exposure/tonemap
     float demodExposure;            // M3.3 exposure-normalized NRD demodulation factor (1.0 in M3.2)
-    uint pad0;
+    uint risBufferCapacity;
     uint pad1;
 };
 
@@ -77,6 +83,8 @@ static RtxdiGpuConstants gRtxdi;
 static uint gPixelRayCount = 0u;
 static float3 gStashedRayOriginOffset = float3(0.0, 0.0, 0.0);
 
+static RtxdiRisBufferView gRisBufferView;
+
 void rabInitThreadState()
 {
     gRoot = bdaPtr<GpuFrameRoot>(rtxdiPush.frameRoot)[0];
@@ -85,6 +93,8 @@ void rabInitThreadState()
     gRtxdi = bdaPtr<RtxdiGpuConstants>(rtxdiPush.rtxdiConstants)[0];
     gPixelRayCount = 0u;
     gStashedRayOriginOffset = float3(0.0, 0.0, 0.0);
+    gRisBufferView.ptr = bdaPtr<uint2>(gRtxdi.risBuffer);
+    gRisBufferView.capacity = gRtxdi.risBufferCapacity;
 }
 
 // Bounds-checked BDA views required by RTXDI SDK macros (prevents device loss on OOB reservoir/neighbor reads).
@@ -151,5 +161,6 @@ void rabInitBufferViews()
 
 #define RTXDI_LIGHT_RESERVOIR_BUFFER gReservoirBufferView
 #define RTXDI_DI_NEIGHBOR_OFFSETS_BUFFER gNeighborOffsetBufferView
+#define RTXDI_RIS_BUFFER gRisBufferView
 
 #endif

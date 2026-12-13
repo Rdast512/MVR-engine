@@ -23,6 +23,7 @@ struct SharcUpdatePushData
     uint64_t frameRoot;
     uint64_t worldLights;
     uint64_t sharcData;
+    uint64_t lightPresample;
     uint totalLightCount;
     uint flags;
     float maxBounceRadiance;
@@ -145,8 +146,10 @@ void sharcUpdateMain(uint3 tid : SV_DispatchThreadID)
                 }
                 else
                 {
+                    const bool hitDoubleSided = (hitSurf.material.flags & kMaterialFlagDoubleSided) != 0u;
                     surfEmissive *= ptEmissiveMisWeight(prevBrdfPdf, hit.hitT, hitSurf.worldTriArea, cosLight,
-                                                        push.totalLightCount);
+                                                        surfEmissive, hitDoubleSided, push.totalLightCount,
+                                                        push.lightPresample);
                 }
             }
             if (applyClamp)
@@ -170,9 +173,9 @@ void sharcUpdateMain(uint3 tid : SV_DispatchThreadID)
         }
 
         const BrdfSurface bs = makeBrdfSurface(surfNormal, surfDiffuse, surfF0, surfRoughness);
-        float3 directRad = ptEvaluateBounceNee(root.tlas, push.worldLights, push.totalLightCount, surfPos,
-                                               surfOriginOffset, surfNormal, surfGeoNormal, surfViewDir, bs, rng,
-                                               rayCounter);
+        float3 directRad = ptEvaluateBounceNee(root.tlas, push.worldLights, push.totalLightCount, push.lightPresample,
+                                               surfPos, surfOriginOffset, surfNormal, surfGeoNormal, surfViewDir, bs,
+                                               rng, rayCounter);
         if (applyClamp)
         {
             directRad = ptClampRadiance(directRad, push.maxBounceRadiance);

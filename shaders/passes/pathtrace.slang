@@ -32,8 +32,9 @@ static const uint kPtFlagDirectActive       = 1u << 9;
 struct GpuPathTraceParams
 {
     uint64_t worldLights;
-    uint64_t cacheData;   // GpuNrcData* when kPtFlagNrcActive, GpuSharcData* when kPtFlagSharcActive
-    uint64_t giConstants; // RtxdiGiGpuConstants* when kPtFlagRestirGiActive
+    uint64_t cacheData;      // GpuNrcData* when kPtFlagNrcActive, GpuSharcData* when kPtFlagSharcActive
+    uint64_t giConstants;    // RtxdiGiGpuConstants* when kPtFlagRestirGiActive
+    uint64_t lightPresample; // GpuLightPresampleParams* (0 when Uniform / inactive)
     uint totalLightCount;
     uint maxBounces;
 
@@ -51,6 +52,8 @@ struct GpuPathTraceParams
     float skyIntensity;
     uint emissiveLightCount;
     uint pad1;
+    uint pad6;
+    uint pad7;
 
     float3 sunToLight;
     float pad2;
@@ -368,8 +371,10 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
                 else
                 {
                     // Balance-heuristic MIS against previous bounce's ptEvaluateBounceNee
+                    const bool hitDoubleSided = (hitSurf.material.flags & kMaterialFlagDoubleSided) != 0u;
                     hitEmission *= ptEmissiveMisWeight(prevBrdfPdf, hit.hitT, hitSurf.worldTriArea, cosLight,
-                                                       params.totalLightCount);
+                                                       hitEmission, hitDoubleSided, params.totalLightCount,
+                                                       params.lightPresample);
                 }
             }
 
@@ -402,9 +407,9 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
                 const BrdfSurface hitBs = makeBrdfSurface(hitSurf.worldNormal, hitSurf.material.diffuseAlbedo,
                                                           hitSurf.material.f0, hitRoughness);
                 const float3 hitRadiance = hitEmission +
-                    ptEvaluateBounceNee(root.tlas, params.worldLights, params.totalLightCount, hitSurf.worldPos,
-                                        hitSurf.rayOriginOffset, hitSurf.worldNormal, hitSurf.worldGeoNormal,
-                                        hitViewDir, hitBs, rng, rayCounter);
+                    ptEvaluateBounceNee(root.tlas, params.worldLights, params.totalLightCount, params.lightPresample,
+                                        hitSurf.worldPos, hitSurf.rayOriginOffset, hitSurf.worldNormal,
+                                        hitSurf.worldGeoNormal, hitViewDir, hitBs, rng, rayCounter);
 
                 if (restirGiActive)
                 {
