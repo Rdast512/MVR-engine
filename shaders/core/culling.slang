@@ -21,7 +21,7 @@ struct VisRasterPushData
 {
     uint64_t frameRoot;
     uint64_t dispatchArgs; // IndirectCount: GpuCullDispatchArgs BDA; DGC: 0
-    uint param0;           // IndirectCount: phase (0/1); DGC: visibleOffset
+    uint param0;           // IndirectCount: phase * 2 + bin (0..3); DGC: visibleOffset
     uint param1;           // IndirectCount: chunkStride; DGC: meshletCount
 };
 
@@ -58,11 +58,11 @@ struct GpuDrawPhaseBuffer
 struct GpuCullCounters
 {
     uint phase1Groups;
-    uint phase1Visible;
+    uint phase1Visible;      // Phase 1 opaque visible meshlets
     uint phase2Instances;
     uint phase2GroupRejects;
-    uint phase2Visible;
-    uint totalVisible;
+    uint phase2Visible;      // Phase 2 opaque visible meshlets
+    uint totalVisible;       // Opaque + alpha total visible meshlets
     uint culledInstances;
     uint culledGroups;
     uint culledClustersFrustum;
@@ -70,12 +70,12 @@ struct GpuCullCounters
     uint culledClustersSubPixel;
     uint culledClustersHiZ;
     uint overflowCount;
-    uint pad0;
-    uint pad1;
-    uint pad2;
+    uint phase1AlphaVisible; // Phase 1 alpha-tested visible meshlets
+    uint phase2AlphaVisible; // Phase 2 alpha-tested visible meshlets
+    uint totalAlphaVisible;  // Phase 1 + Phase 2 alpha-tested visible meshlets
 };
 
-// Matches GpuCullDispatchArgs in src/render/vk_culling.hpp (64 B).
+// Matches GpuCullDispatchArgs in src/render/vk_culling.hpp (96 B).
 struct GpuCullDispatchArgs
 {
     uint phase1GroupX;
@@ -94,9 +94,17 @@ struct GpuCullDispatchArgs
     uint phase2DrawY;
     uint phase2DrawZ;
     uint phase2VisibleOffset;
+    uint phase1AlphaDrawX;
+    uint phase1AlphaDrawY;
+    uint phase1AlphaDrawZ;
+    uint phase2AlphaDrawX;
+    uint phase2AlphaDrawY;
+    uint phase2AlphaDrawZ;
+    uint phase2AlphaVisibleOffset;
+    uint alphaVisibleBase;
 };
 
-// Matches GpuCullParams in src/render/vk_culling.hpp (272 B).
+// Matches GpuCullParams in src/render/vk_culling.hpp (288 B).
 struct GpuCullParams
 {
     float4x4 cullViewProj;
@@ -112,6 +120,8 @@ struct GpuCullParams
     uint64_t dispatchArgs;
     uint64_t phase1Draws;
     uint64_t phase2Draws;
+    uint64_t phase1AlphaDraws;
+    uint64_t phase2AlphaDraws;
     uint hizHeapIndex;
     uint hizSamplerIndex;
     uint hizMipCount;

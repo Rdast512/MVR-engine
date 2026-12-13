@@ -70,10 +70,7 @@ void rasterVisMeshlet(
     if (gtid == 0u)
     {
         const GpuMeshletBounds bounds = loadMeshletBounds(model, vm.meshletRow);
-        const GpuPrimitive prim = bdaPtr<GpuPrimitive>(root.primitives)[model.firstPrimitive + bounds.primitiveLocalIndex];
-        const uint matRow = (prim.materialId == kNoneIndex) ? 0u : prim.materialId;
-        const GpuMaterial mat = bdaPtr<GpuMaterial>(root.materials)[matRow];
-        sIsDoubleSided = ((mat.flags & kMaterialFlagDoubleSided) != 0u) ? 1u : 0u;
+        sIsDoubleSided = meshletIsDoubleSided(bounds) ? 1u : 0u;
     }
 
     const GpuCameraData camera = loadCamera(root);
@@ -168,6 +165,7 @@ void visMeshIndirectMain(
     out primitives VisMeshPrimitiveOut prims[kMaxMeshletTriangles])
 {
     const GpuCullDispatchArgs args = bdaPtr<GpuCullDispatchArgs>(push.dispatchArgs)[0];
+    // param0 = phase * 2 + bin (0 = P1 Opaque, 2 = P2 Opaque)
     const uint base = (push.param0 == 0u) ? 0u : args.phase2VisibleOffset;
     const uint phaseTotal = (push.param0 == 0u) ? args.phase1DrawX : args.phase2DrawX;
     const uint localIdx = drawIndex * push.param1 + gid;

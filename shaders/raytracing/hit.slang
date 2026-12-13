@@ -93,7 +93,7 @@ DecodedHitGeometry decodeHitGeometry(GpuFrameRoot root, RayHit hit, float3 rayDi
     const float3 worldT = mul(world3x3, lt);
     float tangentHandedness = t0.w * windingSign;
 
-    const uint primIndex = model.firstPrimitive + bounds.primitiveLocalIndex;
+    const uint primIndex = model.firstPrimitive + meshletPrimitiveLocalIndex(bounds);
     const GpuPrimitive prim = bdaPtr<GpuPrimitive>(root.primitives)[primIndex];
     const uint matRow = (prim.materialId == kNoneIndex) ? 0u : prim.materialId;
     const GpuMaterial mat = bdaPtr<GpuMaterial>(root.materials)[matRow];

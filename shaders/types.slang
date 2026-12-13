@@ -251,10 +251,15 @@ struct GpuMeshletDesc
     float4 boundingSphere;
 };
 
+// Packed flag bits in GpuMeshletBounds.primitiveLocalIndex; must match GpuMeshletBoundFlag in src/core/types.hpp
+static const uint kMeshletBoundPrimMask        = 0x3fffffffu;
+static const uint kMeshletBoundFlagDoubleSided = 1u << 30;
+static const uint kMeshletBoundFlagAlphaTested = 1u << 31;
+
 struct GpuMeshletBounds
 {
     float3 aabbMin;
-    uint primitiveLocalIndex;
+    uint primitiveLocalIndex; // low 30 bits = primitive index; bits 30..31 = kMeshletBoundFlag*
     float3 aabbMax;
     uint coneAxisCutoff; // 4x snorm8: coneAxis.xyz + coneCutoff (cutoff >= 127 disables cull)
 };

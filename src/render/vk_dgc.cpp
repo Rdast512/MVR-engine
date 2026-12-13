@@ -53,18 +53,21 @@ void DeviceGeneratedCommands::init()
     }
 
     shaderStages = kDgcMeshStages;
-    generatedShaders = {*shaderObjects.visDgcShaders.mesh, *shaderObjects.visDgcShaders.fragment};
-    generatedShaderInfo = vk::GeneratedCommandsShaderInfoEXT{
-        .shaderCount = static_cast<uint32_t>(generatedShaders.size()),
-        .pShaders = generatedShaders.data(),
-    };
+    generatedShaders[0] = {*shaderObjects.visDgcShaders.mesh, *shaderObjects.visDgcShaders.fragment};
+    generatedShaders[1] = {*shaderObjects.visAlphaDgcShaders.mesh, *shaderObjects.visAlphaDgcShaders.fragment};
+    for (uint32_t bin = 0; bin < kBinCount; ++bin) {
+        generatedShaderInfos[bin] = vk::GeneratedCommandsShaderInfoEXT{
+            .shaderCount = static_cast<uint32_t>(generatedShaders[bin].size()),
+            .pShaders = generatedShaders[bin].data(),
+        };
+    }
 
     createLayout();
-    createStateCommandBuffer();
+    createStateCommandBuffers();
     allocatePreprocessBuffers();
 
-    logInfo(std::format("GPU VisBuffer DGC ready (stride={} B, maxChunks={}, preprocessPhaseStride={} B)",
-                        sizeof(VisDgcSequence), kMaxDrawChunks, preprocessPhaseStride),
+    logInfo(std::format("GPU VisBuffer DGC ready (stride={} B, maxChunks={}, bins={}, preprocessSlotStride={} B)",
+                        sizeof(VisDgcSequence), kMaxDrawChunks, kBinCount, preprocessSlotStride),
             "DGC");
 }
 
@@ -103,7 +106,7 @@ void DeviceGeneratedCommands::createLayout()
     layout = vk::raii::IndirectCommandsLayoutEXT(device.vkdevice, createInfo);
 }
 
-void DeviceGeneratedCommands::createStateCommandBuffer()
+void DeviceGeneratedCommands::createStateCommandBuffers()
 {
     statePool = vk::raii::CommandPool(device.vkdevice, {.queueFamilyIndex = device.graphicsIndex});
     setDebugName(device.vkdevice, statePool, "DgcStateCommandPool");
@@ -111,41 +114,49 @@ void DeviceGeneratedCommands::createStateCommandBuffer()
     const vk::CommandBufferAllocateInfo allocInfo{
         .commandPool = *statePool,
         .level = vk::CommandBufferLevel::eSecondary,
-        .commandBufferCount = 1u,
+        .commandBufferCount = kBinCount,
     };
     vk::raii::CommandBuffers buffers(device.vkdevice, allocInfo);
-    stateCommandBuffer = std::move(buffers[0]);
-    setDebugName(device.vkdevice, stateCommandBuffer, "DgcVisStateCommandBuffer");
 
-    // stays in recording state for vkCmdPreprocessGeneratedCommandsEXT
     const vk::CommandBufferInheritanceInfo inheritance{};
-    stateCommandBuffer.begin({.pInheritanceInfo = &inheritance});
-    shaderObjects.bindVisRasterState(stateCommandBuffer, true);
-    stateCommandBuffer.bindResourceHeapEXT(descriptorManager.resourceHeapInfo);
-    stateCommandBuffer.bindSamplerHeapEXT(descriptorManager.samplerHeapInfo);
+    for (uint32_t bin = 0; bin < kBinCount; ++bin) {
+        stateCommandBuffers[bin] = std::move(buffers[bin]);
+        setDebugName(device.vkdevice, stateCommandBuffers[bin],
+                     bin == 0u ? "DgcVisStateOpaque" : "DgcVisStateAlphaTested");
+
+        // stays in recording state for vkCmdPreprocessGeneratedCommandsEXT
+        stateCommandBuffers[bin].begin({.pInheritanceInfo = &inheritance});
+        shaderObjects.bindVisRasterState(stateCommandBuffers[bin], true, bin != 0u);
+        stateCommandBuffers[bin].bindResourceHeapEXT(descriptorManager.resourceHeapInfo);
+        stateCommandBuffers[bin].bindSamplerHeapEXT(descriptorManager.samplerHeapInfo);
+    }
 }
 
 void DeviceGeneratedCommands::allocatePreprocessBuffers()
 {
-    const vk::GeneratedCommandsMemoryRequirementsInfoEXT memInfo{
-        .pNext = &generatedShaderInfo,
-        .indirectCommandsLayout = *layout,
-        .maxSequenceCount = kMaxDrawChunks,
-        .maxDrawCount = 1u,
-    };
-    const vk::MemoryRequirements2 req = device.vkdevice.getGeneratedCommandsMemoryRequirementsEXT(memInfo);
-    if (req.memoryRequirements.size == 0) {
-        preprocessPhaseStride = 0;
+    vk::DeviceSize maxReqSize = 0;
+    for (uint32_t bin = 0; bin < kBinCount; ++bin) {
+        const vk::GeneratedCommandsMemoryRequirementsInfoEXT memInfo{
+            .pNext = &generatedShaderInfos[bin],
+            .indirectCommandsLayout = *layout,
+            .maxSequenceCount = kMaxDrawChunks,
+            .maxDrawCount = 1u,
+        };
+        const vk::MemoryRequirements2 req = device.vkdevice.getGeneratedCommandsMemoryRequirementsEXT(memInfo);
+        maxReqSize = std::max(maxReqSize, req.memoryRequirements.size);
+    }
+    if (maxReqSize == 0) {
+        preprocessSlotStride = 0;
         return;
     }
 
-    preprocessPhaseStride = alignUpSize(req.memoryRequirements.size, kPreprocessPhaseAlignment);
-    const vk::DeviceSize totalSize = preprocessPhaseStride * 2u; // phase 0 + phase 1
+    preprocessSlotStride = alignUpSize(maxReqSize, kPreprocessPhaseAlignment);
+    const vk::DeviceSize totalSize = preprocessSlotStride * kSlotCount; // 2 phases x 2 bins
 
     for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
         vk::raii::Buffer buffer(nullptr);
         VmaAllocation memory = nullptr;
-        // dedicated allocation guarantees offset 0 so both phase regions are 4 KiB aligned
+        // dedicated allocation guarantees offset 0 so all 4 phase/bin regions are 4 KiB aligned
         createBuffer(totalSize,
                      vk::BufferUsageFlagBits2::ePreprocessBufferEXT | vk::BufferUsageFlagBits2::eShaderDeviceAddress,
                      vk::MemoryPropertyFlagBits::eDeviceLocal, buffer, memory, allocator.allocator, device.vkdevice,
@@ -161,10 +172,12 @@ void DeviceGeneratedCommands::allocatePreprocessBuffers()
 }
 
 void DeviceGeneratedCommands::fillGeneratedCommandsInfo(vk::GeneratedCommandsInfoEXT& info, uint32_t frameSlot,
-                                                        uint32_t phase, vk::DeviceAddress sequencesAddress,
+                                                        uint32_t phase, uint32_t bin,
+                                                        vk::DeviceAddress sequencesAddress,
                                                         vk::DeviceAddress sequenceCountAddress) const
 {
-    info.pNext = &generatedShaderInfo;
+    const uint32_t slot = phase * kBinCount + bin;
+    info.pNext = &generatedShaderInfos[bin];
     info.shaderStages = shaderStages;
     info.indirectExecutionSet = nullptr;
     info.indirectCommandsLayout = *layout;
@@ -172,21 +185,27 @@ void DeviceGeneratedCommands::fillGeneratedCommandsInfo(vk::GeneratedCommandsInf
     info.indirectAddressSize = static_cast<vk::DeviceSize>(kMaxDrawChunks) * sizeof(VisDgcSequence);
     info.preprocessAddress = preprocessAddresses[frameSlot] == 0
         ? 0
-        : (preprocessAddresses[frameSlot] + static_cast<vk::DeviceSize>(phase) * preprocessPhaseStride);
-    info.preprocessSize = preprocessPhaseStride;
+        : (preprocessAddresses[frameSlot] + static_cast<vk::DeviceSize>(slot) * preprocessSlotStride);
+    info.preprocessSize = preprocessSlotStride;
     info.maxSequenceCount = kMaxDrawChunks;
     info.sequenceCountAddress = sequenceCountAddress;
     info.maxDrawCount = 1u;
 }
 
-void DeviceGeneratedCommands::recordPreprocess(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot, uint32_t phase,
-                                               vk::DeviceAddress sequencesAddress,
-                                               vk::DeviceAddress sequenceCountAddress) const
+void DeviceGeneratedCommands::recordPreprocessPhase(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot,
+                                                    uint32_t phase, vk::DeviceAddress opaqueSequencesAddress,
+                                                    vk::DeviceAddress opaqueCountAddress,
+                                                    vk::DeviceAddress alphaSequencesAddress,
+                                                    vk::DeviceAddress alphaCountAddress) const
 {
-    ZoneScopedN("DeviceGeneratedCommands::recordPreprocess");
-    vk::GeneratedCommandsInfoEXT info{};
-    fillGeneratedCommandsInfo(info, frameSlot, phase, sequencesAddress, sequenceCountAddress);
-    cmd.preprocessGeneratedCommandsEXT(info, *stateCommandBuffer);
+    ZoneScopedN("DeviceGeneratedCommands::recordPreprocessPhase");
+    vk::GeneratedCommandsInfoEXT opaqueInfo{};
+    fillGeneratedCommandsInfo(opaqueInfo, frameSlot, phase, 0u, opaqueSequencesAddress, opaqueCountAddress);
+    cmd.preprocessGeneratedCommandsEXT(opaqueInfo, *stateCommandBuffers[0]);
+
+    vk::GeneratedCommandsInfoEXT alphaInfo{};
+    fillGeneratedCommandsInfo(alphaInfo, frameSlot, phase, 1u, alphaSequencesAddress, alphaCountAddress);
+    cmd.preprocessGeneratedCommandsEXT(alphaInfo, *stateCommandBuffers[1]);
 
     const vk::MemoryBarrier2 preprocessBarrier{
         .srcStageMask = vk::PipelineStageFlagBits2::eCommandPreprocessEXT,
@@ -198,11 +217,11 @@ void DeviceGeneratedCommands::recordPreprocess(const vk::raii::CommandBuffer& cm
 }
 
 void DeviceGeneratedCommands::recordExecute(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot, uint32_t phase,
-                                            vk::DeviceAddress sequencesAddress,
+                                            uint32_t bin, vk::DeviceAddress sequencesAddress,
                                             vk::DeviceAddress sequenceCountAddress) const
 {
     ZoneScopedN("DeviceGeneratedCommands::recordExecute");
     vk::GeneratedCommandsInfoEXT info{};
-    fillGeneratedCommandsInfo(info, frameSlot, phase, sequencesAddress, sequenceCountAddress);
+    fillGeneratedCommandsInfo(info, frameSlot, phase, bin, sequencesAddress, sequenceCountAddress);
     cmd.executeGeneratedCommandsEXT(vk::True, info);
 }

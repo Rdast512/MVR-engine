@@ -733,7 +733,8 @@ void EngineUi::drawCullingPanel([[maybe_unused]] CullingSettings& cullingSetting
                 cullingStats.invalidationReason.c_str());
 
     const GpuCullCounters& c = cullingStats.counters;
-    ImGui::Text("Visible meshlets: %u  (P1: %u, P2: %u)", c.totalVisible, c.phase1Visible, c.phase2Visible);
+    ImGui::Text("Visible meshlets: %u  (Opaque P1: %u, P2: %u | Alpha P1: %u, P2: %u)", c.totalVisible, c.phase1Visible,
+                c.phase2Visible, c.phase1AlphaVisible, c.phase2AlphaVisible);
     ImGui::Text("Groups: P1 %u, P2 rejects %u, culled %u", c.phase1Groups, c.phase2GroupRejects, c.culledGroups);
     ImGui::Text("Culled instances: %u  (P2 candidates: %u)", c.culledInstances, c.phase2Instances);
     ImGui::Text("Culled clusters: frustum %u | cone %u | subpx %u | Hi-Z %u", c.culledClustersFrustum,

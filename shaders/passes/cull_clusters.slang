@@ -33,6 +33,7 @@ void cullClustersPhase2Main(uint3 wgId : SV_GroupID, uint3 lid : SV_GroupThreadI
 
     const uint lane = lid.x;
     bool visible = false;
+    bool isAlphaTested = false;
     bool frustumCulled = false;
     bool coneCulled = false;
     bool subPixelCulled = false;
@@ -44,6 +45,7 @@ void cullClustersPhase2Main(uint3 wgId : SV_GroupID, uint3 lid : SV_GroupThreadI
         meshletRow = group.firstMeshlet + lane;
         const GpuMeshletDesc desc = bdaPtr<GpuMeshletDesc>(model.meshlets)[meshletRow];
         const GpuMeshletBounds b = loadMeshletBounds(model, meshletRow);
+        isAlphaTested = meshletIsAlphaTested(b);
 
         float4 clipMin, clipMax;
         bool clipValid = false;
@@ -66,18 +68,12 @@ void cullClustersPhase2Main(uint3 wgId : SV_GroupID, uint3 lid : SV_GroupThreadI
                 subPixelCulled = true;
             }
 
-            if (keep && useNormalCone)
+            if (keep && useNormalCone && !meshletIsDoubleSided(b) &&
+                !intersectNormalCone(ni.worldMatrix, ni.flags, desc.boundingSphere, b.coneAxisCutoff,
+                                     params.cullCameraPos.xyz))
             {
-                const GpuPrimitive prim = bdaPtr<GpuPrimitive>(root.primitives)[model.firstPrimitive + b.primitiveLocalIndex];
-                const uint matRow = (prim.materialId == kNoneIndex) ? 0u : prim.materialId;
-                const GpuMaterial mat = bdaPtr<GpuMaterial>(root.materials)[matRow];
-                if ((mat.flags & kMaterialFlagDoubleSided) == 0u &&
-                    !intersectNormalCone(ni.worldMatrix, ni.flags, desc.boundingSphere, b.coneAxisCutoff,
-                                         params.cullCameraPos.xyz))
-                {
-                    keep = false;
-                    coneCulled = true;
-                }
+                keep = false;
+                coneCulled = true;
             }
 
             if (keep && useOcclusion && clipValid &&
@@ -92,19 +88,48 @@ void cullClustersPhase2Main(uint3 wgId : SV_GroupID, uint3 lid : SV_GroupThreadI
         }
     }
 
-    // Append Phase 2 newly visible clusters after Phase 1 so nothing is ever drawn twice
-    const uint visCount = WaveActiveCountBits(visible);
-    const uint p1Offset = bdaPtr<GpuCullDispatchArgs>(params.dispatchArgs)->phase2VisibleOffset;
-    uint p2LocalBase = 0u;
-    if (WaveIsFirstLane() && visCount > 0u)
+    // Append Phase 2 newly visible clusters after Phase 1 inside each bin so nothing is ever drawn twice
+    const GpuCullDispatchArgs argsSnap = bdaPtr<GpuCullDispatchArgs>(params.dispatchArgs)[0];
+    const uint alphaBase = params.maxVisibleMeshlets >> 1u;
+    const bool visOpaque = visible && !isAlphaTested;
+    const bool visAlpha = visible && isAlphaTested;
+
+    const uint opqCount = WaveActiveCountBits(visOpaque);
+    uint p2OpqBase = 0u;
+    if (WaveIsFirstLane() && opqCount > 0u)
     {
-        InterlockedAdd(counters->phase2Visible, visCount, p2LocalBase);
-        InterlockedAdd(counters->totalVisible, visCount);
+        InterlockedAdd(counters->phase2Visible, opqCount, p2OpqBase);
+        InterlockedAdd(counters->totalVisible, opqCount);
     }
-    p2LocalBase = WaveReadLaneFirst(p2LocalBase);
-    if (visible)
+    p2OpqBase = WaveReadLaneFirst(p2OpqBase);
+    if (visOpaque)
     {
-        const uint dstIdx = p1Offset + p2LocalBase + WavePrefixCountBits(visible);
+        const uint dstIdx = argsSnap.phase2VisibleOffset + p2OpqBase + WavePrefixCountBits(visOpaque);
+        if (dstIdx < alphaBase)
+        {
+            GpuVisibleMeshlet vm;
+            vm.nodeInstanceIndex = rej.nodeInstanceIndex;
+            vm.meshletRow = meshletRow;
+            bdaPtr<GpuVisibleMeshlet>(params.visibleMeshlets)[dstIdx] = vm;
+        }
+        else
+        {
+            InterlockedAdd(counters->overflowCount, 1u);
+        }
+    }
+
+    const uint alpCount = WaveActiveCountBits(visAlpha);
+    uint p2AlpBase = 0u;
+    if (WaveIsFirstLane() && alpCount > 0u)
+    {
+        InterlockedAdd(counters->phase2AlphaVisible, alpCount, p2AlpBase);
+        InterlockedAdd(counters->totalAlphaVisible, alpCount);
+        InterlockedAdd(counters->totalVisible, alpCount);
+    }
+    p2AlpBase = WaveReadLaneFirst(p2AlpBase);
+    if (visAlpha)
+    {
+        const uint dstIdx = argsSnap.phase2AlphaVisibleOffset + p2AlpBase + WavePrefixCountBits(visAlpha);
         if (dstIdx < params.maxVisibleMeshlets)
         {
             GpuVisibleMeshlet vm;

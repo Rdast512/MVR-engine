@@ -135,7 +135,7 @@ void visResolveMain(uint3 tid : SV_DispatchThreadID)
     float tangentHandedness = t0.w * windingSign;
 
     // Material lookup & double-sided normal flip when viewed from back face
-    const uint primIndex = model.firstPrimitive + bounds.primitiveLocalIndex;
+    const uint primIndex = model.firstPrimitive + meshletPrimitiveLocalIndex(bounds);
     const GpuPrimitive prim = bdaPtr<GpuPrimitive>(root.primitives)[primIndex];
     const uint matRow = (prim.materialId == kNoneIndex) ? 0u : prim.materialId;
     const GpuMaterial mat = bdaPtr<GpuMaterial>(root.materials)[matRow];

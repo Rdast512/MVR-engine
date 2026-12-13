@@ -33,13 +33,13 @@ struct GpuCullCounters
     uint32_t culledClustersSubPixel = 0;
     uint32_t culledClustersHiZ = 0;
     uint32_t overflowCount = 0;
-    uint32_t pad0 = 0;
-    uint32_t pad1 = 0;
-    uint32_t pad2 = 0;
+    uint32_t phase1AlphaVisible = 0;
+    uint32_t phase2AlphaVisible = 0;
+    uint32_t totalAlphaVisible = 0;
 };
 static_assert(sizeof(GpuCullCounters) == 64);
 
-// Matches GpuCullDispatchArgs in shaders/core/culling.slang (64 B).
+// Matches GpuCullDispatchArgs in shaders/core/culling.slang (96 B).
 struct GpuCullDispatchArgs
 {
     uint32_t phase1GroupX = 0;
@@ -58,16 +58,28 @@ struct GpuCullDispatchArgs
     uint32_t phase2DrawY = 1;
     uint32_t phase2DrawZ = 1;
     uint32_t phase2VisibleOffset = 0;
+    uint32_t phase1AlphaDrawX = 0;
+    uint32_t phase1AlphaDrawY = 1;
+    uint32_t phase1AlphaDrawZ = 1;
+    uint32_t phase2AlphaDrawX = 0;
+    uint32_t phase2AlphaDrawY = 1;
+    uint32_t phase2AlphaDrawZ = 1;
+    uint32_t phase2AlphaVisibleOffset = 0;
+    uint32_t alphaVisibleBase = 0;
 };
-static_assert(sizeof(GpuCullDispatchArgs) == 64);
+static_assert(sizeof(GpuCullDispatchArgs) == 96);
 static_assert(offsetof(GpuCullDispatchArgs, phase1GroupX) == 0);
 static_assert(offsetof(GpuCullDispatchArgs, phase1DrawX) == 12);
 static_assert(offsetof(GpuCullDispatchArgs, phase2InstX) == 24);
 static_assert(offsetof(GpuCullDispatchArgs, phase2GroupX) == 36);
 static_assert(offsetof(GpuCullDispatchArgs, phase2DrawX) == 48);
 static_assert(offsetof(GpuCullDispatchArgs, phase2VisibleOffset) == 60);
+static_assert(offsetof(GpuCullDispatchArgs, phase1AlphaDrawX) == 64);
+static_assert(offsetof(GpuCullDispatchArgs, phase2AlphaDrawX) == 76);
+static_assert(offsetof(GpuCullDispatchArgs, phase2AlphaVisibleOffset) == 88);
+static_assert(offsetof(GpuCullDispatchArgs, alphaVisibleBase) == 92);
 
-// Matches GpuCullParams in shaders/core/culling.slang (272 B).
+// Matches GpuCullParams in shaders/core/culling.slang (288 B).
 struct alignas(16) GpuCullParams
 {
     glm::mat4 cullViewProj{1.0f};
@@ -83,6 +95,8 @@ struct alignas(16) GpuCullParams
     vk::DeviceAddress dispatchArgs = 0;
     vk::DeviceAddress phase1Draws = 0;
     vk::DeviceAddress phase2Draws = 0;
+    vk::DeviceAddress phase1AlphaDraws = 0;
+    vk::DeviceAddress phase2AlphaDraws = 0;
     uint32_t hizHeapIndex = kNoneIndex;
     uint32_t hizSamplerIndex = kNoneIndex;
     uint32_t hizMipCount = 0;
@@ -94,12 +108,14 @@ struct alignas(16) GpuCullParams
     uint32_t maxMeshWorkgroupsX = 0;
     uint32_t subPixelBits = 8;
 };
-static_assert(sizeof(GpuCullParams) == 272);
+static_assert(sizeof(GpuCullParams) == 288);
 static_assert(offsetof(GpuCullParams, frameRoot) == 160);
 static_assert(offsetof(GpuCullParams, phase1Draws) == 216);
 static_assert(offsetof(GpuCullParams, phase2Draws) == 224);
-static_assert(offsetof(GpuCullParams, hizHeapIndex) == 232);
-static_assert(offsetof(GpuCullParams, subPixelBits) == 268);
+static_assert(offsetof(GpuCullParams, phase1AlphaDraws) == 232);
+static_assert(offsetof(GpuCullParams, phase2AlphaDraws) == 240);
+static_assert(offsetof(GpuCullParams, hizHeapIndex) == 248);
+static_assert(offsetof(GpuCullParams, subPixelBits) == 284);
 
 struct CullingSettings
 {
@@ -171,25 +187,41 @@ public:
     {
         return slots[frameSlot].visibleMeshlets.address;
     }
-    [[nodiscard]] vk::DeviceAddress drawIndirectCommandsAddress(uint32_t frameSlot, uint32_t phase) const noexcept
+    static constexpr uint32_t kBinOpaque = 0u;
+    static constexpr uint32_t kBinAlphaTested = 1u;
+    static constexpr uint32_t kBinCount = 2u;
+    static constexpr uint32_t kDrawSlotCount = 4u; // phase * 2 + bin
+
+    [[nodiscard]] static constexpr uint32_t drawSlot(uint32_t phase, uint32_t bin) noexcept
     {
-        return slots[frameSlot].drawPhaseBuffers[phase].address + offsetof(GpuDrawPhaseBuffer, indirectCommands);
+        return phase * kBinCount + bin;
     }
-    [[nodiscard]] vk::DeviceAddress drawIndirectCountAddress(uint32_t frameSlot, uint32_t phase) const noexcept
+
+    [[nodiscard]] vk::DeviceAddress drawIndirectCommandsAddress(uint32_t frameSlot, uint32_t phase,
+                                                                uint32_t bin = 0u) const noexcept
     {
-        return slots[frameSlot].drawPhaseBuffers[phase].address + offsetof(GpuDrawPhaseBuffer, indirectCount);
+        return slots[frameSlot].drawBuffers[drawSlot(phase, bin)].address +
+            offsetof(GpuDrawPhaseBuffer, indirectCommands);
     }
-    [[nodiscard]] vk::DeviceAddress drawDgcSequencesAddress(uint32_t frameSlot, uint32_t phase) const noexcept
+    [[nodiscard]] vk::DeviceAddress drawIndirectCountAddress(uint32_t frameSlot, uint32_t phase,
+                                                             uint32_t bin = 0u) const noexcept
     {
-        return slots[frameSlot].drawPhaseBuffers[phase].address + offsetof(GpuDrawPhaseBuffer, dgcSequences);
+        return slots[frameSlot].drawBuffers[drawSlot(phase, bin)].address + offsetof(GpuDrawPhaseBuffer, indirectCount);
     }
-    [[nodiscard]] vk::DeviceAddress drawDgcCountAddress(uint32_t frameSlot, uint32_t phase) const noexcept
+    [[nodiscard]] vk::DeviceAddress drawDgcSequencesAddress(uint32_t frameSlot, uint32_t phase,
+                                                            uint32_t bin = 0u) const noexcept
     {
-        return slots[frameSlot].drawPhaseBuffers[phase].address + offsetof(GpuDrawPhaseBuffer, dgcSequenceCount);
+        return slots[frameSlot].drawBuffers[drawSlot(phase, bin)].address + offsetof(GpuDrawPhaseBuffer, dgcSequences);
+    }
+    [[nodiscard]] vk::DeviceAddress drawDgcCountAddress(uint32_t frameSlot, uint32_t phase,
+                                                        uint32_t bin = 0u) const noexcept
+    {
+        return slots[frameSlot].drawBuffers[drawSlot(phase, bin)].address +
+            offsetof(GpuDrawPhaseBuffer, dgcSequenceCount);
     }
     [[nodiscard]] uint32_t drawChunkStride() const noexcept
     {
-        return std::max(std::min(maxMeshWorkgroupsX, kMaxVisibleMeshlets), 1u);
+        return std::max(std::min(maxMeshWorkgroupsX, kMaxVisibleMeshlets >> 1u), 1u);
     }
 
     [[nodiscard]] bool shouldRunPhase2() const noexcept { return frameWillRunPhase2; }
@@ -207,7 +239,8 @@ private:
         GpuBuffer phase2GroupRejects;
         GpuBuffer visibleMeshlets;
         GpuBuffer dispatchArgs;
-        std::array<GpuBuffer, 2> drawPhaseBuffers;
+        // indexed by drawSlot(phase, bin): 0=P1 Opaque, 1=P1 Alpha, 2=P2 Opaque, 3=P2 Alpha
+        std::array<GpuBuffer, kDrawSlotCount> drawBuffers;
         HostBuffer params;
         CounterReadback counterReadback;
         bool hasSubmitted = false;

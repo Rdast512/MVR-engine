@@ -12,7 +12,7 @@ struct VisRasterPushData
 {
     vk::DeviceAddress frameRoot = 0;
     vk::DeviceAddress dispatchArgs = 0; // IndirectCount: GpuCullDispatchArgs BDA; DGC: 0
-    uint32_t param0 = 0; // IndirectCount: phase (0/1); DGC: visibleOffset
+    uint32_t param0 = 0; // IndirectCount: phase * 2 + bin (0..3); DGC: visibleOffset
     uint32_t param1 = 0; // IndirectCount: chunkStride; DGC: meshletCount
 };
 static_assert(std::is_trivially_copyable_v<VisRasterPushData>);

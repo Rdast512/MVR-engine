@@ -17,6 +17,21 @@ GpuMeshletBounds loadMeshletBounds(GpuModel model, uint meshletRow)
     return bdaPtr<GpuMeshletBounds>(model.meshletBounds)[meshletRow];
 }
 
+uint meshletPrimitiveLocalIndex(GpuMeshletBounds b)
+{
+    return b.primitiveLocalIndex & kMeshletBoundPrimMask;
+}
+
+bool meshletIsDoubleSided(GpuMeshletBounds b)
+{
+    return (b.primitiveLocalIndex & kMeshletBoundFlagDoubleSided) != 0u;
+}
+
+bool meshletIsAlphaTested(GpuMeshletBounds b)
+{
+    return (b.primitiveLocalIndex & kMeshletBoundFlagAlphaTested) != 0u;
+}
+
 GpuMeshletGroup loadMeshletGroup(GpuModel model, uint groupRow)
 {
     return bdaPtr<GpuMeshletGroup>(model.meshletGroups)[groupRow];

@@ -16,7 +16,7 @@ public:
     void init();
 
     // Binds single-sample (1x) R32_UINT visibility-buffer mesh + fragment shader objects and all dynamic raster state.
-    void bindVisRasterState(const vk::raii::CommandBuffer& cmd, bool useDgc) const;
+    void bindVisRasterState(const vk::raii::CommandBuffer& cmd, bool useDgc, bool alphaTested = false) const;
 
     const vk::raii::Device& device;
 
@@ -47,6 +47,8 @@ public:
 
     MeshShaderPair visIndirectShaders;
     MeshShaderPair visDgcShaders;
+    MeshShaderPair visAlphaIndirectShaders;
+    MeshShaderPair visAlphaDgcShaders;
 
 private:
     struct MeshShaderSource

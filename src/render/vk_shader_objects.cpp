@@ -44,6 +44,20 @@ void ShaderObjects::init()
         .fragmentEntry = "visFragMain",
         .debugName = "VisRasterDgc",
     });
+    visAlphaIndirectShaders = createMeshShaderPair({
+        .meshFile = "vis_raster_alpha.spv",
+        .fragmentFile = "vis_raster_alpha.spv",
+        .meshEntry = "visAlphaMeshIndirectMain",
+        .fragmentEntry = "visAlphaFragMain",
+        .debugName = "VisRasterAlphaIndirect",
+    });
+    visAlphaDgcShaders = createMeshShaderPair({
+        .meshFile = "vis_raster_alpha.spv",
+        .fragmentFile = "vis_raster_alpha.spv",
+        .meshEntry = "visAlphaMeshDgcMain",
+        .fragmentEntry = "visAlphaFragMain",
+        .debugName = "VisRasterAlphaDgc",
+    });
 }
 
 ShaderObjects::MeshShaderPair ShaderObjects::createMeshShaderPair(const MeshShaderSource& source) const
@@ -87,9 +101,10 @@ ShaderObjects::MeshShaderPair ShaderObjects::createMeshShaderPair(const MeshShad
     return result;
 }
 
-void ShaderObjects::bindVisRasterState(const vk::raii::CommandBuffer& cmd, bool useDgc) const
+void ShaderObjects::bindVisRasterState(const vk::raii::CommandBuffer& cmd, bool useDgc, bool alphaTested) const
 {
-    const MeshShaderPair& shaderPair = useDgc ? visDgcShaders : visIndirectShaders;
+    const MeshShaderPair& shaderPair = alphaTested ? (useDgc ? visAlphaDgcShaders : visAlphaIndirectShaders)
+                                                   : (useDgc ? visDgcShaders : visIndirectShaders);
     // with meshShader/taskShader enabled every supported graphics stage must be bound explicitly
     constexpr std::array stages = {
         vk::ShaderStageFlagBits::eVertex,

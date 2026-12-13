@@ -111,6 +111,7 @@ namespace
     struct ClasBatch
     {
         bool isAlphaMasked = false;
+        bool usesOmm = false;
         std::vector<VkClusterAccelerationStructureBuildTriangleClusterInfoNV> buildInfos;
         std::vector<uint32_t> meshletRows;
         uint32_t totalVertices = 0;
@@ -140,7 +141,8 @@ ModelMegaGeometry::ModelMegaGeometry(ModelMegaGeometry&& other) noexcept :
     blasAddress(std::exchange(other.blasAddress, 0)), primitiveBlasAddresses(std::move(other.primitiveBlasAddresses)),
     primitiveBlasFlags(std::move(other.primitiveBlasFlags)), clasCount(std::exchange(other.clasCount, 0)),
     opaqueClasCount(std::exchange(other.opaqueClasCount, 0)),
-    alphaMaskedClasCount(std::exchange(other.alphaMaskedClasCount, 0)), blasCount(std::exchange(other.blasCount, 0)),
+    alphaMaskedClasCount(std::exchange(other.alphaMaskedClasCount, 0)),
+    ommAttachedClasCount(std::exchange(other.ommAttachedClasCount, 0)), blasCount(std::exchange(other.blasCount, 0)),
     clasWorstCaseBytes(std::exchange(other.clasWorstCaseBytes, 0)),
     clasCompactedBytes(std::exchange(other.clasCompactedBytes, 0)),
     blasWorstCaseBytes(std::exchange(other.blasWorstCaseBytes, 0)),
@@ -164,6 +166,7 @@ ModelMegaGeometry& ModelMegaGeometry::operator=(ModelMegaGeometry&& other) noexc
         clasCount = std::exchange(other.clasCount, 0);
         opaqueClasCount = std::exchange(other.opaqueClasCount, 0);
         alphaMaskedClasCount = std::exchange(other.alphaMaskedClasCount, 0);
+        ommAttachedClasCount = std::exchange(other.ommAttachedClasCount, 0);
         blasCount = std::exchange(other.blasCount, 0);
         clasWorstCaseBytes = std::exchange(other.clasWorstCaseBytes, 0);
         clasCompactedBytes = std::exchange(other.clasCompactedBytes, 0);
@@ -184,6 +187,7 @@ void ModelMegaGeometry::destroy() noexcept
     clasCount = 0;
     opaqueClasCount = 0;
     alphaMaskedClasCount = 0;
+    ommAttachedClasCount = 0;
     blasCount = 0;
     clasWorstCaseBytes = 0;
     clasCompactedBytes = 0;
@@ -246,8 +250,21 @@ ModelMegaGeometry buildModelMegaGeometry(const Device& device, const VkAllocator
         const uint32_t matRow = (prim.materialId == kNoneIndex) ? defaultMatId : prim.materialId;
         const uint32_t matFlags =
             matRow < input.materialStore.infos.size() ? input.materialStore.infos[matRow].material.flags : 0u;
-        const bool isAlphaMask = (matFlags & GpuMaterialFlag::AlphaModeMask) == GpuMaterialFlag::AlphaMask;
+        bool isAlphaMask = (matFlags & GpuMaterialFlag::AlphaModeMask) != GpuMaterialFlag::AlphaOpaque;
         const bool isDoubleSided = (matFlags & GpuMaterialFlag::DoubleSided) != 0u;
+
+        const PrimitiveOmmData* ommPrim =
+            (isAlphaMask && input.ommData != nullptr && p < input.ommData->primitives.size())
+            ? &input.ommData->primitives[p]
+            : nullptr;
+        // Alpha primitives whose OMM resolved to 100% FullyOpaque skip OMM overhead and get FORCE_OPAQUE
+        if (ommPrim != nullptr && ommPrim->hasOmm() && ommPrim->micromapArrayAddress == 0 &&
+            ommPrim->specialOpaqueCount == ommPrim->triangleCount) {
+            isAlphaMask = false;
+            ommPrim = nullptr;
+        }
+        const bool attachOmm =
+            isAlphaMask && ommPrim != nullptr && ommPrim->hasOmm() && ommPrim->micromapArrayAddress != 0;
 
         result.primitiveBlasFlags[p] = (isAlphaMask ? GpuPrimitiveBlasFlag::AlphaMask : GpuPrimitiveBlasFlag::Opaque) |
             (isDoubleSided ? GpuPrimitiveBlasFlag::DoubleSided : 0u);
@@ -283,6 +300,19 @@ ModelMegaGeometry buildModelMegaGeometry(const Device& device, const VkAllocator
             info.indexBuffer = input.meshletTrianglesBaseAddress + desc.triangleOffset;
             info.vertexBuffer =
                 compactedPosBuf.address + static_cast<vk::DeviceSize>(desc.vertexOffset) * sizeof(glm::vec3);
+
+            if (attachOmm && localM < ommPrim->clusterFirstTriangle.size()) {
+                const uint32_t firstTri = ommPrim->clusterFirstTriangle[localM];
+                info.opacityMicromapArray = ommPrim->micromapArrayAddress;
+                info.opacityMicromapIndexBuffer =
+                    ommPrim->indexBufferAddress + static_cast<vk::DeviceSize>(firstTri) * ommPrim->indexStride;
+                info.opacityMicromapIndexBufferStride = static_cast<uint16_t>(ommPrim->indexStride);
+                info.opacityMicromapIndexType = (ommPrim->indexStride == sizeof(int16_t))
+                    ? VK_CLUSTER_ACCELERATION_STRUCTURE_INDEX_FORMAT_16BIT_NV
+                    : VK_CLUSTER_ACCELERATION_STRUCTURE_INDEX_FORMAT_32BIT_NV;
+                batch.usesOmm = true;
+                ++result.ommAttachedClasCount;
+            }
 
             batch.buildInfos.push_back(info);
             batch.meshletRows.push_back(meshletRow);
@@ -330,9 +360,13 @@ ModelMegaGeometry buildModelMegaGeometry(const Device& device, const VkAllocator
             .maxTotalVertexCount = batch.totalVertices,
             .minPositionTruncateBitCount = 0u,
         };
+        vk::BuildAccelerationStructureFlagsKHR batchFlags = asBuildFlags;
+        if (batch.usesOmm) {
+            batchFlags |= vk::BuildAccelerationStructureFlagBitsKHR::eAllowClusterOpacityMicromapsNV;
+        }
         vk::ClusterAccelerationStructureInputInfoNV inputInfo{
             .maxAccelerationStructureCount = count,
-            .flags = asBuildFlags,
+            .flags = batchFlags,
             .opType = vk::ClusterAccelerationStructureOpTypeNV::eBuildTriangleCluster,
             .opMode = vk::ClusterAccelerationStructureOpModeNV::eImplicitDestinations,
             .opInput = vk::ClusterAccelerationStructureOpInputNV{&triInput},
@@ -653,11 +687,12 @@ ModelMegaGeometry buildModelMegaGeometry(const Device& device, const VkAllocator
     const double ratio = result.clasCompactedBytes > 0
         ? static_cast<double>(result.clasWorstCaseBytes) / static_cast<double>(result.clasCompactedBytes)
         : 1.0;
-    logInfo(std::format("MegaGeometry '{}': {} CLAS (opaque={}, alpha={}) worst {} -> compacted {} ({:.2f}x) | {} "
-                        "BLAS compacted {}",
+    logInfo(std::format("MegaGeometry '{}': {} CLAS (opaque={}, alpha={}, omm={}) worst {} -> compacted {} ({:.2f}x) | "
+                        "{} BLAS compacted {}",
                         input.modelName, result.clasCount, result.opaqueClasCount, result.alphaMaskedClasCount,
-                        formatMiB(result.clasWorstCaseBytes), formatMiB(result.clasCompactedBytes), ratio,
-                        result.blasCount, formatMiB(result.blasCompactedBytes)),
+                        result.ommAttachedClasCount, formatMiB(result.clasWorstCaseBytes),
+                        formatMiB(result.clasCompactedBytes), ratio, result.blasCount,
+                        formatMiB(result.blasCompactedBytes)),
             "MegaGeometry");
     return result;
 }

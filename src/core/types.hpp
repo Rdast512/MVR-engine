@@ -29,11 +29,19 @@ struct alignas(16) GpuMeshletDesc
 };
 static_assert(sizeof(GpuMeshletDesc) == 32, "GpuMeshletDesc must match types.slang (4x uint + float4, 32 B)");
 
-// Per-meshlet tight AABB + packed backface normal cone + model-relative primitive index (32 B).
+// Packed flag bits in GpuMeshletBounds::primitiveLocalIndex (bits 30..31) so culling needs zero extra indirections.
+namespace GpuMeshletBoundFlag
+{
+    inline constexpr uint32_t PrimIndexMask = 0x3fffffffu;
+    inline constexpr uint32_t DoubleSided = 1u << 30;
+    inline constexpr uint32_t AlphaTested = 1u << 31;
+} // namespace GpuMeshletBoundFlag
+
+// Per-meshlet tight AABB + packed backface normal cone + model-relative primitive index & material flags (32 B).
 struct alignas(16) GpuMeshletBounds
 {
     glm::vec3 aabbMin{0.0f};
-    uint32_t primitiveLocalIndex = 0;
+    uint32_t primitiveLocalIndex = 0; // low 30 bits = primitive index; high 2 bits = GpuMeshletBoundFlag
     glm::vec3 aabbMax{0.0f};
     // packed 4x int8_t from meshopt_computeMeshletBounds: [coneAxis.xyz, coneCutoff] (cutoff >= 127 disables cull)
     uint32_t coneAxisCutoff = 0x7f000000u;

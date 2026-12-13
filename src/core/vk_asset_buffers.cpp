@@ -678,6 +678,26 @@ void AssetBuffers::flushGpuAssets()
     }
     remapScratchOffsets();
 
+    // Tag each meshlet's bounds with DoubleSided / AlphaTested bits so GPU culling partitions bins with zero
+    // indirection
+    const uint32_t defaultMatId = materialStore.defaultMaterialId();
+    for (GpuMeshletBounds& bounds : geometryStore.meshletBounds) {
+        const uint32_t primLocal = bounds.primitiveLocalIndex & GpuMeshletBoundFlag::PrimIndexMask;
+        if (primLocal < packed.primitives.size()) {
+            const uint32_t matId = packed.primitives[primLocal].materialId;
+            const uint32_t matRow = (matId == kNoneIndex || matId >= materialStore.size()) ? defaultMatId : matId;
+            const uint32_t matFlags = materialStore.infos[matRow].material.flags;
+            uint32_t packedField = primLocal;
+            if ((matFlags & GpuMaterialFlag::DoubleSided) != 0u) {
+                packedField |= GpuMeshletBoundFlag::DoubleSided;
+            }
+            if ((matFlags & GpuMaterialFlag::AlphaModeMask) != GpuMaterialFlag::AlphaOpaque) {
+                packedField |= GpuMeshletBoundFlag::AlphaTested;
+            }
+            bounds.primitiveLocalIndex = packedField;
+        }
+    }
+
     logInfo(std::format("material cache: rows={} live={} new={} hits={} misses={}", materialStore.size(),
                         materialStore.liveCount(), materialStore.dirtyRows.size(), materialStore.cacheHits,
                         materialStore.cacheMisses),
@@ -727,6 +747,7 @@ void AssetBuffers::flushGpuAssets()
                                                          .meshletTrianglesBaseAddress = meshletTriBase,
                                                          .modelPrimitives = packed.primitives,
                                                          .materialStore = materialStore,
+                                                         .ommData = &allocation.ommData,
                                                      });
     for (size_t p = 0; p < packed.primitives.size(); ++p) {
         packed.primitives[p].blasFlags = allocation.megaGeometry.primitiveBlasFlags[p];

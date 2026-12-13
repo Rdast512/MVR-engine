@@ -5,6 +5,7 @@
 #include "../core/vk_allocator.hpp"
 #include "../core/vk_device.hpp"
 #include "../core/vk_frame_sync.hpp"
+#include "vk_omm.hpp"
 
 #include <cstdint>
 #include <span>
@@ -31,6 +32,7 @@ struct ModelMegaGeometry
     uint32_t clasCount = 0;
     uint32_t opaqueClasCount = 0;
     uint32_t alphaMaskedClasCount = 0;
+    uint32_t ommAttachedClasCount = 0;
     uint32_t blasCount = 0;
     vk::DeviceSize clasWorstCaseBytes = 0;
     vk::DeviceSize clasCompactedBytes = 0;
@@ -59,6 +61,8 @@ struct ModelMegaGeometryInput
     vk::DeviceAddress meshletTrianglesBaseAddress = 0;
     std::span<const GpuPrimitive> modelPrimitives;
     const MaterialStore& materialStore;
+    // Optional per-model baked OMM data; non-null attaches per-cluster OMM subranges to alpha-tested CLASes
+    const ModelOmmData* ommData = nullptr;
 };
 
 // Builds static 64V/126T CLASes (opaque & alpha-masked batches), compacts them via MOVE_OBJECTS into a tight

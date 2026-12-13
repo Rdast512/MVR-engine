@@ -105,13 +105,14 @@ RayHit traceClosest(uint64_t tlasAddress, float3 rayOrigin, float3 rayDir, float
     ray.TMin = tMin;
     ray.TMax = tMax;
 
-    RayQuery<RAY_FLAG_NONE> rq;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
     rq.TraceRayInline(loadTlas(tlasAddress), rayFlags | kRayFlagForceOmm2State, 0xFFu, ray);
     while (rq.Proceed())
     {
         if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
-            // M5 wires OMMs; before M5 commit non-opaque triangles directly so alpha-masked meshes remain visible
+            // Hardware 2-state OMM resolves all OMM-attached alpha clusters without entering here;
+            // only reached when OMMs are explicitly disabled (ENGINE_OMM_ENABLE=0)
             rq.CommitNonOpaqueTriangleHit();
         }
     }
@@ -174,12 +175,13 @@ bool traceVisibility(uint64_t tlasAddress, float3 rayOrigin, float3 rayDir, floa
     const uint visFlags = rayFlags | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH |
                           RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | kRayFlagForceOmm2State;
 
-    RayQuery<RAY_FLAG_NONE> rq;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
     rq.TraceRayInline(loadTlas(tlasAddress), visFlags, 0xFFu, ray);
     while (rq.Proceed())
     {
         if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
+            // Only reached when OMMs are explicitly disabled (ENGINE_OMM_ENABLE=0)
             rq.CommitNonOpaqueTriangleHit();
         }
     }

@@ -710,10 +710,27 @@ ModelOmmData buildModelOmm(const Device& device, const VkAllocator& allocator, F
     vk::DeviceSize totalIndexBytes = 0;
 
     for (size_t i = 0; i < baked.size(); ++i) {
-        const BakedPrimitive& bp = baked[i];
+        BakedPrimitive& bp = baked[i];
         if (!bp.valid) {
             continue;
         }
+        // CLAS disables OMM evaluation when opacityMicromapArray == 0; synthesize a minimal 1-entry level-0
+        // micromap for special-indices-only primitives that contain non-opaque triangles so -1 indices take effect.
+        if (bp.descArray.empty() && bp.specialOpaque < bp.triangleCount) {
+            bp.arrayData = {0u};
+            bp.descArray = {ommCpuOpacityMicromapDesc{
+                .offset = 0u,
+                .subdivisionLevel = 0u,
+                .format = static_cast<uint16_t>(bp.format),
+            }};
+            bp.usages = {vk::MicromapUsageEXT{
+                .count = 1u,
+                .subdivisionLevel = 0u,
+                .format = bp.format,
+            }};
+            bp.subdivHistogram[0] += 1u;
+        }
+
         result.alphaPrimitiveCount += 1u;
         result.totalAlphaTriangles += bp.triangleCount;
         result.totalUniqueOmms += static_cast<uint32_t>(bp.descArray.size());

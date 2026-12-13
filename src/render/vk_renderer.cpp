@@ -1531,32 +1531,33 @@ void Renderer::recordPreRtPasses(const vk::raii::CommandBuffer& cmd)
                                 static_cast<float>(renderExtent.height), 0.0f, 1.0f);
     const vk::Rect2D scissor(vk::Offset2D(0, 0), renderExtent);
 
-    const auto recordVisPhaseDraw = [&](uint32_t phase)
+    const auto recordVisPhaseDraw = [&](uint32_t phase, uint32_t bin)
     {
-        shaderObjects.bindVisRasterState(cmd, useDgc);
+        shaderObjects.bindVisRasterState(cmd, useDgc, bin != GpuCulling::kBinOpaque);
         cmd.setViewportWithCount(viewport);
         cmd.setScissorWithCount(scissor);
         cmd.bindResourceHeapEXT(descriptorManager.resourceHeapInfo);
         cmd.bindSamplerHeapEXT(descriptorManager.samplerHeapInfo);
 
         if (useDgc) {
-            dgc.recordExecute(cmd, currentFrame, phase, gpuCulling.drawDgcSequencesAddress(currentFrame, phase),
-                              gpuCulling.drawDgcCountAddress(currentFrame, phase));
+            dgc.recordExecute(cmd, currentFrame, phase, bin,
+                              gpuCulling.drawDgcSequencesAddress(currentFrame, phase, bin),
+                              gpuCulling.drawDgcCountAddress(currentFrame, phase, bin));
         } else {
             const VisRasterPushData push{
                 .frameRoot = frameData.frameRootAddress(currentFrame),
                 .dispatchArgs = gpuCulling.dispatchArgsAddress(currentFrame),
-                .param0 = phase,
+                .param0 = GpuCulling::drawSlot(phase, bin),
                 .param1 = gpuCulling.drawChunkStride(),
             };
             cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &push, .size = sizeof(push)}});
             cmd.drawMeshTasksIndirectCount2EXT(vk::DrawIndirectCount2InfoKHR{
-                .addressRange = {.address = gpuCulling.drawIndirectCommandsAddress(currentFrame, phase),
+                .addressRange = {.address = gpuCulling.drawIndirectCommandsAddress(currentFrame, phase, bin),
                                  .size = static_cast<vk::DeviceSize>(kMaxDrawChunks) *
                                      sizeof(vk::DrawMeshTasksIndirectCommandEXT),
                                  .stride = sizeof(vk::DrawMeshTasksIndirectCommandEXT)},
                 .addressFlags = vk::AddressCommandFlagBitsKHR::eStorageBufferUsage,
-                .countAddressRange = {.address = gpuCulling.drawIndirectCountAddress(currentFrame, phase),
+                .countAddressRange = {.address = gpuCulling.drawIndirectCountAddress(currentFrame, phase, bin),
                                       .size = sizeof(uint32_t)},
                 .countAddressFlags = vk::AddressCommandFlagBitsKHR::eStorageBufferUsage,
                 .maxDrawCount = kMaxDrawChunks,
@@ -1572,8 +1573,11 @@ void Renderer::recordPreRtPasses(const vk::raii::CommandBuffer& cmd)
 #endif
         gpuCulling.recordPhase1(cmd, currentFrame, frameData);
         if (useDgc) {
-            dgc.recordPreprocess(cmd, currentFrame, 0u, gpuCulling.drawDgcSequencesAddress(currentFrame, 0u),
-                                 gpuCulling.drawDgcCountAddress(currentFrame, 0u));
+            dgc.recordPreprocessPhase(cmd, currentFrame, 0u,
+                                      gpuCulling.drawDgcSequencesAddress(currentFrame, 0u, GpuCulling::kBinOpaque),
+                                      gpuCulling.drawDgcCountAddress(currentFrame, 0u, GpuCulling::kBinOpaque),
+                                      gpuCulling.drawDgcSequencesAddress(currentFrame, 0u, GpuCulling::kBinAlphaTested),
+                                      gpuCulling.drawDgcCountAddress(currentFrame, 0u, GpuCulling::kBinAlphaTested));
         }
     }
 
@@ -1600,7 +1604,14 @@ void Renderer::recordPreRtPasses(const vk::raii::CommandBuffer& cmd)
 #ifdef TRACY_ENABLE
         TracyVkNamedZone(gpuCtx, gpuZoneVisRasterPhase1, *cmd, "GPU_VisRasterPhase1", gpuTrace);
 #endif
-        recordVisPhaseDraw(0u);
+        recordVisPhaseDraw(0u, GpuCulling::kBinOpaque);
+    }
+    {
+        ZoneScopedN("VisRasterAlphaPhase1");
+#ifdef TRACY_ENABLE
+        TracyVkNamedZone(gpuCtx, gpuZoneVisRasterAlphaPhase1, *cmd, "GPU_VisRasterAlphaPhase1", gpuTrace);
+#endif
+        recordVisPhaseDraw(0u, GpuCulling::kBinAlphaTested);
     }
     cmd.endRendering();
 
@@ -1623,8 +1634,11 @@ void Renderer::recordPreRtPasses(const vk::raii::CommandBuffer& cmd)
 #endif
             gpuCulling.recordPhase2(cmd, currentFrame, frameData);
             if (useDgc) {
-                dgc.recordPreprocess(cmd, currentFrame, 1u, gpuCulling.drawDgcSequencesAddress(currentFrame, 1u),
-                                     gpuCulling.drawDgcCountAddress(currentFrame, 1u));
+                dgc.recordPreprocessPhase(
+                    cmd, currentFrame, 1u, gpuCulling.drawDgcSequencesAddress(currentFrame, 1u, GpuCulling::kBinOpaque),
+                    gpuCulling.drawDgcCountAddress(currentFrame, 1u, GpuCulling::kBinOpaque),
+                    gpuCulling.drawDgcSequencesAddress(currentFrame, 1u, GpuCulling::kBinAlphaTested),
+                    gpuCulling.drawDgcCountAddress(currentFrame, 1u, GpuCulling::kBinAlphaTested));
             }
         }
 
@@ -1682,7 +1696,14 @@ void Renderer::recordPreRtPasses(const vk::raii::CommandBuffer& cmd)
 #ifdef TRACY_ENABLE
             TracyVkNamedZone(gpuCtx, gpuZoneVisRasterPhase2, *cmd, "GPU_VisRasterPhase2", gpuTrace);
 #endif
-            recordVisPhaseDraw(1u);
+            recordVisPhaseDraw(1u, GpuCulling::kBinOpaque);
+        }
+        {
+            ZoneScopedN("VisRasterAlphaPhase2");
+#ifdef TRACY_ENABLE
+            TracyVkNamedZone(gpuCtx, gpuZoneVisRasterAlphaPhase2, *cmd, "GPU_VisRasterAlphaPhase2", gpuTrace);
+#endif
+            recordVisPhaseDraw(1u, GpuCulling::kBinAlphaTested);
         }
         cmd.endRendering();
 
