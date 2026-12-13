@@ -421,6 +421,21 @@ target_compile_options(NRD PRIVATE -Wno-error)
 target_include_directories(NRD SYSTEM PUBLIC "${ENGINE_TP_SRC}/nrd/Include")
 add_library(ThirdParty::nrd ALIAS NRD)
 
+# --- NVIDIA NRC 0.16 (vendored under ThirdParty/_deps/src/nrc; runtime-loaded DLL) ---
+set(ENGINE_NRC_ROOT "${ENGINE_TP_SRC}/nrc")
+add_library(ThirdPartyNrc INTERFACE)
+target_include_directories(ThirdPartyNrc SYSTEM INTERFACE "${ENGINE_NRC_ROOT}/Include")
+if (WIN32)
+        set(ENGINE_NRC_RUNTIME_DLLS
+                "${ENGINE_NRC_ROOT}/Bin/x64/NRC_Vulkan.dll"
+                "${ENGINE_NRC_ROOT}/Bin/x64/cudart64_13.dll"
+                "${ENGINE_NRC_ROOT}/Bin/x64/nvrtc64_130_0.dll"
+                "${ENGINE_NRC_ROOT}/Bin/x64/nvrtc-builtins64_134.dll"
+                CACHE INTERNAL "NRC 0.16 runtime DLLs to deploy next to engine.exe"
+        )
+endif ()
+add_library(ThirdParty::nrc ALIAS ThirdPartyNrc)
+
 # ------------------------------------------------------------------------------
 set(IMGUI_SOURCES
         ${imgui_SOURCE_DIR}/imgui.cpp

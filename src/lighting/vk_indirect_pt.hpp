@@ -64,6 +64,8 @@ struct IndirectTraceInputs
 {
     vk::DeviceAddress frameRootAddress = 0;
     vk::DeviceAddress worldLightsAddress = 0;
+    vk::DeviceAddress nrcDataAddress = 0;
+    vk::Extent2D renderExtent{};
     uint32_t totalLightCount = 0;
     uint32_t directRadianceSampled = kNoneIndex;
     vk::Image resolvedColorImage = nullptr;
@@ -74,6 +76,8 @@ struct IndirectTraceInputs
     bool writeNrdDemod = false;
     bool writeDebugView = false;
     bool unbiasedAccumulation = false;
+    bool nrcActive = false;
+    bool nrcDirectCacheView = false;
 };
 
 // M4.1 Full-resolution raw uncorrelated 1-bounce (and multi-bounce reference) indirect path tracer.
@@ -108,24 +112,46 @@ public:
     {
         return combinedRadiance.sampledHeapIndex;
     }
+    [[nodiscard]] uint32_t combinedRadianceStorageHeapIndex() const noexcept
+    {
+        return combinedRadiance.storageHeapIndex;
+    }
 
     [[nodiscard]] vk::Image indirectRadianceImage() const noexcept { return *indirectRadiance.image; }
     [[nodiscard]] uint32_t indirectRadianceSampledHeapIndex() const noexcept
     {
         return indirectRadiance.sampledHeapIndex;
     }
+    [[nodiscard]] uint32_t indirectRadianceStorageHeapIndex() const noexcept
+    {
+        return indirectRadiance.storageHeapIndex;
+    }
 
     [[nodiscard]] vk::Image specHitDistImage() const noexcept { return *specHitDist.image; }
     [[nodiscard]] vk::ImageView specHitDistView() const noexcept { return *specHitDist.view; }
     [[nodiscard]] vk::Format specHitDistFormat() const noexcept { return vk::Format::eR16Sfloat; }
 
+    [[nodiscard]] vk::Image indirectDemodDiffImage() const noexcept { return *indirectDemodDiff.image; }
     [[nodiscard]] uint32_t indirectDemodDiffSampledHeapIndex() const noexcept
     {
         return indirectDemodDiff.sampledHeapIndex;
     }
+    [[nodiscard]] uint32_t indirectDemodDiffStorageHeapIndex() const noexcept
+    {
+        return indirectDemodDiff.storageHeapIndex;
+    }
+    [[nodiscard]] vk::Image indirectDemodSpecImage() const noexcept { return *indirectDemodSpec.image; }
     [[nodiscard]] uint32_t indirectDemodSpecSampledHeapIndex() const noexcept
     {
         return indirectDemodSpec.sampledHeapIndex;
+    }
+    [[nodiscard]] uint32_t indirectDemodSpecStorageHeapIndex() const noexcept
+    {
+        return indirectDemodSpec.storageHeapIndex;
+    }
+    [[nodiscard]] uint32_t indirectDiffFracSampledHeapIndex() const noexcept
+    {
+        return indirectDiffFrac.sampledHeapIndex;
     }
 
     IndirectLightingSettings settings{};
@@ -161,6 +187,7 @@ private:
     // Lazy NRD demodulated indirect targets (allocated only while NRD DemodulatedNrd is active)
     TargetImage indirectDemodDiff; // RGBA16F
     TargetImage indirectDemodSpec; // RGBA16F
+    TargetImage indirectDiffFrac; // R8G8B8A8_UNORM (diffuse fraction for NRC resolve split)
 
     bool activeThisFrame = false;
     bool writeNrdDemodThisFrame = false;

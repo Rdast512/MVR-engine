@@ -166,6 +166,15 @@ if(WIN32)
                 COMMENT "Copying DLSS runtime DLL ${_dlssDll}...")
         endif()
     endforeach()
+    foreach(_nrcDll ${ENGINE_NRC_RUNTIME_DLLS})
+        if(EXISTS "${_nrcDll}")
+            add_custom_command(TARGET engine POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${_nrcDll}"
+                    $<TARGET_FILE_DIR:engine>
+                COMMENT "Copying NRC runtime DLL ${_nrcDll}...")
+        endif()
+    endforeach()
 else()
     # On Linux copy third-party shared libs next to the executable
     set(SHARED_LIBS_TO_COPY

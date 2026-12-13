@@ -1,28 +1,32 @@
+#define ENABLE_NRC 1
+#define NRC_QUERY 1
+
 #include "types.slang"
 #include "core/binding.slang"
 #include "core/debug.slang"
 #include "core/frame.slang"
 #include "core/math.slang"
+#include "gi/nrc.slang"
 #include "material/brdf.slang"
 #include "raytracing/hit.slang"
 #include "raytracing/payload.slang"
 #include "raytracing/trace.slang"
 
-// M4.1 Full-resolution raw uncorrelated 1-bounce (and multi-bounce ground truth) indirect path tracing.
-// Reads G-buffer primary surface X1, traces GGX VNDF / cosine bounce rays via RayQuery, evaluates 1-ray NEE
-// + emissive + sky at bounce hits, and writes indirectRadiance, specHitDistance (DLSS-RR), combinedRadiance,
-// and optional exposure-normalized NRD demodulated indirect diffuse/specular.
+// M4.1/M4.2 Full-resolution raw uncorrelated 1-bounce (and multi-bounce ground truth) indirect path tracing
+// with optional NRC 0.16 query creation at bounce-1 hit X2 (or vertex 0 for DebugView::NrcCache).
 
 static const uint kPtFlagDirectActive   = 1u << 0;
 static const uint kPtFlagWriteNrdDemod  = 1u << 1;
 static const uint kPtFlagWriteDebugView = 1u << 2;
 static const uint kPtFlagSkyEnabled     = 1u << 3;
 static const uint kPtFlagFireflyClamp   = 1u << 4;
+static const uint kPtFlagNrcActive      = 1u << 5;
 
 struct PathTracePushData
 {
     uint64_t frameRoot;
     uint64_t worldLights;
+    uint64_t nrcData;
     uint totalLightCount;
     uint maxBounces;
     uint rrStartBounce;
@@ -35,17 +39,15 @@ struct PathTracePushData
 
     uint indirectDemodDiffStorage;
     uint indirectDemodSpecStorage;
+    uint indirectDiffFracStorage;
     float demodExposure;
     float maxBounceRadiance;
+    float skyIntensity;
 
     float3 sunToLight;
-    float skyIntensity;
     float3 skyZenithColor;
-    float pad0;
     float3 skyHorizonColor;
-    float pad1;
     float3 sunRadiance;
-    float pad2;
 };
 
 [[vk::push_constant]] ConstantBuffer<PathTracePushData> push;
@@ -68,42 +70,89 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
     const bool skyEnabled = (push.flags & kPtFlagSkyEnabled) != 0u && push.skyIntensity > 0.0;
     const bool writeNrd = (push.flags & kPtFlagWriteNrdDemod) != 0u;
     const bool applyClamp = (push.flags & kPtFlagFireflyClamp) != 0u && push.maxBounceRadiance > 0.0;
+    const bool nrcActive = (push.flags & kPtFlagNrcActive) != 0u && push.nrcData != 0;
 
-    // Sky pixel: evaluate primary procedural sky for combinedRadiance; zero indirect and hit distance
+    GpuNrcData nrcData = (GpuNrcData)0;
+    NrcContext nrcCtx = (NrcContext)0;
+    NrcPathState nrcState = (NrcPathState)0;
+    if (nrcActive)
+    {
+        nrcData = nrcLoadData(push.nrcData);
+        const NrcBuffers nrcBuffers = nrcMakeBuffers(nrcData);
+        nrcCtx = NrcCreateContext(nrcData.constants, nrcBuffers, pix);
+        nrcState = NrcCreatePathState(nrcData.constants, 0.5);
+    }
+
+    // Sky / unlit primary pixel
     if (!primary.valid)
     {
-        float3 combined = float3(0.0, 0.0, 0.0);
-        if (primary.unlit)
+        if (nrcActive)
         {
-            combined = (targets.emissiveSampled != kNoneIndex)
-                           ? max(tex2D(targets.emissiveSampled).Load(int3(int2(pix), 0)).rgb, float3(0.0, 0.0, 0.0))
-                           : float3(0.0, 0.0, 0.0);
-        }
-        else if (skyEnabled)
-        {
-            float3 rayOrigin;
-            float3 rayDir;
-            float tNear;
-            float tFar;
-            computePrimaryRay(camera, pix, uint2(targets.renderWidth, targets.renderHeight), rayOrigin, rayDir, tNear,
-                              tFar);
-            combined = ptEvalProceduralSky(rayDir, push.sunToLight, push.skyZenithColor, push.skyHorizonColor,
-                                           push.skyIntensity, true, push.sunRadiance);
+            NrcUpdateOnMiss(nrcState);
+            NrcWriteFinalPathInfo(nrcCtx, nrcState, float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0));
         }
 
-        rwTex2DFloat4(push.indirectRadianceStorage)[pix] = float4(0.0, 0.0, 0.0, 0.0);
-        rwTex2DFloat(push.specHitDistStorage)[pix] = 0.0;
-        rwTex2DFloat4(push.combinedRadianceStorage)[pix] = float4(combined, 0.0);
-        if (writeNrd && push.indirectDemodDiffStorage != kNoneIndex && push.indirectDemodSpecStorage != kNoneIndex)
+        if (push.indirectRadianceStorage != kNoneIndex)
         {
-            rwTex2DFloat4(push.indirectDemodDiffStorage)[pix] = float4(0.0, 0.0, 0.0, 0.0);
-            rwTex2DFloat4(push.indirectDemodSpecStorage)[pix] = float4(0.0, 0.0, 0.0, 0.0);
+            float3 combined = float3(0.0, 0.0, 0.0);
+            if (primary.unlit)
+            {
+                combined = (targets.emissiveSampled != kNoneIndex)
+                               ? max(tex2D(targets.emissiveSampled).Load(int3(int2(pix), 0)).rgb, float3(0.0, 0.0, 0.0))
+                               : float3(0.0, 0.0, 0.0);
+            }
+            else if (skyEnabled)
+            {
+                float3 rayOrigin;
+                float3 rayDir;
+                float tNear;
+                float tFar;
+                computePrimaryRay(camera, pix, uint2(targets.renderWidth, targets.renderHeight), rayOrigin, rayDir,
+                                  tNear, tFar);
+                combined = ptEvalProceduralSky(rayDir, push.sunToLight, push.skyZenithColor, push.skyHorizonColor,
+                                               push.skyIntensity, true, push.sunRadiance);
+            }
+
+            rwTex2DFloat4(push.indirectRadianceStorage)[pix] = float4(0.0, 0.0, 0.0, 0.0);
+            rwTex2DFloat(push.specHitDistStorage)[pix] = 0.0;
+            rwTex2DFloat4(push.combinedRadianceStorage)[pix] = float4(combined, 0.0);
+            if (writeNrd && push.indirectDemodDiffStorage != kNoneIndex && push.indirectDemodSpecStorage != kNoneIndex)
+            {
+                rwTex2DFloat4(push.indirectDemodDiffStorage)[pix] = float4(0.0, 0.0, 0.0, 0.0);
+                rwTex2DFloat4(push.indirectDemodSpecStorage)[pix] = float4(0.0, 0.0, 0.0, 0.0);
+                if (push.indirectDiffFracStorage != kNoneIndex)
+                {
+                    rwTex2DFloat4(push.indirectDiffFracStorage)[pix] = float4(1.0, 1.0, 1.0, 0.0);
+                }
+            }
         }
         if ((push.flags & kPtFlagWriteDebugView) != 0u && targets.resolvedColorStorage != kNoneIndex)
         {
             rwTex2DFloat4(targets.resolvedColorStorage)[pix] = float4(0.0, 0.0, 0.0, 1.0);
         }
         return;
+    }
+
+    // NRC vertex 0 at primary surface X1 (initializes primarySpreadRadius, or queries directly in DirectCacheView)
+    if (nrcActive)
+    {
+        const float primaryDist = max(length(primary.worldPos - camera.cameraPos), 1e-4);
+        const bool primaryDelta = (nrcData.constants.enableTerminationHeuristic == 0u) &&
+            (primary.roughness <= 0.046 && brdfMax3(primary.diffuseAlbedo) < 1e-3);
+        const NrcSurfaceAttributes primaryAttr =
+            nrcMakeSurfaceAttributes(primary.worldPos, primary.worldNormal, primary.viewDir, primary.diffuseAlbedo,
+                                     primary.f0, primary.roughness, primaryDelta, nrcData.constants);
+        float3 nrcTp = float3(1.0, 1.0, 1.0);
+        float3 nrcRad = float3(0.0, 0.0, 0.0);
+        const NrcProgressState primaryProgress =
+            NrcUpdateOnHit(nrcCtx, nrcState, primaryAttr, primaryDist, 0u, nrcTp, nrcRad);
+
+        if (primaryProgress != NrcProgressState::Continue)
+        {
+            // DirectCacheView (DebugView::NrcCache param == 0): query created at vertex 0, skip bounce-1 trace
+            NrcWriteFinalPathInfo(nrcCtx, nrcState, nrcTp, nrcRad);
+            return;
+        }
     }
 
     PtRng rng = ptInitRng(pix, root.frameIndex, 0x9E3779B9u);
@@ -116,6 +165,7 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
 
     float3 indirectDiff = float3(0.0, 0.0, 0.0);
     float3 indirectSpec = float3(0.0, 0.0, 0.0);
+    float3 diffFrac = float3(1.0, 1.0, 1.0);
     float bounce1HitDist = 0.0;
     float specHitDist = 0.0;
 
@@ -125,6 +175,12 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
         float3 throughputDiff = firstSample.diffuseWeight;
         float3 throughputSpec = firstSample.specularWeight;
         float3 throughput = firstSample.weight;
+
+        diffFrac = saturate(firstSample.diffuseWeight / max(firstSample.weight, float3(1e-6, 1e-6, 1e-6)));
+        if (nrcActive)
+        {
+            NrcSetBrdfPdf(nrcState, firstSample.pdf);
+        }
 
         float3 rayOrigin = primary.rayOriginOffset;
         float3 rayDir = firstSample.direction;
@@ -154,6 +210,10 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
                         specHitDist = min(camera.farZ, 10000.0);
                     }
                 }
+                if (nrcActive)
+                {
+                    NrcUpdateOnMiss(nrcState);
+                }
                 break;
             }
 
@@ -175,7 +235,7 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
             const float3 hitViewDir = -rayDir;
             const float hitRoughness = max(hitSurf.material.roughness, 0.045);
 
-            // Unlit surfaces emit only; lit surfaces evaluate 1-ray NEE + optional subsequent bounces
+            // Unlit surfaces emit only; lit surfaces evaluate 1-ray NEE + NRC query or subsequent bounces
             float3 hitRadiance = hitEmission;
             const bool hitUnlit = (hitSurf.material.flags & kMaterialFlagUnlit) != 0u;
             if (!hitUnlit)
@@ -189,9 +249,26 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
                 indirectDiff += throughputDiff * hitRadiance;
                 indirectSpec += throughputSpec * hitRadiance;
 
+                // M4.2 NRC query at bounce-1 hit X2 (includeDirectLighting = false: predicts bounces 2..inf)
+                if (nrcActive)
+                {
+                    const bool hitDelta =
+                        (hitRoughness <= 0.046 && brdfMax3(hitSurf.material.diffuseAlbedo) < 1e-3);
+                    const NrcSurfaceAttributes hitAttr = nrcMakeSurfaceAttributes(
+                        hitSurf.worldPos, hitSurf.worldNormal, hitViewDir, hitSurf.material.diffuseAlbedo,
+                        hitSurf.material.f0, hitRoughness, hitDelta, nrcData.constants);
+                    float3 nrcTp = throughput;
+                    float3 nrcRad = float3(0.0, 0.0, 0.0);
+                    const NrcProgressState progress =
+                        NrcUpdateOnHit(nrcCtx, nrcState, hitAttr, hit.hitT, bounce + 1u, nrcTp, nrcRad);
+                    if (progress != NrcProgressState::Continue)
+                    {
+                        break;
+                    }
+                }
+
                 if (bounce + 1u >= bounces)
                 {
-                    // M4.2 (NRC query) and M4.3 (SHaRC inline query) hook into this terminal hit X2
                     break;
                 }
 
@@ -204,6 +281,10 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
                 throughputDiff *= nextSample.weight;
                 throughputSpec *= nextSample.weight;
                 throughput *= nextSample.weight;
+                if (nrcActive)
+                {
+                    NrcSetBrdfPdf(nrcState, nextSample.pdf);
+                }
 
                 // Unbiased Russian roulette starting at rrStartBounce (default 2)
                 if (bounce + 1u >= push.rrStartBounce)
@@ -227,9 +308,27 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
             {
                 indirectDiff += throughputDiff * hitRadiance;
                 indirectSpec += throughputSpec * hitRadiance;
+                if (nrcActive)
+                {
+                    NrcUpdateOnMiss(nrcState);
+                }
                 break;
             }
         }
+    }
+    else if (nrcActive)
+    {
+        NrcSetDebugPathTerminationReason(nrcState, NrcDebugPathTerminationReason::BRDFAbsorption);
+    }
+
+    if (nrcActive)
+    {
+        NrcWriteFinalPathInfo(nrcCtx, nrcState, float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0));
+    }
+
+    if (push.indirectRadianceStorage == kNoneIndex)
+    {
+        return;
     }
 
     indirectDiff = all(isfinite(indirectDiff)) ? max(indirectDiff, float3(0.0, 0.0, 0.0)) : float3(0.0, 0.0, 0.0);
@@ -268,6 +367,10 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
         const float specHit = (specHitDist > 0.0) ? specHitDist : diffHit;
         rwTex2DFloat4(push.indirectDemodDiffStorage)[pix] = float4((indirectDiff / diffFactor) * expScale, diffHit);
         rwTex2DFloat4(push.indirectDemodSpecStorage)[pix] = float4((indirectSpec / specFactor) * expScale, specHit);
+        if (push.indirectDiffFracStorage != kNoneIndex)
+        {
+            rwTex2DFloat4(push.indirectDiffFracStorage)[pix] = float4(diffFrac, 0.0);
+        }
     }
 
     if ((push.flags & kPtFlagWriteDebugView) != 0u && targets.resolvedColorStorage != kNoneIndex)

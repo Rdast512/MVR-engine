@@ -774,6 +774,8 @@ void Device::createLogicalDevice()
     }
     if (capabilities.hasBinaryImport) {
         enabledExtensions.push_back(vk::NVXBinaryImportExtensionName);
+        // NRC 0.16 queries KHR-suffixed BDA entry points (vkGetBufferDeviceAddressKHR) even on Vulkan 1.4
+        enabledExtensions.push_back(vk::KHRBufferDeviceAddressExtensionName);
     }
     if (capabilities.hasImageViewHandle) {
         enabledExtensions.push_back(vk::NVXImageViewHandleExtensionName);

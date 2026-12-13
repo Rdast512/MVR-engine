@@ -66,6 +66,7 @@ namespace
             ctx.renderer.postProcessSettings().autoExposure = false;
             ctx.renderer.postProcessSettings().manualEv = 0.0f;
             ctx.renderer.postProcessSettings().tonemap = TonemapOperator::AgX;
+            ctx.renderer.nrcSettings().mode = RadianceCacheMode::Off;
 
             DirectLightingSettings& ds = ctx.renderer.directLightingSettings();
             ds.fallbackSun.autoWhenNoSceneLights = true;

@@ -317,8 +317,9 @@ int Engine::run()
                 renderer->cullingSettings(), renderer->cullingStats(), renderer->asyncComputeSettings(),
                 renderer->asyncComputeStatus(), renderer->ptlasStats(), renderer->directLightingSettings(),
                 renderer->directLightingStats(), renderer->indirectLightingSettings(),
-                renderer->indirectLightingStats(), renderer->denoiserSettings(), renderer->nrdSettings(),
-                renderer->denoiserStatus(), renderer->postProcessSettings(), renderer->postProcessStats());
+                renderer->indirectLightingStats(), renderer->nrcSettings(), renderer->nrcStats(),
+                renderer->denoiserSettings(), renderer->nrdSettings(), renderer->denoiserStatus(),
+                renderer->postProcessSettings(), renderer->postProcessStats());
             if (action.unload) {
                 unloadModel(*action.unload);
             }

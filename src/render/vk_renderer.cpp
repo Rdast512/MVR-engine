@@ -65,9 +65,9 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
     hizPyramid(device, allocator, descriptorManager), gpuCulling(device, allocator, descriptorManager),
     gbuffer(device, allocator, descriptorManager), ptlas(device, allocator),
     rtxdi(device, allocator, descriptorManager), indirectPt(device, allocator, descriptorManager),
-    dlssRR(device, allocator, descriptorManager), nrd(device, allocator, descriptorManager),
-    postProcessor(device, allocator, descriptorManager), tracyContext(tracyContext),
-    tracyComputeContext(tracyComputeContext), imguiEnabled(imguiEnabled)
+    nrc(device, allocator, descriptorManager), dlssRR(device, allocator, descriptorManager),
+    nrd(device, allocator, descriptorManager), postProcessor(device, allocator, descriptorManager),
+    tracyContext(tracyContext), tracyComputeContext(tracyComputeContext), imguiEnabled(imguiEnabled)
 {
     dgc.init();
     hizPyramid.init(shaderObjects);
@@ -76,6 +76,8 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
     ptlas.init(shaderObjects);
     rtxdi.init(shaderObjects);
     indirectPt.init(shaderObjects);
+    const bool nrcOk = nrc.init(shaderObjects);
+    nrc.settings.mode = nrcOk ? RadianceCacheMode::Nrc : RadianceCacheMode::Off;
     nrd.init(shaderObjects);
     postProcessor.init(shaderObjects, frameSync.commandBuffers[0]);
     rtDebugShader = shaderObjects.createComputeShader("rt_debug.spv", "rtDebugMain", "RtDebug");
@@ -183,6 +185,18 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
             std::clamp(static_cast<uint32_t>(std::strtoul(envBounces, nullptr, 10)), 1u, 8u);
     }
 
+    if (const char* envCache = std::getenv("ENGINE_RADIANCE_CACHE"); envCache != nullptr && *envCache != '\0') {
+        const std::string_view v(envCache);
+        if (v == "off" || v == "0" || v == "none") {
+            nrc.settings.mode = RadianceCacheMode::Off;
+        } else if (v == "nrc" || v == "1" || v == "on") {
+            nrc.settings.mode = nrc.isAvailable() ? RadianceCacheMode::Nrc : RadianceCacheMode::Off;
+        }
+        logInfo(std::format("Initial radiance cache from ENGINE_RADIANCE_CACHE='{}': {}", v,
+                            radianceCacheModeName(nrc.settings.mode)),
+                "Renderer");
+    }
+
     if (const char* envAsync = std::getenv("ENGINE_ASYNC_COMPUTE"); envAsync != nullptr && *envAsync != '\0') {
         const std::string_view value(envAsync);
         if (value == "0" || value == "false" || value == "off") {
@@ -227,12 +241,16 @@ uint32_t Renderer::availableDebugFeatures() const noexcept
     if (*rtDebugShader != nullptr && device.capabilities.partitionedAccelerationStructure.maxPartitionCount > 0u) {
         features |= DebugViewFeature::RayTracing;
     }
+    if (nrc.isAvailable() && nrc.settings.mode == RadianceCacheMode::Nrc) {
+        features |= DebugViewFeature::Nrc;
+    }
     return features;
 }
 
 Renderer::~Renderer()
 {
     destroyAccumResources();
+    nrc.shutdown();
     nrd.release();
     dlssRR.releaseFeature();
     indirectPt.release();
@@ -321,7 +339,44 @@ uint64_t Renderer::computeLightingStateHash() const noexcept
     hashCombine(h, std::bit_cast<uint32_t>(ind.sky.horizonColor.r));
     hashCombine(h, std::bit_cast<uint32_t>(ind.sky.horizonColor.g));
     hashCombine(h, std::bit_cast<uint32_t>(ind.sky.horizonColor.b));
+    hashCombine(h, static_cast<uint64_t>(nrc.settings.mode));
+    hashCombine(h, static_cast<uint64_t>(nrc.settings.trainCache));
+    hashCombine(h, static_cast<uint64_t>(nrc.settings.trainingIterations));
+    hashCombine(h, std::bit_cast<uint32_t>(nrc.settings.terminationHeuristicThreshold));
     return h;
+}
+
+void Renderer::computeSceneBounds(glm::vec3& outMin, glm::vec3& outMax) const noexcept
+{
+    const ObjectStorage& storage = scene.objectStorage;
+    bool hasAny = false;
+    glm::vec3 bMin(1e30f);
+    glm::vec3 bMax(-1e30f);
+    for (EntityId id = 0; id < storage.size(); ++id) {
+        if ((storage.flags[id] & EntityFlag::Active) == 0u) {
+            continue;
+        }
+        const glm::vec4 localSphere = storage.localBounds[id];
+        if (localSphere.w <= 0.0f) {
+            continue;
+        }
+        const glm::vec4 worldSphere = transformBoundingSphere(computeModelMatrix(storage.transforms[id]), localSphere);
+        const glm::vec3 c(worldSphere.x, worldSphere.y, worldSphere.z);
+        const glm::vec3 r(worldSphere.w);
+        bMin = glm::min(bMin, c - r);
+        bMax = glm::max(bMax, c + r);
+        hasAny = true;
+    }
+    if (!hasAny) {
+        outMin = glm::vec3(-50.0f);
+        outMax = glm::vec3(50.0f);
+        return;
+    }
+    // Pad by 5% + 1 m so all hits lie strictly inside (0,1)^3 and sentinel (0,0,0) stays in the outer margin
+    const glm::vec3 extent = glm::max(bMax - bMin, glm::vec3(1.0f));
+    const glm::vec3 pad = extent * 0.05f + glm::vec3(1.0f);
+    outMin = bMin - pad;
+    outMax = bMax + pad;
 }
 
 void Renderer::destroyAttachment(AttachmentImage& target)
@@ -787,7 +842,8 @@ void Renderer::drawFrame()
 
     gpuCulling.beginFrame(currentFrame, camera, frameData, hizPyramid, renderExtent);
     ptlas.beginFrame(currentFrame, frameData, scene, assetBuffers);
-    const bool needWorldLights = (indirectPt.settings.mode != IndirectLightingMode::Off);
+    const bool nrcRequested = nrc.isAvailable() && (nrc.settings.mode == RadianceCacheMode::Nrc);
+    const bool needWorldLights = (indirectPt.settings.mode != IndirectLightingMode::Off) || nrcRequested;
     rtxdi.beginFrame(currentFrame, frameNumber, renderExtent, scene.lightStore, frameData.sceneVersion(),
                      debugView.view, needWorldLights);
     const bool needNrdDemod =
@@ -797,7 +853,21 @@ void Renderer::drawFrame()
     const bool isRtDebugView = (debugView.view == DebugView::RtClusters || debugView.view == DebugView::RtHitDistance);
     directRunsThisFrame = rtxdi.isActiveThisFrame() && !isRtDebugView && gbuffer.isValid();
     indirectRunsThisFrame = indirectPt.isActiveThisFrame() && !isRtDebugView && gbuffer.isValid();
-    const bool lightingRuns = directRunsThisFrame || indirectRunsThisFrame;
+    const bool unbiasedAccum =
+        (activeDenoiserMode == DenoiserMode::OffAccumulation) && (indirectPt.settings.maxBounces > 1u);
+
+    glm::vec3 sceneMin{};
+    glm::vec3 sceneMax{};
+    if (nrcRequested) {
+        computeSceneBounds(sceneMin, sceneMax);
+    }
+    nrc.beginFrame(currentFrame, renderExtent, sceneMin, sceneMax, debugView.view, debugView.param,
+                   indirectRunsThisFrame, unbiasedAccum);
+
+    runNrcThisFrame = nrc.isActiveThisFrame() && !isRtDebugView && gbuffer.isValid();
+    nrcDirectCacheOnlyThisFrame = runNrcThisFrame && nrc.isDirectCacheViewThisFrame();
+
+    const bool lightingRuns = !nrcDirectCacheOnlyThisFrame && (directRunsThisFrame || indirectRunsThisFrame);
     runDlssThisFrame = lightingRuns && (activeDenoiserMode == DenoiserMode::DlssRR) && dlssRR.isReady();
     runNrdThisFrame = lightingRuns && isNrdDenoiserMode(activeDenoiserMode) && nrd.isReady();
     runAccumThisFrame =
@@ -845,6 +915,9 @@ void Renderer::drawFrame()
     deviceRef.resetFences(fence);
 
     auto& renderSemaphore = *frameSync.renderFinishedSemaphore[imageIndex];
+    auto& nrcBeginCmd = frameSync.nrcBeginCommandBuffers[currentFrame];
+    auto& nrcTrainCmd = frameSync.nrcTrainCommandBuffers[currentFrame];
+    auto& nrcPostCmd = frameSync.nrcPostCommandBuffers[currentFrame];
     auto& dlssCmd = frameSync.dlssCommandBuffers[currentFrame];
     auto& compositeCmd = frameSync.compositeCommandBuffers[currentFrame];
 
@@ -909,12 +982,36 @@ void Renderer::drawFrame()
             recordPreRtPasses(preCmd);
             preCmd.end();
 
-            postCmd.begin({});
-            recordPostRtLightingAndDenoise(postCmd);
-            if (!runDlssThisFrame) {
-                recordCompositeAndPresent(postCmd, imageIndex);
+            if (runNrcThisFrame) {
+                nrcBeginCmd.reset();
+                nrcBeginCmd.begin({});
+                nrc.recordBeginFrame(nrcBeginCmd, currentFrame, tracyContext);
+                nrcBeginCmd.end();
+
+                postCmd.begin({});
+                recordPostRtPreNrcTrain(postCmd);
+                postCmd.end();
+
+                nrcTrainCmd.reset();
+                nrcTrainCmd.begin({});
+                nrc.recordQueryAndTrain(nrcTrainCmd, tracyContext);
+                nrcTrainCmd.end();
+
+                nrcPostCmd.reset();
+                nrcPostCmd.begin({});
+                recordPostNrcResolveAndDenoise(nrcPostCmd);
+                if (!runDlssThisFrame) {
+                    recordCompositeAndPresent(nrcPostCmd, imageIndex);
+                }
+                nrcPostCmd.end();
+            } else {
+                postCmd.begin({});
+                recordPostRtLightingAndDenoise(postCmd);
+                if (!runDlssThisFrame) {
+                    recordCompositeAndPresent(postCmd, imageIndex);
+                }
+                postCmd.end();
             }
-            postCmd.end();
 
             if (runDlssThisFrame) {
                 recordIsolatedDlss();
@@ -950,9 +1047,16 @@ void Renderer::drawFrame()
 
         // Pre-RT runs with zero waits to overlap async compute and swapchain acquire; Post-RT joins both
         const vk::CommandBufferSubmitInfo preCmdInfo{.commandBuffer = *preCmd};
-        std::array<vk::CommandBufferSubmitInfo, 3> postCmdInfos{};
+        std::array<vk::CommandBufferSubmitInfo, 6> postCmdInfos{};
         uint32_t postCmdCount = 0u;
-        postCmdInfos[postCmdCount++] = {.commandBuffer = *postCmd};
+        if (runNrcThisFrame) {
+            postCmdInfos[postCmdCount++] = {.commandBuffer = *nrcBeginCmd};
+            postCmdInfos[postCmdCount++] = {.commandBuffer = *postCmd};
+            postCmdInfos[postCmdCount++] = {.commandBuffer = *nrcTrainCmd};
+            postCmdInfos[postCmdCount++] = {.commandBuffer = *nrcPostCmd};
+        } else {
+            postCmdInfos[postCmdCount++] = {.commandBuffer = *postCmd};
+        }
         if (runDlssThisFrame) {
             postCmdInfos[postCmdCount++] = {.commandBuffer = *dlssCmd};
             postCmdInfos[postCmdCount++] = {.commandBuffer = *compositeCmd};
@@ -1002,17 +1106,45 @@ void Renderer::drawFrame()
             graphicsQueue.submit2(gfxSubmits, fence);
         }
     } else {
+        auto& postCmd = frameSync.postRtCommandBuffers[currentFrame];
         preCmd.reset();
         {
             ZoneScopedN("RecordCommandBuffer");
             preCmd.begin({});
             recordPreRtPasses(preCmd);
             recordAsyncComputePasses(preCmd, false);
-            recordPostRtLightingAndDenoise(preCmd);
-            if (!runDlssThisFrame) {
-                recordCompositeAndPresent(preCmd, imageIndex);
+            if (!runNrcThisFrame) {
+                recordPostRtLightingAndDenoise(preCmd);
+                if (!runDlssThisFrame) {
+                    recordCompositeAndPresent(preCmd, imageIndex);
+                }
             }
             preCmd.end();
+
+            if (runNrcThisFrame) {
+                nrcBeginCmd.reset();
+                nrcBeginCmd.begin({});
+                nrc.recordBeginFrame(nrcBeginCmd, currentFrame, tracyContext);
+                nrcBeginCmd.end();
+
+                postCmd.reset();
+                postCmd.begin({});
+                recordPostRtPreNrcTrain(postCmd);
+                postCmd.end();
+
+                nrcTrainCmd.reset();
+                nrcTrainCmd.begin({});
+                nrc.recordQueryAndTrain(nrcTrainCmd, tracyContext);
+                nrcTrainCmd.end();
+
+                nrcPostCmd.reset();
+                nrcPostCmd.begin({});
+                recordPostNrcResolveAndDenoise(nrcPostCmd);
+                if (!runDlssThisFrame) {
+                    recordCompositeAndPresent(nrcPostCmd, imageIndex);
+                }
+                nrcPostCmd.end();
+            }
 
             if (runDlssThisFrame) {
                 recordIsolatedDlss();
@@ -1024,9 +1156,15 @@ void Renderer::drawFrame()
             .semaphore = presentSemaphore,
             .stageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
         };
-        std::array<vk::CommandBufferSubmitInfo, 3> cmdInfos{};
+        std::array<vk::CommandBufferSubmitInfo, 7> cmdInfos{};
         uint32_t cmdCount = 0u;
         cmdInfos[cmdCount++] = {.commandBuffer = *preCmd};
+        if (runNrcThisFrame) {
+            cmdInfos[cmdCount++] = {.commandBuffer = *nrcBeginCmd};
+            cmdInfos[cmdCount++] = {.commandBuffer = *postCmd};
+            cmdInfos[cmdCount++] = {.commandBuffer = *nrcTrainCmd};
+            cmdInfos[cmdCount++] = {.commandBuffer = *nrcPostCmd};
+        }
         if (runDlssThisFrame) {
             cmdInfos[cmdCount++] = {.commandBuffer = *dlssCmd};
             cmdInfos[cmdCount++] = {.commandBuffer = *compositeCmd};
@@ -1047,6 +1185,13 @@ void Renderer::drawFrame()
         {
             ZoneScopedN("QueueSubmit");
             graphicsQueue.submit2(submitInfo, fence);
+        }
+    }
+
+    if (runNrcThisFrame) {
+        nrc.endFrame(*device.graphicsQueue);
+        if (nrc.hostWaitFallbackEnabled()) {
+            device.graphicsQueue.waitIdle();
         }
     }
     wasAsyncActive = asyncActiveThisFrame;
@@ -1416,6 +1561,8 @@ void Renderer::recordPostRtLightingAndDenoise(const vk::raii::CommandBuffer& cmd
             const IndirectTraceInputs ptInputs{
                 .frameRootAddress = frameData.frameRootAddress(currentFrame),
                 .worldLightsAddress = rtxdi.worldLightsAddress(frameNumber),
+                .nrcDataAddress = 0u,
+                .renderExtent = renderExtent,
                 .totalLightCount = rtxdi.totalLightCount(),
                 .directRadianceSampled = directRunsThisFrame ? rtxdi.directRadianceSampledHeapIndex() : kNoneIndex,
                 .resolvedColorImage = gbuffer.resolvedColorImage(),
@@ -1426,6 +1573,8 @@ void Renderer::recordPostRtLightingAndDenoise(const vk::raii::CommandBuffer& cmd
                 .writeNrdDemod = runNrdThisFrame && (activeDenoiserMode != DenoiserMode::NrdReference),
                 .writeDebugView = (debugView.view == DebugView::RtIndirect),
                 .unbiasedAccumulation = runAccumThisFrame,
+                .nrcActive = false,
+                .nrcDirectCacheView = false,
             };
             indirectPt.recordTrace(cmd, ptInputs, tracyContext);
         }
@@ -1466,6 +1615,128 @@ void Renderer::recordPostRtLightingAndDenoise(const vk::raii::CommandBuffer& cmd
         } else if (runAccumThisFrame) {
             recordAccumulate(cmd);
         }
+    }
+}
+
+void Renderer::recordPostRtPreNrcTrain(const vk::raii::CommandBuffer& cmd)
+{
+    ZoneScoped;
+    // Rebind engine descriptor heaps immediately after isolated NRC BeginFrame cmdbuf
+    cmd.bindResourceHeapEXT(descriptorManager.resourceHeapInfo);
+    cmd.bindSamplerHeapEXT(descriptorManager.samplerHeapInfo);
+
+    if (directRunsThisFrame && !nrcDirectCacheOnlyThisFrame) {
+        rtxdi.recordDirectLighting(cmd, currentFrame, frameNumber, frameData.frameRootAddress(currentFrame),
+                                   gbuffer.resolvedColorImage(), tracyContext);
+    }
+
+    if (indirectRunsThisFrame || nrcDirectCacheOnlyThisFrame) {
+        const IndirectTraceInputs ptInputs{
+            .frameRootAddress = frameData.frameRootAddress(currentFrame),
+            .worldLightsAddress = rtxdi.worldLightsAddress(frameNumber),
+            .nrcDataAddress = nrc.nrcDataAddress(currentFrame),
+            .renderExtent = renderExtent,
+            .totalLightCount = rtxdi.totalLightCount(),
+            .directRadianceSampled = directRunsThisFrame ? rtxdi.directRadianceSampledHeapIndex() : kNoneIndex,
+            .resolvedColorImage = gbuffer.resolvedColorImage(),
+            .sunToLight = rtxdi.activeSunToLightDir(),
+            .sunRadiance = rtxdi.activeSunRadiance(),
+            .demodExposure = rtxdi.settings.demodExposure,
+            .directActive = directRunsThisFrame && !nrcDirectCacheOnlyThisFrame,
+            .writeNrdDemod = runNrdThisFrame && (activeDenoiserMode != DenoiserMode::NrdReference),
+            .writeDebugView = (debugView.view == DebugView::RtIndirect),
+            .unbiasedAccumulation = runAccumThisFrame,
+            .nrcActive = true,
+            .nrcDirectCacheView = nrcDirectCacheOnlyThisFrame,
+        };
+        indirectPt.recordTrace(cmd, ptInputs, tracyContext);
+    }
+
+    const NrcUpdateInputs updateInputs{
+        .frameRootAddress = frameData.frameRootAddress(currentFrame),
+        .worldLightsAddress = rtxdi.worldLightsAddress(frameNumber),
+        .totalLightCount = rtxdi.totalLightCount(),
+        .sunToLight = rtxdi.activeSunToLightDir(),
+        .sunRadiance = rtxdi.activeSunRadiance(),
+        .skyZenithColor = indirectPt.settings.sky.zenithColor,
+        .skyHorizonColor = indirectPt.settings.sky.horizonColor,
+        .skyIntensity = indirectPt.settings.sky.intensity,
+        .maxBounceRadiance = indirectPt.settings.maxBounceRadiance,
+        .skyEnabled = indirectPt.settings.sky.enabled,
+        .enableFireflyClamp = indirectPt.settings.enableFireflyClamp,
+    };
+    nrc.recordUpdate(cmd, currentFrame, updateInputs, tracyContext);
+}
+
+void Renderer::recordPostNrcResolveAndDenoise(const vk::raii::CommandBuffer& cmd)
+{
+    ZoneScoped;
+    const bool writeNrdDemod = runNrdThisFrame && (activeDenoiserMode != DenoiserMode::NrdReference);
+    const NrcResolveInputs resolveInputs{
+        .frameRootAddress = frameData.frameRootAddress(currentFrame),
+        .renderExtent = renderExtent,
+        .indirectRadianceImage = indirectRunsThisFrame ? indirectPt.indirectRadianceImage() : vk::Image{},
+        .indirectRadianceStorage = indirectRunsThisFrame ? indirectPt.indirectRadianceStorageHeapIndex() : kNoneIndex,
+        .combinedRadianceImage = indirectRunsThisFrame ? indirectPt.combinedRadianceImage() : vk::Image{},
+        .combinedRadianceStorage = indirectRunsThisFrame ? indirectPt.combinedRadianceStorageHeapIndex() : kNoneIndex,
+        .indirectDemodDiffImage =
+            (indirectRunsThisFrame && writeNrdDemod) ? indirectPt.indirectDemodDiffImage() : vk::Image{},
+        .indirectDemodDiffStorage =
+            (indirectRunsThisFrame && writeNrdDemod) ? indirectPt.indirectDemodDiffStorageHeapIndex() : kNoneIndex,
+        .indirectDemodSpecImage =
+            (indirectRunsThisFrame && writeNrdDemod) ? indirectPt.indirectDemodSpecImage() : vk::Image{},
+        .indirectDemodSpecStorage =
+            (indirectRunsThisFrame && writeNrdDemod) ? indirectPt.indirectDemodSpecStorageHeapIndex() : kNoneIndex,
+        .indirectDiffFracSampled =
+            (indirectRunsThisFrame && writeNrdDemod) ? indirectPt.indirectDiffFracSampledHeapIndex() : kNoneIndex,
+        .resolvedColorImage = gbuffer.resolvedColorImage(),
+        .demodExposure = rtxdi.settings.demodExposure,
+        .maxBounceRadiance = indirectPt.settings.maxBounceRadiance,
+        .writeNrdDemod = writeNrdDemod,
+        .writeDebugView = (debugView.view == DebugView::NrcCache || debugView.view == DebugView::RtIndirect),
+        .directCacheView = nrcDirectCacheOnlyThisFrame,
+        .enableFireflyClamp = indirectPt.settings.enableFireflyClamp,
+    };
+    nrc.recordResolve(cmd, currentFrame, resolveInputs, tracyContext);
+
+    if (nrcDirectCacheOnlyThisFrame) {
+        return;
+    }
+
+    if (runNrdThisFrame) {
+        const GBuffer::GuideView normG = gbuffer.normalRoughness(frameNumber);
+        const GBuffer::GuideView motG = gbuffer.motion(frameNumber);
+        const bool hasConf = directRunsThisFrame && rtxdi.hasConfidenceInputsThisFrame();
+        const NrdEvalInputs nrdInputs{
+            .frameRootAddress = frameData.frameRootAddress(currentFrame),
+            .rawDiffHitDistSampled = directRunsThisFrame ? rtxdi.diffuseHitDistSampledHeapIndex() : kNoneIndex,
+            .rawSpecHitDistSampled = directRunsThisFrame ? rtxdi.specularHitDistSampledHeapIndex() : kNoneIndex,
+            .indirectDiffHitDistSampled =
+                indirectRunsThisFrame ? indirectPt.indirectDemodDiffSampledHeapIndex() : kNoneIndex,
+            .indirectSpecHitDistSampled =
+                indirectRunsThisFrame ? indirectPt.indirectDemodSpecSampledHeapIndex() : kNoneIndex,
+            .noisyColorSampled = activeNoisySampledIdx,
+            .normalRoughnessImage = normG.image,
+            .normalRoughnessView = normG.view,
+            .motionImage = motG.image,
+            .motionView = motG.view,
+            .currLuminanceSampled = hasConf ? rtxdi.luminanceSampledHeapIndex(frameNumber) : kNoneIndex,
+            .prevLuminanceSampled = hasConf ? rtxdi.prevLuminanceSampledHeapIndex(frameNumber) : kNoneIndex,
+            .temporalSamplePosSampled = hasConf ? rtxdi.temporalSamplePosSampledHeapIndex() : kNoneIndex,
+            .view = camera.cameraData.view,
+            .prevView = camera.framePrevView,
+            .proj = camera.cameraData.proj,
+            .prevProj = camera.framePrevProj,
+            .jitter = camera.cameraData.jitterOffset,
+            .prevJitter = camera.cameraData.prevJitterOffset,
+            .demodExposure = rtxdi.settings.demodExposure,
+            .frameNumber = frameNumber,
+            .historyValid = hasConf && rtxdi.hasConfidenceHistoryThisFrame(),
+            .reset = denoiserResetNextFrame,
+        };
+        nrd.recordDenoise(cmd, currentFrame, nrdInputs, tracyContext);
+    } else if (runAccumThisFrame) {
+        recordAccumulate(cmd);
     }
 }
 

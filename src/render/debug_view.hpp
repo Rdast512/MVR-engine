@@ -219,8 +219,9 @@ inline constexpr std::array<DebugViewSpec, std::to_underlying(DebugView::Count)>
     {DebugView::SharcCache, "SHaRC cache", "Spatial hash radiance cache lookup", DebugViewCategory::Gi,
      DebugViewPass::Gi, DebugViewFeature::Sharc, DebugViewControl::Scale | DebugViewControl::Param, 1.0f, "Cascade", 4,
      false},
-    {DebugView::NrcCache, "NRC cache", "Neural radiance cache query output", DebugViewCategory::Gi, DebugViewPass::Gi,
-     DebugViewFeature::Nrc, DebugViewControl::Scale, 1.0f, nullptr, 0, false},
+    {DebugView::NrcCache, "NRC cache", "Neural radiance cache (0=Direct Cache @ X1, 1=Bounce-1 Query Delta)",
+     DebugViewCategory::Gi, DebugViewPass::Gi, DebugViewFeature::Nrc,
+     DebugViewControl::Scale | DebugViewControl::Channels | DebugViewControl::Param, 1.0f, "Mode", 1, true},
 
     // Upscaling / DLSS-RR
     {DebugView::DlssInput, "DLSS-RR input", "Noisy render-resolution color fed to DLSS-RR",

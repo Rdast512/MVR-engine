@@ -61,8 +61,9 @@ public:
               const AsyncComputeStatus& asyncStatus, const PtlasStats& ptlasStats,
               DirectLightingSettings& directSettings, const DirectLightingStats& directStats,
               IndirectLightingSettings& indirectSettings, const IndirectLightingStats& indirectStats,
-              DenoiserSettings& denoiserSettings, NrdSettings& nrdSettings, const DenoiserStatus& denoiserStatus,
-              PostProcessSettings& postSettings, const PostProcessStats& postStats);
+              NrcSettings& nrcSettings, const NrcStats& nrcStats, DenoiserSettings& denoiserSettings,
+              NrdSettings& nrdSettings, const DenoiserStatus& denoiserStatus, PostProcessSettings& postSettings,
+              const PostProcessStats& postStats);
     void setLoadStatus(std::string message, bool isError);
     void scanFolder();
 
@@ -80,6 +81,7 @@ private:
     void drawDirectLightingPanel(DirectLightingSettings& directSettings, const DirectLightingStats& directStats) const;
     void drawIndirectLightingPanel(IndirectLightingSettings& indirectSettings,
                                    const IndirectLightingStats& indirectStats) const;
+    void drawRadianceCachePanel(NrcSettings& nrcSettings, const NrcStats& nrcStats) const;
     void drawDenoiserPanel(DenoiserSettings& denoiserSettings, NrdSettings& nrdSettings,
                            const DenoiserStatus& denoiserStatus) const;
     void drawPostProcessPanel(PostProcessSettings& postSettings, const PostProcessStats& postStats) const;

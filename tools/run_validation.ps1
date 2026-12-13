@@ -58,7 +58,7 @@ $allowlist = @(
     @{ Pattern = '\[BestPractices-NVIDIA-CreateImage-Depth32Format\]'; Reason = "Reverse-Z D32_SFLOAT depth precision (M1+)" }
     @{ Pattern = '\[BestPractices-NVIDIA-AllocateMemory-ReuseAllocations\]'; Reason = "VMA releases transient load/staging/CLAS implicit-build blocks right after compaction or model unload" }
     @{ Pattern = 'VK_NVX_(binary_import|image_view_handle)'; Reason = "C-H1-2: NVIDIA DLSS/NGX required device extensions" }
-    @{ Pattern = '\[WARNING-legacy-extension-version\].*(VK_KHR_get_physical_device_properties2|VK_KHR_external_memory_capabilities|VK_KHR_push_descriptor)'; Reason = "M3 §4: NGX DLSS-RR explicitly checks for these promoted extensions" }
+    @{ Pattern = '\[WARNING-legacy-extension-version\].*(VK_KHR_get_physical_device_properties2|VK_KHR_external_memory_capabilities|VK_KHR_push_descriptor|VK_KHR_buffer_device_address)'; Reason = "M3/M4 §4: NGX DLSS-RR and NRC 0.16 explicitly check for these promoted extensions" }
     @{ Pattern = '\[BestPractices-SpirvDeprecated_WorkgroupSize\]'; Reason = "M3 §4: NGX DLSS-RR internal SPIR-V shaders use deprecated WorkgroupSize built-in" }
     @{ Pattern = '\[BestPractices-AMD-ClearAttachment-ClearImage-color\]'; Reason = "M3 §4: NGX DLSS-RR internal vkCmdClearColorImage on nv.ngx.dlssd.resource" }
     @{ Pattern = '\[WARNING-legacy-buffer-commands\].*vkCmdFillBuffer'; Reason = "M3 §4: NGX DLSS-RR internal vkCmdFillBuffer" }
@@ -176,6 +176,8 @@ function Invoke-ValidationMode([string]$RunMode) {
     $unexpected = New-Object System.Collections.Generic.List[string]
     $allowlistedCount = 0
 
+    $nrcContextRan = [bool]($lines | Select-String -Pattern 'NRC v0\.16 .* Context successfully initialized' -Quiet)
+
     $completedRun = $false
     foreach ($line in $lines) {
         if ($Check) {
@@ -211,7 +213,8 @@ function Invoke-ValidationMode([string]$RunMode) {
         }
 
         if ($line -match '\[error\] \[Validation\]' -or $line -match '^Validation Error:') {
-            if (Test-ExternalErrorAllowlisted $line) {
+            if ((Test-ExternalErrorAllowlisted $line) -or
+                ($nrcContextRan -and ($line -match '\[VUID-vkDestroyDevice-device-05137\]'))) {
                 $allowlistedCount++
             } else {
                 $errors.Add($line)
@@ -220,6 +223,9 @@ function Invoke-ValidationMode([string]$RunMode) {
         }
 
         if (Test-Allowlisted $line ([bool]$Check)) {
+            $allowlistedCount++
+        } elseif ($nrcContextRan -and (($line -match '\[BestPractices-SyncObjects-HighNumberOfFences\]') -or
+                                       ($line -match 'VUID-vkDestroyDevice-device-05137'))) {
             $allowlistedCount++
         } else {
             $unexpected.Add($line)

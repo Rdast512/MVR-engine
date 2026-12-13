@@ -1,4 +1,5 @@
 #pragma once
+#include "../gi/vk_nrc.hpp"
 #include "../lighting/vk_indirect_pt.hpp"
 #include "../lighting/vk_rtxdi.hpp"
 #include "../post/vk_dlss_rr.hpp"
@@ -131,6 +132,9 @@ public:
     [[nodiscard]] IndirectLightingSettings& indirectLightingSettings() noexcept { return indirectPt.settings; }
     [[nodiscard]] const IndirectLightingStats& indirectLightingStats() const noexcept { return indirectPt.stats(); }
     [[nodiscard]] const IndirectPathTracer& getIndirectPathTracer() const noexcept { return indirectPt; }
+    [[nodiscard]] NrcSettings& nrcSettings() noexcept { return nrc.settings; }
+    [[nodiscard]] const NrcStats& nrcStats() const noexcept { return nrc.stats(); }
+    [[nodiscard]] const NrcRadianceCache& getNrc() const noexcept { return nrc; }
     [[nodiscard]] DenoiserSettings& denoiserSettings() noexcept { return denoiseSettings; }
     [[nodiscard]] NrdSettings& nrdSettings() noexcept { return nrd.settings; }
     [[nodiscard]] DenoiserStatus denoiserStatus() const noexcept;
@@ -176,7 +180,10 @@ private:
     void recordPreRtPasses(const vk::raii::CommandBuffer& cmd);
     void recordAsyncComputePasses(const vk::raii::CommandBuffer& cmd, bool onAsyncQueue);
     void recordPostRtLightingAndDenoise(const vk::raii::CommandBuffer& cmd);
+    void recordPostRtPreNrcTrain(const vk::raii::CommandBuffer& cmd);
+    void recordPostNrcResolveAndDenoise(const vk::raii::CommandBuffer& cmd);
     void recordCompositeAndPresent(vk::raii::CommandBuffer& cmd, uint32_t imageIndex);
+    void computeSceneBounds(glm::vec3& outMin, glm::vec3& outMax) const noexcept;
     void createVisResources();
     void createDepthResources();
     void createAttachment(AttachmentImage& target, const AttachmentDesc& desc);
@@ -202,6 +209,7 @@ private:
     PtlasScene ptlas;
     RtxdiDirectLighting rtxdi;
     IndirectPathTracer indirectPt;
+    NrcRadianceCache nrc;
     DlssRayReconstruction dlssRR;
     NrdDenoiser nrd;
     PostProcessor postProcessor;
@@ -230,6 +238,8 @@ private:
     bool runAccumThisFrame = false;
     bool directRunsThisFrame = false;
     bool indirectRunsThisFrame = false;
+    bool runNrcThisFrame = false;
+    bool nrcDirectCacheOnlyThisFrame = false;
     bool jitterActiveThisFrame = false;
     uint32_t activeDenoisedSampledIdx = kNoneIndex;
     uint32_t activeNoisySampledIdx = kNoneIndex;

@@ -362,7 +362,8 @@ EngineUi::PendingAction EngineUi::drawFrame(
     [[maybe_unused]] const AsyncComputeStatus& asyncStatus, [[maybe_unused]] const PtlasStats& ptlasStats,
     [[maybe_unused]] DirectLightingSettings& directSettings, [[maybe_unused]] const DirectLightingStats& directStats,
     [[maybe_unused]] IndirectLightingSettings& indirectSettings,
-    [[maybe_unused]] const IndirectLightingStats& indirectStats, [[maybe_unused]] DenoiserSettings& denoiserSettings,
+    [[maybe_unused]] const IndirectLightingStats& indirectStats, [[maybe_unused]] NrcSettings& nrcSettings,
+    [[maybe_unused]] const NrcStats& nrcStats, [[maybe_unused]] DenoiserSettings& denoiserSettings,
     [[maybe_unused]] NrdSettings& nrdSettings, [[maybe_unused]] const DenoiserStatus& denoiserStatus,
     [[maybe_unused]] PostProcessSettings& postSettings, [[maybe_unused]] const PostProcessStats& postStats)
 {
@@ -392,6 +393,7 @@ EngineUi::PendingAction EngineUi::drawFrame(
             drawDebugViewPanel(debugView, availableDebugFeatures);
             drawDirectLightingPanel(directSettings, directStats);
             drawIndirectLightingPanel(indirectSettings, indirectStats);
+            drawRadianceCachePanel(nrcSettings, nrcStats);
             drawDenoiserPanel(denoiserSettings, nrdSettings, denoiserStatus);
             drawPostProcessPanel(postSettings, postStats);
             drawCullingPanel(cullingSettings, cullingStats, asyncSettings, asyncStatus, ptlasStats);
@@ -886,6 +888,64 @@ void EngineUi::drawIndirectLightingPanel([[maybe_unused]] IndirectLightingSettin
             ImGui::ColorEdit3("Horizon color", &indirectSettings.sky.horizonColor.x);
         }
         ImGui::TreePop();
+    }
+#endif
+}
+
+void EngineUi::drawRadianceCachePanel([[maybe_unused]] NrcSettings& nrcSettings,
+                                      [[maybe_unused]] const NrcStats& nrcStats) const
+{
+#if ENGINE_ENABLE_IMGUI
+    if (!ImGui::CollapsingHeader("Radiance Cache (NRC)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        return;
+    }
+
+    int modeIdx = static_cast<int>(nrcSettings.mode);
+    const std::string activeName(radianceCacheModeName(nrcSettings.mode));
+    if (ImGui::BeginCombo("Cache mode", activeName.c_str())) {
+        for (int i = 0; i < static_cast<int>(RadianceCacheMode::Count); ++i) {
+            const auto candidate = static_cast<RadianceCacheMode>(i);
+            const bool unavailable = (candidate == RadianceCacheMode::Nrc && !nrcStats.available);
+            ImGui::BeginDisabled(unavailable);
+            const std::string label(radianceCacheModeName(candidate));
+            const bool selected = (i == modeIdx);
+            if (ImGui::Selectable(label.c_str(), selected)) {
+                nrcSettings.mode = candidate;
+            }
+            if (selected) {
+                ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndDisabled();
+        }
+        ImGui::EndCombo();
+    }
+
+    if (!nrcStats.available) {
+        ImGui::TextDisabled("NRC unavailable (requires VK_NVX_binary_import + NRC_Vulkan.dll)");
+        return;
+    }
+
+    ImGui::TextDisabled("State: %s | Train: %ux%u | Buffers: %.1f MiB | Frames: %u",
+                        nrcStats.activeThisFrame ? "Active" : (nrcStats.paused ? "Paused (0 ms)" : "Idle"),
+                        nrcStats.usedTrainingExtent.width, nrcStats.usedTrainingExtent.height,
+                        static_cast<double>(nrcStats.allocatedBufferBytes) / (1024.0 * 1024.0), nrcStats.trainedFrames);
+
+    if (nrcSettings.mode != RadianceCacheMode::Nrc) {
+        return;
+    }
+
+    ImGui::Checkbox("Train cache", &nrcSettings.trainCache);
+    int iters = static_cast<int>(nrcSettings.trainingIterations);
+    if (ImGui::SliderInt("Training iterations", &iters, 1, 8)) {
+        nrcSettings.trainingIterations = static_cast<uint32_t>(iters);
+    }
+    ImGui::SliderFloat("Learning rate", &nrcSettings.learningRate, 1e-4f, 2e-2f, "%.4f", ImGuiSliderFlags_Logarithmic);
+    ImGui::DragFloat("Expected avg radiance", &nrcSettings.maxExpectedAverageRadiance, 0.1f, 0.1f, 50.0f, "%.2f");
+    ImGui::SliderFloat("Query spread threshold", &nrcSettings.terminationHeuristicThreshold, 0.0f, 0.5f, "%.3f");
+    ImGui::SliderFloat("Self-training attenuation", &nrcSettings.selfTrainingAttenuation, 0.0f, 1.0f, "%.2f");
+    ImGui::Checkbox("Skip delta vertices", &nrcSettings.skipDeltaVertices);
+    if (ImGui::Button("Request cache reset")) {
+        nrcSettings.requestResetNextFrame = true;
     }
 #endif
 }
