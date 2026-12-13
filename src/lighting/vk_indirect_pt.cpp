@@ -21,6 +21,7 @@ namespace
     constexpr uint32_t kPtFlagSharcMaterialDemod = 1u << 6;
     constexpr uint32_t kPtFlagSharcDebugView = 1u << 7;
     constexpr uint32_t kPtFlagRestirGiActive = 1u << 8;
+    constexpr uint32_t kPtFlagDirectActive = 1u << 9;
 
     // Mirrored in shaders/passes/pathtrace.slang (GpuPathTraceParams, 144 B)
     struct GpuPathTraceParams
@@ -43,7 +44,7 @@ namespace
 
         float maxBounceRadiance = 20.0f;
         float skyIntensity = 0.85f;
-        uint32_t pad0 = 0;
+        uint32_t emissiveLightCount = 0;
         uint32_t pad1 = 0;
 
         glm::vec3 sunToLight{0.0f, 1.0f, 0.0f};
@@ -351,6 +352,9 @@ void IndirectPathTracer::recordTrace(const vk::raii::CommandBuffer& cmd, const I
     if (restirGiMode) {
         flags |= kPtFlagRestirGiActive;
     }
+    if (inputs.directLightingActive) {
+        flags |= kPtFlagDirectActive;
+    }
 
     const GpuPathTraceParams ptParams{
         .worldLights = inputs.worldLightsAddress,
@@ -368,6 +372,7 @@ void IndirectPathTracer::recordTrace(const vk::raii::CommandBuffer& cmd, const I
         .demodExposure = inputs.demodExposure,
         .maxBounceRadiance = settings.maxBounceRadiance,
         .skyIntensity = settings.sky.enabled ? std::max(settings.sky.intensity, 0.0f) : 0.0f,
+        .emissiveLightCount = inputs.emissiveLightCount,
         .sunToLight = inputs.sunToLight,
         .skyZenithColor = settings.sky.zenithColor,
         .skyHorizonColor = settings.sky.horizonColor,

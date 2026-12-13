@@ -41,6 +41,7 @@ enum class AssetBuffer : uint8_t
     Lights, // per entity, rewritten from LightStore::uploaded; not sliced per model
     Primitives, // GpuPrimitive[], parallel to GeometryStore::primitiveDraws
     Nodes, // GpuNode[], parallel to GeometryStore::nodeDraws
+    EmissiveTriangles, // GpuEmissiveTriangle[], compact per-model slice of emissive primitives only
     Count
 };
 inline constexpr size_t kAssetBufferCount = std::to_underlying(AssetBuffer::Count);
@@ -77,6 +78,9 @@ struct ModelAllocation
     glm::vec4 localBounds{0.0f};
     // model space, instanceIndex unset; every instance appends its own copy
     std::vector<GpuLight> lights;
+    // per-local-primitive [first, count) range inside this model's EmissiveTriangles slice
+    std::vector<ElementRange> emissivePrimRanges;
+    uint32_t emissiveTriangleCount = 0;
     // one reference each, dropped with the model
     std::vector<uint32_t> materialRefs; // MaterialStore rows
     std::vector<uint32_t> textureRefs; // TextureManager heap indices
@@ -151,6 +155,7 @@ private:
         std::vector<uint32_t> colors;
         std::vector<GpuPrimitive> primitives;
         std::vector<GpuNode> nodes;
+        std::vector<GpuEmissiveTriangle> emissiveTriangles;
         PackedMaterialBatch materialBatch;
     };
 

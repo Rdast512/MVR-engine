@@ -74,6 +74,7 @@ struct IndirectTraceInputs
     vk::Extent2D renderExtent{};
     uint32_t frameSlot = 0;
     uint32_t totalLightCount = 0;
+    uint32_t emissiveLightCount = 0;
     vk::Image resolvedColorImage = nullptr;
     glm::vec3 sunToLight{0.0f, 1.0f, 0.0f};
     glm::vec3 sunRadiance{0.0f, 0.0f, 0.0f};
@@ -87,6 +88,7 @@ struct IndirectTraceInputs
     bool sharcMaterialDemod = true;
     bool sharcDebugView = false;
     bool restirGiActive = false;
+    bool directLightingActive = false;
 };
 
 // M4.1/M4.4 Full-resolution bounce-1 indirect path tracer (raw uncorrelated PT or ReSTIR GI initial sample trace).

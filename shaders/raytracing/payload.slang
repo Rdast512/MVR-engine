@@ -166,7 +166,19 @@ float3 ptEvalProceduralSky(float3 dir, float3 sunToLight, float3 zenithColor, fl
     return max(result, float3(0.0, 0.0, 0.0));
 }
 
-// 1-ray Next Event Estimation at a bounce hit using Power-RIS (exact for 1 light; up to 8 candidates for multi-light scenes).
+// Balance-heuristic BSDF MIS weight for emissive-triangle hits matching ptEvaluateBounceNee's 1-sample source PDF.
+float ptEmissiveMisWeight(float brdfPdf, float hitDist, float triArea, float cosLight, uint totalLightCount)
+{
+    if (totalLightCount == 0u || triArea <= 1e-10 || cosLight <= 1e-6 || brdfPdf <= 0.0)
+    {
+        return 1.0;
+    }
+    const float pdfNee = (hitDist * hitDist) / max(float(totalLightCount) * triArea * cosLight, 1e-12);
+    return brdfPdf / max(brdfPdf + pdfNee, 1e-12);
+}
+
+// 1-ray Next Event Estimation at a bounce hit using RIS (exact for 1 light; up to 8 candidates for multi-light scenes).
+// Applies balance-heuristic MIS on area-triangle lights and M6 §4 1e-3 relative visibility-ray shortening.
 float3 ptEvaluateBounceNee(uint64_t tlasAddress, uint64_t worldLightsAddr, uint totalLightCount, float3 worldPos,
                            float3 rayOriginOffset, float3 worldNormal, float3 worldGeoNormal, float3 viewDir,
                            BrdfSurface bs, inout PtRng rng, inout uint rayCounter)
@@ -181,7 +193,7 @@ float3 ptEvaluateBounceNee(uint64_t tlasAddress, uint64_t worldLightsAddr, uint 
     if (totalLightCount == 1u)
     {
         const EvaluatedLight ev = evalWorldLight(lights[0], worldPos, ptNextFloat2(rng));
-        if (!ev.valid || dot(worldGeoNormal, ev.direction) <= 0.0)
+        if (!ev.valid || ev.solidAnglePdf <= 0.0 || dot(worldGeoNormal, ev.direction) <= 0.0)
         {
             return float3(0.0, 0.0, 0.0);
         }
@@ -191,13 +203,18 @@ float3 ptEvaluateBounceNee(uint64_t tlasAddress, uint64_t worldLightsAddr, uint 
             return float3(0.0, 0.0, 0.0);
         }
         const BrdfEval brdf = evalBrdfSplit(bs, viewDir, ev.direction);
-        const float3 contrib = (brdf.diffuse + brdf.specular) * (ev.radiance * NdotL);
+        float3 contrib = (brdf.diffuse + brdf.specular) * (ev.radiance * (NdotL / ev.solidAnglePdf));
+        if (ev.isAreaLight)
+        {
+            const float pdfBsdf = pdfBrdf(bs, viewDir, ev.direction);
+            contrib *= ev.solidAnglePdf / max(ev.solidAnglePdf + pdfBsdf, 1e-12);
+        }
         if (!any(contrib > float3(0.0, 0.0, 0.0)))
         {
             return float3(0.0, 0.0, 0.0);
         }
         ++rayCounter;
-        const float tMax = ev.isInfinite ? ev.distance : max(ev.distance * 0.999, 1e-4);
+        const float tMax = ev.isAreaLight ? max(ev.distance * (1.0 - 1e-3), 1e-4) : ev.distance;
         if (!traceVisibility(tlasAddress, rayOriginOffset, ev.direction, 0.0, tMax))
         {
             return float3(0.0, 0.0, 0.0);
@@ -214,14 +231,14 @@ float3 ptEvaluateBounceNee(uint64_t tlasAddress, uint64_t worldLightsAddr, uint 
     float3 selectedContrib = float3(0.0, 0.0, 0.0);
     float3 selectedDir = float3(0.0, 1.0, 0.0);
     float selectedDist = 0.0;
-    bool selectedInfinite = false;
+    bool selectedAreaLight = false;
     bool hasWinner = false;
 
     for (uint c = 0u; c < candidateCount; ++c)
     {
         const uint lightIdx = min(uint(ptNextFloat(rng) * float(totalLightCount)), totalLightCount - 1u);
         const EvaluatedLight ev = evalWorldLight(lights[lightIdx], worldPos, ptNextFloat2(rng));
-        if (!ev.valid || dot(worldGeoNormal, ev.direction) <= 0.0)
+        if (!ev.valid || ev.solidAnglePdf <= 0.0 || dot(worldGeoNormal, ev.direction) <= 0.0)
         {
             continue;
         }
@@ -231,7 +248,13 @@ float3 ptEvaluateBounceNee(uint64_t tlasAddress, uint64_t worldLightsAddr, uint 
             continue;
         }
         const BrdfEval brdf = evalBrdfSplit(bs, viewDir, ev.direction);
-        const float3 contrib = (brdf.diffuse + brdf.specular) * (ev.radiance * NdotL);
+        float3 contrib = (brdf.diffuse + brdf.specular) * (ev.radiance * (NdotL / ev.solidAnglePdf));
+        if (ev.isAreaLight)
+        {
+            const float pdfNee = ev.solidAnglePdf / invSourcePdf;
+            const float pdfBsdf = pdfBrdf(bs, viewDir, ev.direction);
+            contrib *= pdfNee / max(pdfNee + pdfBsdf, 1e-12);
+        }
         const float targetPdf = brdfLuminance(contrib);
         if (targetPdf <= 1e-8)
         {
@@ -246,7 +269,7 @@ float3 ptEvaluateBounceNee(uint64_t tlasAddress, uint64_t worldLightsAddr, uint 
             selectedContrib = contrib;
             selectedDir = ev.direction;
             selectedDist = ev.distance;
-            selectedInfinite = ev.isInfinite;
+            selectedAreaLight = ev.isAreaLight;
             hasWinner = true;
         }
     }
@@ -257,7 +280,7 @@ float3 ptEvaluateBounceNee(uint64_t tlasAddress, uint64_t worldLightsAddr, uint 
     }
 
     ++rayCounter;
-    const float tMax = selectedInfinite ? selectedDist : max(selectedDist * 0.999, 1e-4);
+    const float tMax = selectedAreaLight ? max(selectedDist * (1.0 - 1e-3), 1e-4) : selectedDist;
     if (!traceVisibility(tlasAddress, rayOriginOffset, selectedDir, 0.0, tMax))
     {
         return float3(0.0, 0.0, 0.0);

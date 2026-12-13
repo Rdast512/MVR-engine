@@ -18,7 +18,14 @@ RAB_LightInfo RAB_EmptyLightInfo()
     empty.cosInner = 1.0;
     empty.cosOuter = 0.70710678;
     empty.flags = 0u;
-    empty.pad0 = 0.0;
+    empty.flux = 0.0;
+    empty.edge2 = float3(0.0, 0.0, 0.0);
+    empty.emissiveTex = kNoneIndex;
+    empty.uv0 = float2(0.0, 0.0);
+    empty.uv1 = float2(0.0, 0.0);
+    empty.uv2 = float2(0.0, 0.0);
+    empty.emissiveSamp = kNoneIndex;
+    empty.pad0 = 0u;
     return empty;
 }
 

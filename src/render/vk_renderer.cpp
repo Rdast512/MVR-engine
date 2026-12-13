@@ -1025,7 +1025,7 @@ void Renderer::drawFrame()
     const bool sharcRequested = sharc.isReady() && (nrc.settings.mode == RadianceCacheMode::Sharc);
     const bool needWorldLights =
         (indirectPt.settings.mode != IndirectLightingMode::Off) || nrcRequested || sharcRequested;
-    rtxdi.beginFrame(currentFrame, frameNumber, renderExtent, scene.lightStore, frameData.sceneVersion(),
+    rtxdi.beginFrame(currentFrame, frameNumber, renderExtent, scene, assetBuffers, frameData.sceneVersion(),
                      debugView.view, needWorldLights);
     const bool needNrdDemod =
         isNrdDenoiserMode(activeDenoiserMode) && (activeDenoiserMode != DenoiserMode::NrdReference);
@@ -1755,12 +1755,17 @@ void Renderer::recordPreRtPasses(const vk::raii::CommandBuffer& cmd)
 void Renderer::recordAsyncComputePasses(const vk::raii::CommandBuffer& cmd, bool onAsyncQueue)
 {
     ZoneScoped;
-    if (onAsyncQueue && device.capabilities.hasComputeOccupancyPriority) {
-        // yield SMs to overlapping graphics VisRaster/VisResolve work on the graphics queue
-        cmd.setComputeOccupancyPriorityNV(vk::ComputeOccupancyPriorityParametersNV{
-            .occupancyPriority = asyncSettings.occupancyPriority,
-            .occupancyThrottling = 0.0f,
-        });
+    if (onAsyncQueue) {
+        // Bind descriptor heaps on the async compute command buffer so light_world can sample emissive textures
+        cmd.bindResourceHeapEXT(descriptorManager.resourceHeapInfo);
+        cmd.bindSamplerHeapEXT(descriptorManager.samplerHeapInfo);
+        if (device.capabilities.hasComputeOccupancyPriority) {
+            // yield SMs to overlapping graphics VisRaster/VisResolve work on the graphics queue
+            cmd.setComputeOccupancyPriorityNV(vk::ComputeOccupancyPriorityParametersNV{
+                .occupancyPriority = asyncSettings.occupancyPriority,
+                .occupancyThrottling = 0.0f,
+            });
+        }
     }
 
     {
@@ -1869,6 +1874,7 @@ void Renderer::recordPostRtLightingAndDenoise(const vk::raii::CommandBuffer& cmd
                 .renderExtent = renderExtent,
                 .frameSlot = currentFrame,
                 .totalLightCount = rtxdi.totalLightCount(),
+                .emissiveLightCount = rtxdi.emissiveLightCount(),
                 .resolvedColorImage = gbuffer.resolvedColorImage(),
                 .sunToLight = rtxdi.activeSunToLightDir(),
                 .sunRadiance = rtxdi.activeSunRadiance(),
@@ -1882,6 +1888,7 @@ void Renderer::recordPostRtLightingAndDenoise(const vk::raii::CommandBuffer& cmd
                 .sharcMaterialDemod = sharc.settings.materialDemodulation,
                 .sharcDebugView = runSharcThisFrame && (debugView.view == DebugView::SharcCache),
                 .restirGiActive = restirGiRunsThisFrame,
+                .directLightingActive = directRunsThisFrame && !sharcDebugOnlyThisFrame,
             };
             indirectPt.recordTrace(cmd, ptInputs, tracyContext);
         }
@@ -1936,6 +1943,7 @@ void Renderer::recordPostRtPreNrcTrain(const vk::raii::CommandBuffer& cmd)
             .renderExtent = renderExtent,
             .frameSlot = currentFrame,
             .totalLightCount = rtxdi.totalLightCount(),
+            .emissiveLightCount = rtxdi.emissiveLightCount(),
             .resolvedColorImage = gbuffer.resolvedColorImage(),
             .sunToLight = rtxdi.activeSunToLightDir(),
             .sunRadiance = rtxdi.activeSunRadiance(),
@@ -1949,6 +1957,7 @@ void Renderer::recordPostRtPreNrcTrain(const vk::raii::CommandBuffer& cmd)
             .sharcMaterialDemod = false,
             .sharcDebugView = false,
             .restirGiActive = restirGiRunsThisFrame,
+            .directLightingActive = directRunsThisFrame && !nrcDirectCacheOnlyThisFrame,
         };
         indirectPt.recordTrace(cmd, ptInputs, tracyContext);
     }

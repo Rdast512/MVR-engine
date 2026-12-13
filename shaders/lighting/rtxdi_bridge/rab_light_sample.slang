@@ -9,6 +9,7 @@ struct RAB_LightSample
     float distance;
     float solidAnglePdf;
     bool isInfinite;
+    bool isAreaLight;
 };
 
 RAB_LightSample RAB_EmptyLightSample()
@@ -20,6 +21,7 @@ RAB_LightSample RAB_EmptyLightSample()
     s.distance = 0.0;
     s.solidAnglePdf = 0.0;
     s.isInfinite = false;
+    s.isAreaLight = false;
     return s;
 }
 

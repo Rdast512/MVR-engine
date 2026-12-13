@@ -786,10 +786,10 @@ void EngineUi::drawDirectLightingPanel([[maybe_unused]] DirectLightingSettings& 
         ImGui::EndCombo();
     }
 
-    ImGui::TextDisabled("Lights: %u total (%u local, %u infinite%s) | Reservoirs: %s | History: %s",
-                        directStats.totalLightCount, directStats.localLightCount, directStats.infiniteLightCount,
-                        directStats.fallbackSunActive ? ", +sun" : "", formatSize(directStats.reservoirBytes).c_str(),
-                        directStats.historyValid ? "valid" : "reset");
+    ImGui::TextDisabled("Lights: %u total (%u punctual, %u emissive, %u infinite%s) | Reservoirs: %s | History: %s",
+                        directStats.totalLightCount, directStats.punctualLightCount, directStats.emissiveLightCount,
+                        directStats.infiniteLightCount, directStats.fallbackSunActive ? ", +sun" : "",
+                        formatSize(directStats.reservoirBytes).c_str(), directStats.historyValid ? "valid" : "reset");
 
     if (directSettings.mode == DirectLightingMode::Off) {
         return;

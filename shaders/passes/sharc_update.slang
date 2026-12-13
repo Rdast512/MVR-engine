@@ -106,6 +106,7 @@ void sharcUpdateMain(uint3 tid : SV_DispatchThreadID)
     float3 rayOrigin = surfOriginOffset;
     float3 rayDir = surfNormal;
     float prevRoughness = surfRoughness;
+    float prevBrdfPdf = 0.0;
 
     for (uint bounce = 0u; bounce < maxBounces; ++bounce)
     {
@@ -134,12 +135,25 @@ void sharcUpdateMain(uint3 tid : SV_DispatchThreadID)
             const DecodedHit hitSurf = decodeHit(root, hit, rayDir, mipLod);
 
             surfEmissive = max(hitSurf.material.emissive, float3(0.0, 0.0, 0.0));
+            const bool hitUnlit = (hitSurf.material.flags & kMaterialFlagUnlit) != 0u;
+            if (!hitUnlit && any(surfEmissive > float3(0.0, 0.0, 0.0)))
+            {
+                const float cosLight = dot(hitSurf.worldGeoNormal, -rayDir);
+                if (cosLight <= 0.0)
+                {
+                    surfEmissive = float3(0.0, 0.0, 0.0);
+                }
+                else
+                {
+                    surfEmissive *= ptEmissiveMisWeight(prevBrdfPdf, hit.hitT, hitSurf.worldTriArea, cosLight,
+                                                        push.totalLightCount);
+                }
+            }
             if (applyClamp)
             {
                 surfEmissive = ptClampRadiance(surfEmissive, push.maxBounceRadiance);
             }
-
-            if ((hitSurf.material.flags & kMaterialFlagUnlit) != 0u)
+            if (hitUnlit)
             {
                 SharcUpdateMiss(sharcParams, sharcState, surfEmissive);
                 break;
@@ -202,5 +216,6 @@ void sharcUpdateMain(uint3 tid : SV_DispatchThreadID)
         rayOrigin = surfOriginOffset;
         rayDir = nextSample.direction;
         prevRoughness = surfRoughness;
+        prevBrdfPdf = nextSample.pdf;
     }
 }

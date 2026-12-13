@@ -1,5 +1,7 @@
 #include "vk_rtxdi.hpp"
 
+#include "../core/vk_asset_buffers.hpp"
+#include "../scene/vk_scene.hpp"
 #include "../static_headers/logger.hpp"
 #include "../util/debug.hpp"
 #include "../util/vk_tracy.hpp"
@@ -27,24 +29,29 @@ namespace
     constexpr uint32_t kRtxdiFlagWriteConfidence = 1u << 2;
     constexpr uint32_t kRtxdiFlagWriteRayCount = 1u << 3;
 
-    // Must match LightWorldPushData in shaders/passes/light_world.slang (72 B)
+    // Must match LightWorldPushData in shaders/passes/light_world.slang (96 B)
     struct LightWorldPushData
     {
         uint64_t frameRoot = 0;
         uint64_t sourceIndexMap = 0;
+        uint64_t emissiveBatches = 0;
         uint64_t outWorldLights = 0;
-        uint32_t sceneLightCount = 0;
+        uint32_t punctualLocalCount = 0;
+        uint32_t emissiveTriCount = 0;
+        uint32_t punctualInfiniteCount = 0;
+        uint32_t emissiveBatchCount = 0;
         uint32_t totalLightCount = 0;
         uint32_t hasFallbackSun = 0;
         uint32_t pad0 = 0;
+        uint32_t pad1 = 0;
         glm::vec3 sunDirection{0.0f, -1.0f, 0.0f};
         float sunIntensity = 0.0f;
         glm::vec3 sunColor{1.0f};
         float sunAngularRadius = 0.0f;
     };
-    static_assert(sizeof(LightWorldPushData) == 72);
-    static_assert(offsetof(LightWorldPushData, sunDirection) == 40);
-    static_assert(offsetof(LightWorldPushData, sunColor) == 56);
+    static_assert(sizeof(LightWorldPushData) == 96);
+    static_assert(offsetof(LightWorldPushData, sunDirection) == 64);
+    static_assert(offsetof(LightWorldPushData, sunColor) == 80);
 
     // Must match RtxdiGpuConstants in shaders/lighting/rtxdi_bridge/rab_buffers.slang
     struct RtxdiGpuConstants
@@ -156,6 +163,7 @@ RtxdiDirectLighting::~RtxdiDirectLighting()
         worldLightAddresses[i] = 0;
     }
     destroyHostBuffer(allocator.allocator, sourceIndexMapBuffer, nullptr);
+    destroyHostBuffer(allocator.allocator, emissiveBatchesBuffer, nullptr);
     destroyHostBuffer(allocator.allocator, neighborOffsetsBuffer, nullptr);
     for (HostBuffer& buf : constantsBuffers) {
         destroyHostBuffer(allocator.allocator, buf, nullptr);
@@ -406,8 +414,10 @@ void RtxdiDirectLighting::ensureReservoirResources(vk::Extent2D renderExtent)
     reservoirNeedsClear = true;
 }
 
-void RtxdiDirectLighting::rebuildLightMapIfNeeded(const LightStore& lightStore, uint64_t sceneVersion)
+void RtxdiDirectLighting::rebuildLightMapIfNeeded(const Scene& scene, const AssetBuffers& assetBuffers,
+                                                  uint64_t sceneVersion)
 {
+    const LightStore& lightStore = scene.lightStore;
     const uint32_t sceneCount = lightStore.uploadedCount();
     if (sceneVersion == cachedSceneVersion && sceneCount == cachedSceneLightCount) {
         return;
@@ -416,7 +426,9 @@ void RtxdiDirectLighting::rebuildLightMapIfNeeded(const LightStore& lightStore, 
     cachedSceneVersion = sceneVersion;
     cachedSceneLightCount = sceneCount;
     sceneLocalCount = 0;
+    sceneEmissiveCount = 0;
     sceneInfiniteCount = 0;
+    emissiveBatchCount = 0;
 
     std::vector<uint32_t> localIndices;
     std::vector<uint32_t> infiniteIndices;
@@ -451,6 +463,62 @@ void RtxdiDirectLighting::rebuildLightMapIfNeeded(const LightStore& lightStore, 
         dst[sceneLocalCount + i] = infiniteIndices[i];
     }
 
+    // Collect compact per-(entity, node, emissive-primitive) expansion batches for light_world.slang
+    std::vector<GpuEmissiveLightBatch> batches;
+    const ObjectStorage& objects = scene.objectStorage;
+    const GeometryStore& geometry = scene.geometryStore;
+    uint32_t runningEmissive = 0;
+    for (EntityId id = 0; id < objects.size(); ++id) {
+        const ModelId modelId = objects.modelIds[id];
+        if (modelId == kInvalidModelId || modelId >= assetBuffers.modelAllocations.size()) {
+            continue;
+        }
+        const ModelAllocation& alloc = assetBuffers.modelAllocations[modelId];
+        if (alloc.emissiveTriangleCount == 0u) {
+            continue;
+        }
+        for (uint32_t localNode = 0; localNode < alloc.nodes.count; ++localNode) {
+            const NodeDraw& node = geometry.nodeDraws[alloc.nodes.first + localNode];
+            for (uint32_t p = 0; p < node.primitiveCount; ++p) {
+                const uint32_t globalPrim = node.firstPrimitive + p;
+                if (globalPrim < alloc.primitives.first || globalPrim >= alloc.primitives.end()) {
+                    continue;
+                }
+                const uint32_t localPrim = globalPrim - alloc.primitives.first;
+                if (localPrim >= alloc.emissivePrimRanges.size()) {
+                    continue;
+                }
+                const ElementRange range = alloc.emissivePrimRanges[localPrim];
+                if (range.count == 0u) {
+                    continue;
+                }
+                batches.push_back(GpuEmissiveLightBatch{
+                    .entityIndex = id,
+                    .modelIndex = modelId,
+                    .nodeIndex = localNode,
+                    .firstEmissiveTri = range.first,
+                    .triCount = range.count,
+                    .firstWorldLight = runningEmissive,
+                });
+                runningEmissive += range.count;
+            }
+        }
+    }
+
+    sceneEmissiveCount = runningEmissive;
+    emissiveBatchCount = static_cast<uint32_t>(batches.size());
+    if (emissiveBatchCount > 0u) {
+        if (emissiveBatchCount > emissiveBatchesCapacity || emissiveBatchesBuffer.memory == nullptr) {
+            destroyHostBuffer(allocator.allocator, emissiveBatchesBuffer, nullptr);
+            emissiveBatchesCapacity = std::max(emissiveBatchCount, emissiveBatchesCapacity * 2u);
+            emissiveBatchesBuffer = createHostBuffer(
+                sizeof(GpuEmissiveLightBatch) * static_cast<vk::DeviceSize>(emissiveBatchesCapacity),
+                allocator.allocator, device.vkdevice, device.queueFamilyIndices, "EmissiveLightBatches", nullptr);
+        }
+        std::memcpy(emissiveBatchesBuffer.mapped, batches.data(),
+                    sizeof(GpuEmissiveLightBatch) * static_cast<size_t>(emissiveBatchCount));
+    }
+
     invalidateHistory();
 }
 
@@ -468,10 +536,11 @@ glm::vec3 RtxdiDirectLighting::activeSunRadiance() const noexcept
 }
 
 void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, vk::Extent2D renderExtent,
-                                     const LightStore& lightStore, uint64_t sceneVersion, DebugView activeDebugView,
-                                     bool needWorldLights)
+                                     const Scene& scene, const AssetBuffers& assetBuffers, uint64_t sceneVersion,
+                                     DebugView activeDebugView, bool needWorldLights)
 {
     ZoneScopedN("RtxdiDirectLighting::beginFrame");
+    const LightStore& lightStore = scene.lightStore;
 
     if (settings.mode == DirectLightingMode::Off || renderExtent.width == 0 || renderExtent.height == 0) {
         activeThisFrame = false;
@@ -482,11 +551,11 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
 
         // Still prepare worldLights when indirect PT runs with direct lighting disabled
         if (needWorldLights && renderExtent.width > 0 && renderExtent.height > 0) {
-            rebuildLightMapIfNeeded(lightStore, sceneVersion);
-            const uint32_t sceneCount = lightStore.uploadedCount();
-            fallbackSunActive =
-                settings.fallbackSun.forceEnabled || (settings.fallbackSun.autoWhenNoSceneLights && sceneCount == 0u);
-            const uint32_t localCount = sceneLocalCount;
+            rebuildLightMapIfNeeded(scene, assetBuffers, sceneVersion);
+            const uint32_t punctualCount = sceneLocalCount + sceneInfiniteCount;
+            fallbackSunActive = settings.fallbackSun.forceEnabled ||
+                (settings.fallbackSun.autoWhenNoSceneLights && punctualCount == 0u);
+            const uint32_t localCount = sceneLocalCount + sceneEmissiveCount;
             const uint32_t infiniteCount = sceneInfiniteCount + (fallbackSunActive ? 1u : 0u);
             currTotalLightCount = localCount + infiniteCount;
             if (currTotalLightCount > worldLightCapacity) {
@@ -496,7 +565,9 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
             worldLightsActiveThisFrame = (currTotalLightCount > 0u);
             lastStats = DirectLightingStats{
                 .activeMode = DirectLightingMode::Off,
-                .sceneLightCount = sceneCount,
+                .sceneLightCount = punctualCount + sceneEmissiveCount,
+                .punctualLightCount = punctualCount,
+                .emissiveLightCount = sceneEmissiveCount,
                 .localLightCount = localCount,
                 .infiniteLightCount = infiniteCount,
                 .totalLightCount = currTotalLightCount,
@@ -508,8 +579,13 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
             lastStats = DirectLightingStats{
                 .activeMode = DirectLightingMode::Off,
                 .sceneLightCount = lightStore.uploadedCount(),
+                .punctualLightCount = lightStore.uploadedCount(),
             };
         }
+#ifdef TRACY_ENABLE
+        TracyPlot("Lights/PunctualCount", static_cast<int64_t>(lastStats.punctualLightCount));
+        TracyPlot("Lights/EmissiveTriangleCount", static_cast<int64_t>(lastStats.emissiveLightCount));
+#endif
         return;
     }
 
@@ -534,18 +610,18 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
         destroyConfidenceTargets();
     }
 
-    rebuildLightMapIfNeeded(lightStore, sceneVersion);
+    rebuildLightMapIfNeeded(scene, assetBuffers, sceneVersion);
 
-    const uint32_t sceneCount = lightStore.uploadedCount();
+    const uint32_t punctualCount = sceneLocalCount + sceneInfiniteCount;
     fallbackSunActive =
-        settings.fallbackSun.forceEnabled || (settings.fallbackSun.autoWhenNoSceneLights && sceneCount == 0u);
+        settings.fallbackSun.forceEnabled || (settings.fallbackSun.autoWhenNoSceneLights && punctualCount == 0u);
     if (fallbackSunActive != prevFallbackSunActive || settings.mode != prevMode) {
         invalidateHistory();
         prevFallbackSunActive = fallbackSunActive;
         prevMode = settings.mode;
     }
 
-    const uint32_t localCount = sceneLocalCount;
+    const uint32_t localCount = sceneLocalCount + sceneEmissiveCount;
     const uint32_t infiniteCount = sceneInfiniteCount + (fallbackSunActive ? 1u : 0u);
     currTotalLightCount = localCount + infiniteCount;
     if (currTotalLightCount > worldLightCapacity) {
@@ -713,7 +789,9 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
 
     lastStats = DirectLightingStats{
         .activeMode = settings.mode,
-        .sceneLightCount = sceneCount,
+        .sceneLightCount = punctualCount + sceneEmissiveCount,
+        .punctualLightCount = punctualCount,
+        .emissiveLightCount = sceneEmissiveCount,
         .localLightCount = localCount,
         .infiniteLightCount = infiniteCount,
         .totalLightCount = currTotalLightCount,
@@ -723,6 +801,8 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
     };
 
 #ifdef TRACY_ENABLE
+    TracyPlot("Lights/PunctualCount", static_cast<int64_t>(punctualCount));
+    TracyPlot("Lights/EmissiveTriangleCount", static_cast<int64_t>(sceneEmissiveCount));
     TracyPlot("Lighting/TotalLights", static_cast<int64_t>(currTotalLightCount));
     TracyPlot("Lighting/LocalLights", static_cast<int64_t>(localCount));
     TracyPlot("Lighting/InfiniteLights", static_cast<int64_t>(infiniteCount));
@@ -748,11 +828,16 @@ void RtxdiDirectLighting::recordLightWorld(const vk::raii::CommandBuffer& cmd, u
     const LightWorldPushData push{
         .frameRoot = frameRootAddress,
         .sourceIndexMap = sourceIndexMapBuffer.address,
+        .emissiveBatches = (emissiveBatchCount > 0u) ? emissiveBatchesBuffer.address : 0u,
         .outWorldLights = worldLightAddresses[currIdx],
-        .sceneLightCount = sceneLocalCount + sceneInfiniteCount,
+        .punctualLocalCount = sceneLocalCount,
+        .emissiveTriCount = sceneEmissiveCount,
+        .punctualInfiniteCount = sceneInfiniteCount,
+        .emissiveBatchCount = emissiveBatchCount,
         .totalLightCount = currTotalLightCount,
         .hasFallbackSun = fallbackSunActive ? 1u : 0u,
         .pad0 = 0u,
+        .pad1 = 0u,
         .sunDirection = computeSunTravelDirection(settings.fallbackSun.elevationDeg, settings.fallbackSun.azimuthDeg),
         .sunIntensity = settings.fallbackSun.intensity,
         .sunColor = settings.fallbackSun.color,

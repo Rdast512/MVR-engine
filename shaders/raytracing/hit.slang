@@ -22,6 +22,7 @@ struct DecodedHitGeometry
     float3 worldNormal;
     float4 worldTangent;
     float3 baryLambda;
+    float worldTriArea;
     uint nodeInstanceIndex;
     uint modelIndex;
     uint primitiveIndex; // absolute row in GpuFrameRoot.primitives
@@ -42,6 +43,7 @@ struct DecodedHit
     float3 worldGeoNormal;
     float3 worldNormal;
     float3 baryLambda;
+    float worldTriArea;
     uint nodeInstanceIndex;
     uint modelIndex;
     uint primitiveIndex;
@@ -112,6 +114,7 @@ DecodedHitGeometry decodeHitGeometry(GpuFrameRoot root, RayHit hit, float3 rayDi
     outGeo.worldNormal = worldN;
     outGeo.worldTangent = float4(worldT, tangentHandedness);
     outGeo.baryLambda = lambda;
+    outGeo.worldTriArea = 0.5 * geoLen;
     outGeo.nodeInstanceIndex = hit.nodeInstanceIndex;
     outGeo.modelIndex = ni.modelIndex;
     outGeo.primitiveIndex = primIndex;
@@ -156,6 +159,7 @@ DecodedHit decodeHit(GpuFrameRoot root, RayHit hit, float3 rayDir, float explici
     outHit.worldGeoNormal = geo.worldGeoNormal;
     outHit.worldNormal = matSample.worldNormal;
     outHit.baryLambda = geo.baryLambda;
+    outHit.worldTriArea = geo.worldTriArea;
     outHit.nodeInstanceIndex = geo.nodeInstanceIndex;
     outHit.modelIndex = geo.modelIndex;
     outHit.primitiveIndex = geo.primitiveIndex;

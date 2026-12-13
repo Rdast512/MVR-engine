@@ -247,11 +247,14 @@ namespace GpuLightType
     inline constexpr uint32_t Directional = 0;
     inline constexpr uint32_t Point = 1;
     inline constexpr uint32_t Spot = 2;
+    inline constexpr uint32_t Triangle = 3;
 } // namespace GpuLightType
 
 namespace GpuWorldLightFlag
 {
     inline constexpr uint32_t Active = 1u << 0;
+    inline constexpr uint32_t DoubleSided = 1u << 1;
+    inline constexpr uint32_t HasEmissiveTex = 1u << 2;
 } // namespace GpuWorldLightFlag
 
 // folded LightDef + LightInstance for the light SSBO (RT/PT later).
@@ -272,26 +275,60 @@ struct alignas(16) GpuLight
 };
 static_assert(sizeof(GpuLight) == 64, "GpuLight must stay 64 B");
 
-// World-space light written on async compute by light_world.slang (64 B, 1 cache line).
-// Layout in buffer: [0..localCount) = point/spot, [localCount..localCount+infiniteCount) = directional (+ fallback
-// sun).
+// World-space light written on async compute by light_world.slang (112 B, 16-byte aligned).
+// Layout in buffer: [0..punctualLocal) = point/spot, [punctualLocal..localCount) = emissive triangles,
+// [localCount..localCount+infiniteCount) = directional (+ fallback sun).
 struct alignas(16) GpuWorldLight
 {
-    glm::vec3 position{0.0f};
-    float range = 0.0f;
-    glm::vec3 direction{0.0f, -1.0f, 0.0f}; // unit world-space emission direction
-    float intensity = 1.0f;
-    glm::vec3 color{1.0f};
+    glm::vec3 position{0.0f}; // punctual: world pos; triangle: world v0
+    float range = 0.0f; // punctual: range; triangle: world area (m^2)
+    glm::vec3 direction{0.0f, -1.0f, 0.0f}; // punctual: emission dir; triangle: edge1 (w1 - w0)
+    float intensity = 1.0f; // punctual: intensity; triangle: unused (flux holds total radiant power)
+    glm::vec3 color{1.0f}; // punctual: color; triangle: emissiveFactor (emissiveStrength pre-folded)
     uint32_t type = GpuLightType::Point;
     float cosInner = 1.0f; // spot: cos(innerCone); directional: angular radius (radians)
     float cosOuter = 0.70710678f; // spot: cos(outerCone)
     uint32_t flags = 0; // GpuWorldLightFlag bits
-    float pad0 = 0.0f;
+    float flux = 0.0f; // total emitted radiant power (M6.3 light_pdf_mips / Power-RIS)
+    glm::vec3 edge2{0.0f}; // triangle: edge2 (w2 - w0)
+    uint32_t emissiveTex = kNoneIndex; // triangle: emissive texture heap index (kNoneIndex if untextured)
+    glm::vec2 uv0{0.0f}; // triangle: pre-transformed emissive UV at v0
+    glm::vec2 uv1{0.0f}; // triangle: pre-transformed emissive UV at v1
+    glm::vec2 uv2{0.0f}; // triangle: pre-transformed emissive UV at v2
+    uint32_t emissiveSamp = kNoneIndex; // triangle: emissive sampler heap index
+    uint32_t pad0 = 0;
 };
-static_assert(sizeof(GpuWorldLight) == 64, "GpuWorldLight must stay 64 B");
+static_assert(sizeof(GpuWorldLight) == 112, "GpuWorldLight must stay 112 B");
 static_assert(offsetof(GpuWorldLight, direction) == 16);
 static_assert(offsetof(GpuWorldLight, color) == 32);
 static_assert(offsetof(GpuWorldLight, cosInner) == 48);
+static_assert(offsetof(GpuWorldLight, edge2) == 64);
+static_assert(offsetof(GpuWorldLight, uv0) == 80);
+static_assert(offsetof(GpuWorldLight, uv2) == 96);
+
+// Compact model-relative emissive triangle extracted at model load (16 B, DeviceOnly).
+struct GpuEmissiveTriangle
+{
+    uint32_t v0 = 0;
+    uint32_t v1 = 0;
+    uint32_t v2 = 0;
+    uint32_t materialId = 0; // absolute row in GpuFrameRoot::materials
+};
+static_assert(sizeof(GpuEmissiveTriangle) == 16);
+
+// Per-(entity, node, emissive-primitive) expansion descriptor consumed by light_world.slang (32 B).
+struct GpuEmissiveLightBatch
+{
+    uint32_t entityIndex = 0;
+    uint32_t modelIndex = 0;
+    uint32_t nodeIndex = 0; // model-relative node index
+    uint32_t firstEmissiveTri = 0; // model-relative offset in model.emissiveTriangles
+    uint32_t triCount = 0;
+    uint32_t firstWorldLight = 0; // offset within the emissive subrange [0 .. emissiveCount)
+    uint32_t pad0 = 0;
+    uint32_t pad1 = 0;
+};
+static_assert(sizeof(GpuEmissiveLightBatch) == 32);
 
 namespace AuxOwnerKind
 {
@@ -415,16 +452,20 @@ struct GpuModel
     vk::DeviceAddress colors = 0; // uint32_t unorm8x4[] (4 B, optional)
     vk::DeviceAddress indices = 0; // uint32_t[]
     vk::DeviceAddress nodes = 0; // GpuNode[nodeCount]
+    vk::DeviceAddress emissiveTriangles = 0; // GpuEmissiveTriangle[emissiveTriangleCount]
     uint32_t attributeMask = 0;
     uint32_t nodeCount = 0;
     uint32_t meshletGroupCount = 0;
     uint32_t firstPrimitive = 0; // absolute first row in GpuFrameRoot::primitives
+    uint32_t emissiveTriangleCount = 0;
+    uint32_t padModel = 0;
 };
-static_assert(sizeof(GpuModel) == 120);
+static_assert(sizeof(GpuModel) == 136);
 static_assert(offsetof(GpuModel, meshletBounds) == 32);
 static_assert(offsetof(GpuModel, meshletGroups) == 40);
 static_assert(offsetof(GpuModel, uv0) == 64);
-static_assert(offsetof(GpuModel, attributeMask) == 104);
+static_assert(offsetof(GpuModel, emissiveTriangles) == 104);
+static_assert(offsetof(GpuModel, attributeMask) == 112);
 
 // per-frame debug visualization state packed into GpuFrameRoot; matches shaders/types.slang GpuDebugView
 struct GpuDebugView

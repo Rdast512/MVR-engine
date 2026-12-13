@@ -82,12 +82,15 @@ struct GpuModel
     uint64_t uv0;              // uint half2[] or float2[] if kModelAttrUv0Float32
     uint64_t uv1;              // uint half2[] or float2[] if kModelAttrUv1Float32
     uint64_t colors;           // uint unorm8x4[] (4 B, optional)
-    uint64_t indices;          // uint[]
-    uint64_t nodes;            // GpuNode[nodeCount]
+    uint64_t indices;           // uint[]
+    uint64_t nodes;             // GpuNode[nodeCount]
+    uint64_t emissiveTriangles; // GpuEmissiveTriangle[emissiveTriangleCount]
     uint attributeMask;
     uint nodeCount;
     uint meshletGroupCount;
     uint firstPrimitive;
+    uint emissiveTriangleCount;
+    uint padModel;
 };
 
 static const uint kNodeFlagFlipWinding = 1u;
@@ -355,8 +358,11 @@ struct GpuMaterial
 static const uint kLightTypeDirectional = 0u;
 static const uint kLightTypePoint       = 1u;
 static const uint kLightTypeSpot        = 2u;
+static const uint kLightTypeTriangle    = 3u;
 
-static const uint kWorldLightFlagActive = 1u << 0;
+static const uint kWorldLightFlagActive         = 1u << 0;
+static const uint kWorldLightFlagDoubleSided    = 1u << 1;
+static const uint kWorldLightFlagHasEmissiveTex = 1u << 2;
 
 // model space; light_world.slang moves it to world space through its owning instance
 struct GpuLight
@@ -373,19 +379,46 @@ struct GpuLight
     float pad0;
 };
 
-// world-space light written on async compute by light_world.slang (64 B)
+// world-space light written on async compute by light_world.slang (112 B, 16-byte aligned)
 struct GpuWorldLight
 {
-    float3 position;
-    float range;
-    float3 direction;
-    float intensity;
-    float3 color;
+    float3 position;   // punctual: world pos; triangle: world v0
+    float range;       // punctual: range; triangle: world area (m^2)
+    float3 direction;  // punctual: emission dir; triangle: edge1 (w1 - w0)
+    float intensity;   // punctual: intensity; triangle: unused
+    float3 color;      // punctual: color; triangle: emissiveFactor (emissiveStrength pre-folded)
     uint type;
-    float cosInner; // spot: cos(innerCone); directional: angular radius in radians
-    float cosOuter; // spot: cos(outerCone)
-    uint flags;     // kWorldLightFlag*
-    float pad0;
+    float cosInner;    // spot: cos(innerCone); directional: angular radius in radians
+    float cosOuter;    // spot: cos(outerCone)
+    uint flags;        // kWorldLightFlag*
+    float flux;        // total emitted radiant power
+    float3 edge2;      // triangle: edge2 (w2 - w0)
+    uint emissiveTex;  // triangle: emissive texture heap index (kNoneIndex if untextured)
+    float2 uv0;        // triangle: pre-transformed emissive UV at v0
+    float2 uv1;        // triangle: pre-transformed emissive UV at v1
+    float2 uv2;        // triangle: pre-transformed emissive UV at v2
+    uint emissiveSamp; // triangle: emissive sampler heap index
+    uint pad0;
+};
+
+struct GpuEmissiveTriangle
+{
+    uint v0;
+    uint v1;
+    uint v2;
+    uint materialId;
+};
+
+struct GpuEmissiveLightBatch
+{
+    uint entityIndex;
+    uint modelIndex;
+    uint nodeIndex;
+    uint firstEmissiveTri;
+    uint triCount;
+    uint firstWorldLight;
+    uint pad0;
+    uint pad1;
 };
 
 struct GpuTextureRef

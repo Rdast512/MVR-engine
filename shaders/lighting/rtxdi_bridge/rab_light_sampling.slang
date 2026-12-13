@@ -77,12 +77,13 @@ RAB_LightSample RAB_SamplePolymorphicLight(RAB_LightInfo lightInfo, RAB_Surface 
     }
 
     RAB_LightSample outSample;
-    outSample.position = ev.isInfinite ? (surface.worldPos + ev.direction * ev.distance) : lightInfo.position;
+    outSample.position = ev.samplePos;
     outSample.direction = ev.direction;
     outSample.radiance = ev.radiance;
     outSample.distance = ev.distance;
-    outSample.solidAnglePdf = 1.0;
+    outSample.solidAnglePdf = ev.solidAnglePdf;
     outSample.isInfinite = ev.isInfinite;
+    outSample.isAreaLight = ev.isAreaLight;
     return outSample;
 }
 

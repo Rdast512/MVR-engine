@@ -14,8 +14,9 @@ bool rabTraceLightVisibility(RAB_Surface surface, RAB_LightSample lightSample)
     }
 
     ++gPixelRayCount;
-    // Offset origin along geometric normal; pull finite light tMax back slightly to avoid grazing light-emitter self-hit
-    const float tMax = lightSample.isInfinite ? lightSample.distance : max(lightSample.distance * 0.999, 1e-4);
+    // Offset origin along geometric normal; shorten area-light visibility ray by 1e-3 relative (M6 §4) so it never
+    // self-hits the sampled emissive triangle, while keeping full TMax for punctual & infinite lights
+    const float tMax = lightSample.isAreaLight ? max(lightSample.distance * (1.0 - 1e-3), 1e-4) : lightSample.distance;
     return traceVisibility(gRoot.tlas, surface.rayOriginOffset, lightSample.direction, 0.0, tMax);
 }
 

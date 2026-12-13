@@ -145,6 +145,7 @@ void nrcUpdateMain(uint3 tid : SV_DispatchThreadID)
     float3 rayOrigin = primary.rayOriginOffset;
     float3 rayDir = firstSample.direction;
     float prevRoughness = primary.roughness;
+    float prevBrdfPdf = firstSample.pdf;
 
     for (uint bounce = 1u; bounce < maxRealBounces; ++bounce)
     {
@@ -171,12 +172,24 @@ void nrcUpdateMain(uint3 tid : SV_DispatchThreadID)
         const DecodedHit hitSurf = decodeHit(root, hit, rayDir, mipLod);
 
         float3 hitEmission = max(hitSurf.material.emissive, float3(0.0, 0.0, 0.0));
+        const bool hitUnlit = (hitSurf.material.flags & kMaterialFlagUnlit) != 0u;
+        if (!hitUnlit && any(hitEmission > float3(0.0, 0.0, 0.0)))
+        {
+            const float cosLight = dot(hitSurf.worldGeoNormal, -rayDir);
+            if (cosLight <= 0.0)
+            {
+                hitEmission = float3(0.0, 0.0, 0.0);
+            }
+            else
+            {
+                hitEmission *=
+                    ptEmissiveMisWeight(prevBrdfPdf, hit.hitT, hitSurf.worldTriArea, cosLight, push.totalLightCount);
+            }
+        }
         if (applyClamp)
         {
             hitEmission = ptClampRadiance(hitEmission, push.maxBounceRadiance);
         }
-
-        const bool hitUnlit = (hitSurf.material.flags & kMaterialFlagUnlit) != 0u;
         if (hitUnlit)
         {
             nrcEmitMissSentinel(nrcCtx, nrcState, bounce, hitEmission, throughput, radiance);
@@ -248,6 +261,7 @@ void nrcUpdateMain(uint3 tid : SV_DispatchThreadID)
         rayOrigin = hitSurf.rayOriginOffset;
         rayDir = nextSample.direction;
         prevRoughness = hitRoughness;
+        prevBrdfPdf = nextSample.pdf;
     }
 
     NrcWriteFinalPathInfo(nrcCtx, nrcState, throughput, radiance);

@@ -27,6 +27,7 @@ static const uint kPtFlagSharcActive        = 1u << 5;
 static const uint kPtFlagSharcMaterialDemod = 1u << 6;
 static const uint kPtFlagSharcDebugView     = 1u << 7;
 static const uint kPtFlagRestirGiActive     = 1u << 8;
+static const uint kPtFlagDirectActive       = 1u << 9;
 
 struct GpuPathTraceParams
 {
@@ -48,7 +49,7 @@ struct GpuPathTraceParams
 
     float maxBounceRadiance;
     float skyIntensity;
-    uint pad0;
+    uint emissiveLightCount;
     uint pad1;
 
     float3 sunToLight;
@@ -92,6 +93,7 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
     const bool sharcDemod = (params.flags & kPtFlagSharcMaterialDemod) != 0u;
     const bool sharcDebugView = sharcActive && (params.flags & kPtFlagSharcDebugView) != 0u;
     const bool restirGiActive = (params.flags & kPtFlagRestirGiActive) != 0u && params.giConstants != 0;
+    const bool directActive = (params.flags & kPtFlagDirectActive) != 0u;
 
     RtxdiGiGpuConstants giConst = (RtxdiGiGpuConstants)0;
     if (restirGiActive)
@@ -269,6 +271,7 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
         float3 rayDir = firstSample.direction;
         uint prevLobe = firstSample.lobe;
         float prevRoughness = primary.roughness;
+        float prevBrdfPdf = firstSample.pdf;
 
         // Under SHaRC, allow 1 fallback continuation bounce when bounce-1 falls inside a corner voxel or glossy mirror
         const uint baseBounces = restirGiActive ? 1u : clamp(params.maxBounces, 1u, 8u);
@@ -346,6 +349,30 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
             const float hitRoughness = max(hitSurf.material.roughness, 0.045);
 
             const bool hitUnlit = (hitSurf.material.flags & kMaterialFlagUnlit) != 0u;
+            if (!hitUnlit && any(hitEmission > float3(0.0, 0.0, 0.0)))
+            {
+                const float cosLight = dot(hitSurf.worldGeoNormal, hitViewDir);
+                if (cosLight <= 0.0)
+                {
+                    // Single-sided emissive triangle hit from its back face does not emit
+                    hitEmission = float3(0.0, 0.0, 0.0);
+                }
+                else if (bounce == 0u)
+                {
+                    // Direct emissive lighting at X1 is already integrated with weight 1.0 by rtxdi_direct
+                    if (directActive && params.emissiveLightCount > 0u)
+                    {
+                        hitEmission = float3(0.0, 0.0, 0.0);
+                    }
+                }
+                else
+                {
+                    // Balance-heuristic MIS against previous bounce's ptEvaluateBounceNee
+                    hitEmission *= ptEmissiveMisWeight(prevBrdfPdf, hit.hitT, hitSurf.worldTriArea, cosLight,
+                                                       params.totalLightCount);
+                }
+            }
+
             if (!hitUnlit)
             {
                 // M4.3 SHaRC inline query: full outgoing radiance (direct + emissive + bounces 2..inf), skips NEE ray
@@ -452,6 +479,7 @@ void pathtraceMain(uint3 tid : SV_DispatchThreadID)
                 rayDir = nextSample.direction;
                 prevLobe = nextSample.lobe;
                 prevRoughness = hitRoughness;
+                prevBrdfPdf = nextSample.pdf;
             }
             else
             {

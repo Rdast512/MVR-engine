@@ -445,8 +445,9 @@ void rtxdiReferenceMain(uint3 tid : SV_DispatchThreadID)
                 float3 brdfDiff;
                 float3 brdfSpec;
                 rabEvaluateDirectBrdf(surface, lightSample.direction, brdfDiff, brdfSpec);
-                const float3 d = brdfDiff * lightSample.radiance;
-                const float3 s = brdfSpec * lightSample.radiance;
+                const float3 weightedLe = lightSample.radiance / lightSample.solidAnglePdf;
+                const float3 d = brdfDiff * weightedLe;
+                const float3 s = brdfSpec * weightedLe;
                 if (!any((d + s) > float3(0.0, 0.0, 0.0)))
                 {
                     continue;

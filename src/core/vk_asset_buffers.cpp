@@ -81,6 +81,8 @@ namespace
          sizeof(GpuPrimitive), BufferMemoryMode::DeviceOnly},
         {"NodeBuffer", "GPU/Nodes", "Vulkan/NodeBytes", "Vulkan/NodeCapacityBytes", sizeof(GpuNode),
          BufferMemoryMode::DeviceOnly},
+        {"EmissiveTriangleBuffer", "GPU/EmissiveTriangles", "Vulkan/EmissiveTriBytes",
+         "Vulkan/EmissiveTriCapacityBytes", sizeof(GpuEmissiveTriangle), BufferMemoryMode::DeviceOnly},
     }};
 
     constexpr const char* kModelTableTracyName = "GPU/ModelTable";
@@ -183,10 +185,13 @@ void AssetBuffers::rebuildModelTable()
             .colors = slice(AssetBuffer::Colors),
             .indices = slice(AssetBuffer::Indices),
             .nodes = slice(AssetBuffer::Nodes),
+            .emissiveTriangles = slice(AssetBuffer::EmissiveTriangles),
             .attributeMask = modelAllocations[id].extraAttributeMask,
             .nodeCount = modelAllocations[id].nodes.count,
             .meshletGroupCount = modelAllocations[id].gpu[std::to_underlying(AssetBuffer::MeshletGroups)].count,
             .firstPrimitive = modelAllocations[id].primitives.first,
+            .emissiveTriangleCount = modelAllocations[id].emissiveTriangleCount,
+            .padModel = 0,
         };
         const std::array<std::pair<vk::DeviceAddress, uint32_t>, 6> streams{{
             {model.normals, GpuModelAttribute::Normals},
@@ -494,6 +499,8 @@ std::span<const std::byte> AssetBuffers::scratchBytes(AssetBuffer id, const Pack
         return std::as_bytes(std::span(packed.primitives));
     case AssetBuffer::Nodes:
         return std::as_bytes(std::span(packed.nodes));
+    case AssetBuffer::EmissiveTriangles:
+        return std::as_bytes(std::span(packed.emissiveTriangles));
     case AssetBuffer::Count:
         break;
     }
@@ -640,6 +647,8 @@ void AssetBuffers::flushGpuAssets()
         .meshletDraw = {},
         .localBounds = glm::vec4{0.0f},
         .lights = packScratchLights(),
+        .emissivePrimRanges = {},
+        .emissiveTriangleCount = 0,
         .materialRefs = {},
         .textureRefs = std::move(geometryStore.textureRefs),
         .extraAttributeMask = 0,
@@ -668,6 +677,7 @@ void AssetBuffers::flushGpuAssets()
                                                                                   : std::vector<uint32_t>{},
         .primitives = packScratchPrimitives(),
         .nodes = packScratchNodes(),
+        .emissiveTriangles = {},
         .materialBatch = {},
     };
     if (uv0Float32) {
@@ -676,11 +686,72 @@ void AssetBuffers::flushGpuAssets()
     if (uv1Float32) {
         allocation.extraAttributeMask |= GpuModelAttribute::Uv1Float32;
     }
+
+    // Extract emissive triangles per local primitive so light_world only iterates emitting geometry
+    const uint32_t defaultMatId = materialStore.defaultMaterialId();
+    allocation.emissivePrimRanges.assign(packed.primitives.size(), ElementRange{});
+    for (size_t p = 0; p < packed.primitives.size(); ++p) {
+        const GpuPrimitive& prim = packed.primitives[p];
+        const uint32_t matRow =
+            (prim.materialId == kNoneIndex || prim.materialId >= materialStore.size()) ? defaultMatId : prim.materialId;
+        const MaterialStore::MaterialInfo& matInfo = materialStore.infos[matRow];
+        const bool isUnlit = (matInfo.material.flags & GpuMaterialFlag::Unlit) != 0u;
+        const float strength = std::max(matInfo.extension.emissiveStrength, 0.0f);
+        const glm::vec3 effEmissive = matInfo.material.emissiveFactor * strength;
+        if (isUnlit || !(effEmissive.x > 0.0f || effEmissive.y > 0.0f || effEmissive.z > 0.0f)) {
+            continue;
+        }
+
+        const uint32_t firstTri = static_cast<uint32_t>(packed.emissiveTriangles.size());
+        for (uint32_t m = 0; m < prim.meshletCount; ++m) {
+            const uint32_t meshletIdx = prim.firstMeshlet + m;
+            if (meshletIdx >= geometryStore.meshlets.size()) {
+                break;
+            }
+            const GpuMeshletDesc& ml = geometryStore.meshlets[meshletIdx];
+            for (uint32_t t = 0; t < ml.triangleCount; ++t) {
+                const uint32_t triBase = ml.triangleOffset + t * 3u;
+                if (triBase + 2u >= geometryStore.meshletTriangles.size()) {
+                    break;
+                }
+                const uint32_t c0 = geometryStore.meshletTriangles[triBase + 0u];
+                const uint32_t c1 = geometryStore.meshletTriangles[triBase + 1u];
+                const uint32_t c2 = geometryStore.meshletTriangles[triBase + 2u];
+                const uint32_t v0 = geometryStore.meshletVertices[ml.vertexOffset + c0];
+                const uint32_t v1 = geometryStore.meshletVertices[ml.vertexOffset + c1];
+                const uint32_t v2 = geometryStore.meshletVertices[ml.vertexOffset + c2];
+                if (v0 >= geometryStore.positions.size() || v1 >= geometryStore.positions.size() ||
+                    v2 >= geometryStore.positions.size()) {
+                    continue;
+                }
+                const glm::vec3 e1 = geometryStore.positions[v1] - geometryStore.positions[v0];
+                const glm::vec3 e2 = geometryStore.positions[v2] - geometryStore.positions[v0];
+                if (glm::length(glm::cross(e1, e2)) <= 1e-12f) {
+                    continue;
+                }
+                packed.emissiveTriangles.push_back(GpuEmissiveTriangle{
+                    .v0 = v0,
+                    .v1 = v1,
+                    .v2 = v2,
+                    .materialId = matRow,
+                });
+            }
+        }
+        const uint32_t triCount = static_cast<uint32_t>(packed.emissiveTriangles.size()) - firstTri;
+        if (triCount > 0u) {
+            allocation.emissivePrimRanges[p] = ElementRange{.first = firstTri, .count = triCount};
+        }
+    }
+    allocation.emissiveTriangleCount = static_cast<uint32_t>(packed.emissiveTriangles.size());
+    if (allocation.emissiveTriangleCount > 0u) {
+        logInfo(std::format("extracted {} emissive triangles across {} primitives", allocation.emissiveTriangleCount,
+                            packed.primitives.size()),
+                "AssetBuffers");
+    }
     remapScratchOffsets();
 
     // Tag each meshlet's bounds with DoubleSided / AlphaTested bits so GPU culling partitions bins with zero
     // indirection
-    const uint32_t defaultMatId = materialStore.defaultMaterialId();
     for (GpuMeshletBounds& bounds : geometryStore.meshletBounds) {
         const uint32_t primLocal = bounds.primitiveLocalIndex & GpuMeshletBoundFlag::PrimIndexMask;
         if (primLocal < packed.primitives.size()) {

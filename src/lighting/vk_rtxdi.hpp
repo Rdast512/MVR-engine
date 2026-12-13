@@ -17,6 +17,8 @@
 #include <memory>
 #include <string_view>
 
+class AssetBuffers;
+class Scene;
 class VkTracyContext;
 
 enum class DirectLightingMode : uint32_t
@@ -113,6 +115,8 @@ struct DirectLightingStats
 {
     DirectLightingMode activeMode = DirectLightingMode::Off;
     uint32_t sceneLightCount = 0;
+    uint32_t punctualLightCount = 0;
+    uint32_t emissiveLightCount = 0;
     uint32_t localLightCount = 0;
     uint32_t infiniteLightCount = 0;
     uint32_t totalLightCount = 0;
@@ -137,8 +141,9 @@ public:
     void recreate(vk::Extent2D renderExtent);
     void invalidateHistory() noexcept;
 
-    void beginFrame(uint32_t frameSlot, uint32_t frameNumber, vk::Extent2D renderExtent, const LightStore& lightStore,
-                    uint64_t sceneVersion, DebugView activeDebugView, bool needWorldLights = false);
+    void beginFrame(uint32_t frameSlot, uint32_t frameNumber, vk::Extent2D renderExtent, const Scene& scene,
+                    const AssetBuffers& assetBuffers, uint64_t sceneVersion, DebugView activeDebugView,
+                    bool needWorldLights = false);
 
     // Async compute pass (overlaps graphics stages 1-9 before rtTimelineSemaphore signal).
     void recordLightWorld(const vk::raii::CommandBuffer& cmd, uint32_t frameNumber, vk::DeviceAddress frameRootAddress,
@@ -183,6 +188,7 @@ public:
     [[nodiscard]] vk::DeviceAddress neighborOffsetsAddress() const noexcept { return neighborOffsetsBuffer.address; }
     [[nodiscard]] uint32_t neighborOffsetCapacity() const noexcept { return neighborOffsetCount; }
     [[nodiscard]] uint32_t totalLightCount() const noexcept { return currTotalLightCount; }
+    [[nodiscard]] uint32_t emissiveLightCount() const noexcept { return sceneEmissiveCount; }
     [[nodiscard]] glm::vec3 activeSunToLightDir() const noexcept;
     [[nodiscard]] glm::vec3 activeSunRadiance() const noexcept;
     [[nodiscard]] bool hasValidHistory() const noexcept { return historyValid; }
@@ -219,7 +225,7 @@ private:
     void ensureWorldLightCapacity(uint32_t requiredLights);
     void ensureReservoirResources(vk::Extent2D renderExtent);
     void destroyReservoirResources() noexcept;
-    void rebuildLightMapIfNeeded(const LightStore& lightStore, uint64_t sceneVersion);
+    void rebuildLightMapIfNeeded(const Scene& scene, const AssetBuffers& assetBuffers, uint64_t sceneVersion);
 
     const Device& device;
     const VkAllocator& allocator;
@@ -241,6 +247,9 @@ private:
     std::array<HostBuffer, MAX_FRAMES_IN_FLIGHT> constantsBuffers;
     HostBuffer sourceIndexMapBuffer;
     uint32_t sourceIndexMapCapacity = 0;
+    HostBuffer emissiveBatchesBuffer;
+    uint32_t emissiveBatchesCapacity = 0;
+    uint32_t emissiveBatchCount = 0;
 
     std::array<vk::raii::Buffer, 2> worldLightBuffers{nullptr, nullptr};
     std::array<VmaAllocation, 2> worldLightMemories{};
@@ -269,6 +278,7 @@ private:
     uint64_t cachedSceneVersion = ~0ull;
     uint32_t cachedSceneLightCount = ~0u;
     uint32_t sceneLocalCount = 0;
+    uint32_t sceneEmissiveCount = 0;
     uint32_t sceneInfiniteCount = 0;
     uint32_t currTotalLightCount = 0;
     uint32_t prevTotalLightCount = 0;
