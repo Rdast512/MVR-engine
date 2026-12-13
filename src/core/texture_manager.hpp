@@ -1,17 +1,5 @@
 #pragma once
 
-#include "vk_device.hpp"
-#include "types.hpp"
-#include "../Constants.h"
-#include "vk_allocator.hpp"
-#include "object_storage.hpp"
-#include "../util/debug.hpp"
-#include "../util/vk_tracy.hpp"
-#include "../util/vk_utils.hpp"
-#include "../static_headers/logger.hpp"
-#include "vk_descriptors.hpp"
-#include "texture_color_space.hpp"
-#include "ktxvulkan.h"
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -21,20 +9,35 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#include "../Constants.h"
+#include "../static_headers/logger.hpp"
+#include "../util/debug.hpp"
+#include "../util/vk_tracy.hpp"
+#include "../util/vk_utils.hpp"
+#include "ktxvulkan.h"
+#include "object_storage.hpp"
+#include "texture_color_space.hpp"
+#include "types.hpp"
+#include "vk_allocator.hpp"
+#include "vk_descriptors.hpp"
+#include "vk_device.hpp"
 
 // Loads textures into GPU images and registers SampledImage descriptors on the
 // resource heap. Sampling state comes from the DescriptorManager sampler heap
 // (not a VkSampler object).
-class TextureManager {
+class TextureManager
+{
 public:
-    struct StbFree {
+    struct StbFree
+    {
         void operator()(unsigned char* pixels) const;
     };
     // stb RGBA8 pixels, freed on scope exit even when the upload throws
     using StbPixels = std::unique_ptr<unsigned char, StbFree>;
 
     // CPU-only decode result; pixels is null when decoding failed
-    struct DecodedImage {
+    struct DecodedImage
+    {
         StbPixels pixels;
         int width = 0;
         int height = 0;
@@ -45,7 +48,7 @@ public:
         }
     };
 
-    explicit TextureManager(Device &deviceWrapper, const VkAllocator &allocator, DescriptorManager &descriptorManager);
+    explicit TextureManager(Device& deviceWrapper, const VkAllocator& allocator, DescriptorManager& descriptorManager);
     ~TextureManager();
 
     void init();
@@ -70,7 +73,8 @@ public:
     void releaseUnreferenced(std::span<const uint32_t> heapIndices);
     [[nodiscard]] uint32_t size() const noexcept { return static_cast<uint32_t>(heapEntries.size()); }
 
-    struct TextureInfo {
+    struct TextureInfo
+    {
         std::string name; // cache key without folder and color space
         vk::DeviceSize bytes = 0;
     };
@@ -85,6 +89,9 @@ public:
     [[nodiscard]] static size_t decodedRgba8Bytes(std::span<const uint8_t> bytes);
     [[nodiscard]] static size_t decodedRgba8FileBytes(const std::string& path);
     [[nodiscard]] static bool isKtxPath(std::string_view path);
+    // Decodes mip 0 of a KTX2 texture into a 1-byte-per-texel UNORM8 alpha plane for OMM baking.
+    [[nodiscard]] bool decodeAlphaPlaneFromKtx(const std::string& path, uint32_t& outWidth, uint32_t& outHeight,
+                                               std::vector<uint8_t>& outAlpha);
 
     // Uploads between begin and flush share one command buffer and one submit + fence wait.
     // Heap indices returned in between are valid, but the images are not sampleable until flush.
@@ -92,12 +99,12 @@ public:
     void flushUploadBatch();
 
     // Stable handles / cached data — direct access
-    Device &deviceWrapper;
-    const VkAllocator &allocator;
-    DescriptorManager &descriptorManager;
-    const vk::raii::PhysicalDevice &physicalDevice;
-    const vk::raii::Device &device;
-    const vk::raii::Queue &graphicsQueue;
+    Device& deviceWrapper;
+    const VkAllocator& allocator;
+    DescriptorManager& descriptorManager;
+    const vk::raii::PhysicalDevice& physicalDevice;
+    const vk::raii::Device& device;
+    const vk::raii::Queue& graphicsQueue;
     uint32_t graphicsQueueFamilyIndex;
 
     std::unordered_map<std::string, TextureAsset> loadedTextures;
@@ -106,14 +113,14 @@ public:
 private:
     // Resolve a relative path against the current working directory
     [[nodiscard]] std::string resolvePath(std::string_view path);
-    [[nodiscard]] std::optional<uint32_t> cachedHeapIndex(const std::string &key) const;
+    [[nodiscard]] std::optional<uint32_t> cachedHeapIndex(const std::string& key) const;
 
-    void generateMipmaps(vk::raii::CommandBuffer &commandBuffer, vk::raii::Image &image, int32_t texWidth,
+    void generateMipmaps(vk::raii::CommandBuffer& commandBuffer, vk::raii::Image& image, int32_t texWidth,
                          int32_t texHeight, uint32_t mipLevels);
 
-    [[nodiscard]] uint32_t uploadKtx(const std::string &path);
+    [[nodiscard]] uint32_t uploadKtx(const std::string& path);
     // origin names the source in the decode error (file / mime type)
-    [[nodiscard]] uint32_t uploadDecoded(const std::string &cacheKey, StbPixels pixels, int texWidth, int texHeight,
+    [[nodiscard]] uint32_t uploadDecoded(const std::string& cacheKey, StbPixels pixels, int texWidth, int texHeight,
                                          TextureColorSpace colorSpace, std::string_view origin);
     [[nodiscard]] uint32_t uploadRgba8(const std::string& cacheKey, const void* pixels, int texWidth, int texHeight,
                                        vk::Format format);
@@ -122,7 +129,8 @@ private:
     void destroyTexture(uint32_t heapIndex);
     void destroyImage(TextureAsset& asset) const;
 
-    struct HeapEntry {
+    struct HeapEntry
+    {
         std::string cacheKey; // into loadedTextures
         uint32_t refCount = 0;
     };

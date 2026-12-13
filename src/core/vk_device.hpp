@@ -35,6 +35,7 @@ struct HardwareCapabilities
     vk::PhysicalDeviceMaintenance9PropertiesKHR maintenance9;
     vk::PhysicalDeviceMaintenance10PropertiesKHR maintenance10;
     vk::PhysicalDeviceRayTracingPipelinePropertiesKHR rayTracingPipeline;
+    vk::PhysicalDeviceOpacityMicromapPropertiesEXT opacityMicromap;
     vk::PhysicalDeviceClusterAccelerationStructurePropertiesNV clusterAccelerationStructure;
     vk::PhysicalDevicePartitionedAccelerationStructurePropertiesNV partitionedAccelerationStructure;
 

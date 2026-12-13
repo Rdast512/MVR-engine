@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // One primitive's meshlets and cluster groups before they are appended to the store:
@@ -22,6 +23,23 @@ struct MeshletGroupRange
     MeshletDraw meshlets;
     uint32_t firstGroup = 0;
     uint32_t groupCount = 0;
+};
+
+// Scratch UNORM8 alpha plane retained during load only for AlphaMask/AlphaBlend baseColor textures.
+struct AlphaTexturePlane
+{
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<uint8_t> alpha;
+};
+
+// Scratch glTF sampler parameters retained during load for OMM CPU baking.
+struct SamplerOmmParams
+{
+    int32_t minFilter = -1;
+    int32_t magFilter = -1;
+    int32_t wrapS = 10497; // glTF default REPEAT
+    int32_t wrapT = 10497;
 };
 
 // streams one primitive lacks and must get generated
@@ -58,6 +76,10 @@ public:
     std::vector<std::string> extensionsRequired;
     // texture heap indices the loaded model retains; the flush hands them to its ModelAllocation
     std::vector<uint32_t> textureRefs;
+    // load-scratch UNORM8 alpha planes keyed by texture heap index (AlphaMask/AlphaBlend baseColor only)
+    std::unordered_map<uint32_t, AlphaTexturePlane> alphaPlanes;
+    // load-scratch glTF sampler wrap/filter params keyed by sampler heap index
+    std::unordered_map<uint32_t, SamplerOmmParams> samplerOmmParams;
 
     // GpuModelAttribute bits of the optional streams any primitive of this load provided;
     // absent streams stay zero-filled in scratch and are not uploaded

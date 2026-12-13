@@ -10,6 +10,7 @@
 #include <vulkan/vulkan_raii.hpp>
 #include "../core/types.hpp"
 #include "../rt/vk_mega_geometry.hpp"
+#include "../rt/vk_omm.hpp"
 #include "../util/vk_utils.hpp"
 #include "geometry_store.hpp"
 #include "light_store.hpp"
@@ -83,6 +84,8 @@ struct ModelAllocation
     uint32_t extraAttributeMask = 0;
     // entities drawing the model
     uint32_t refCount = 0;
+    // opacity micromap storage + handles freed on model unload (declared before megaGeometry so CLAS dies first)
+    ModelOmmData ommData;
     // compacted CLAS + cluster BLAS pools freed automatically on model unload
     ModelMegaGeometry megaGeometry;
 };

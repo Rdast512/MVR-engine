@@ -591,6 +591,8 @@ void GeometryStore::clearScratch()
     drop(meshletTriangles);
     presentStreams = 0;
     textureRefs = {};
+    alphaPlanes.clear();
+    samplerOmmParams.clear();
     flushedPrimitiveCount = static_cast<uint32_t>(primitiveDraws.size());
     flushedAuxBlobCount = static_cast<uint32_t>(auxBlobs.size());
     flushedNodeCount = static_cast<uint32_t>(nodeDraws.size());

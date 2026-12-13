@@ -532,6 +532,49 @@ if (WIN32)
         target_link_libraries(TracyClient PRIVATE ws2_32 dbghelp user32)
 endif ()
 
+# --- NVIDIA OMM SDK 1.9.2 (CPU baker static lib; excludes stb_lib.cpp to avoid ThirdPartyImpl symbol clashes) ---
+set(OMM_SDK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/_deps/src/omm")
+add_library(omm_sdk STATIC
+        "${OMM_SDK_ROOT}/libraries/omm-lib/src/bake.cpp"
+        "${OMM_SDK_ROOT}/libraries/omm-lib/src/bake_cpu_impl.cpp"
+        "${OMM_SDK_ROOT}/libraries/omm-lib/src/bake_gpu_impl.cpp"
+        "${OMM_SDK_ROOT}/libraries/omm-lib/src/debug_impl.cpp"
+        "${OMM_SDK_ROOT}/libraries/omm-lib/src/serialize_impl.cpp"
+        "${OMM_SDK_ROOT}/libraries/omm-lib/src/shader_bindings.cpp"
+        "${OMM_SDK_ROOT}/libraries/omm-lib/src/texture_impl.cpp"
+        "${OMM_SDK_ROOT}/external/xxHash/xxhash.c"
+        "${OMM_SDK_ROOT}/external/lz4/lib/lz4.c"
+)
+target_include_directories(omm_sdk
+        PUBLIC
+        $<BUILD_INTERFACE:${OMM_SDK_ROOT}/libraries/omm-lib/include>
+        PRIVATE
+        "${OMM_SDK_ROOT}/libraries/omm-lib/src"
+        "${OMM_SDK_ROOT}/libraries/omm-lib/shaders"
+        "${OMM_SDK_ROOT}/external/xxHash"
+        "${OMM_SDK_ROOT}/external/lz4/lib"
+        "${OMM_SDK_ROOT}/external/stb"
+)
+target_compile_definitions(omm_sdk
+        PUBLIC
+        "OMM_API=extern \"C\""
+        PRIVATE
+        OMM_VK_S_SHIFT=100
+        OMM_VK_T_SHIFT=200
+        OMM_VK_B_SHIFT=300
+        OMM_VK_U_SHIFT=400
+        GLM_ENABLE_EXPERIMENTAL
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        _CRT_SECURE_NO_WARNINGS
+)
+target_link_libraries(omm_sdk PRIVATE glm::glm)
+if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(omm_sdk PRIVATE -msse4.1 -Wno-everything)
+endif ()
+set_target_properties(omm_sdk PROPERTIES POSITION_INDEPENDENT_CODE ON SKIP_PRECOMPILE_HEADERS ON)
+add_library(ThirdParty::omm ALIAS omm_sdk)
+
 
 # ------------------------------------------------------------------------------
 # Targets Definition

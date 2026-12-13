@@ -144,3 +144,8 @@ void setDebugName(const vk::raii::Device& device, const vk::raii::Semaphore& sem
 {
     setDebugNameImpl(device, semaphore, name, vk::ObjectType::eSemaphore);
 }
+
+void setDebugName(const vk::raii::Device& device, const vk::raii::MicromapEXT& micromap, std::string_view name)
+{
+    setDebugNameImpl(device, micromap, name, vk::ObjectType::eMicromapEXT);
+}

@@ -325,6 +325,8 @@ namespace
         // color spaces the model's materials sample this image in (collectGltfImageUses)
         bool usedSrgb = false;
         bool usedLinear = false;
+        // referenced as baseColor/diffuse by an AlphaMask or AlphaBlend material
+        bool usedForAlpha = false;
         int width = 0;
         int height = 0;
         std::string mime;
@@ -516,10 +518,62 @@ namespace
         return decodeBase64(payload);
     }
 
+    static void recordAlphaPlaneFromRgba(GeometryStore& geometry, uint32_t heapIndex, std::span<const uint8_t> rgba,
+                                         uint32_t width, uint32_t height)
+    {
+        if (heapIndex == kNoneIndex || width == 0u || height == 0u || geometry.alphaPlanes.contains(heapIndex)) {
+            return;
+        }
+        const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
+        if (rgba.size() < pixelCount * 4u) {
+            return;
+        }
+        AlphaTexturePlane plane{.width = width, .height = height, .alpha = std::vector<uint8_t>(pixelCount)};
+        for (size_t i = 0; i < pixelCount; ++i) {
+            plane.alpha[i] = rgba[i * 4u + 3u];
+        }
+        geometry.alphaPlanes.emplace(heapIndex, std::move(plane));
+    }
+
+    static void ensureAlphaPlaneForImage(GltfLoadCtx& ctx, const GltfImageSrc& image, uint32_t heapIndex)
+    {
+        if (!image.usedForAlpha || heapIndex == kNoneIndex || ctx.geometry.alphaPlanes.contains(heapIndex)) {
+            return;
+        }
+        if (image.predecoded.pixels) {
+            recordAlphaPlaneFromRgba(ctx.geometry, heapIndex, image.predecoded.rgba(),
+                                     static_cast<uint32_t>(image.predecoded.width),
+                                     static_cast<uint32_t>(image.predecoded.height));
+            return;
+        }
+        if (!image.decodedRgba.empty() && image.width > 0 && image.height > 0) {
+            recordAlphaPlaneFromRgba(ctx.geometry, heapIndex, image.decodedRgba, static_cast<uint32_t>(image.width),
+                                     static_cast<uint32_t>(image.height));
+            return;
+        }
+        if (!image.path.empty() && TextureManager::isKtxPath(image.path)) {
+            AlphaTexturePlane plane{};
+            if (ctx.textures.decodeAlphaPlaneFromKtx(image.path, plane.width, plane.height, plane.alpha)) {
+                ctx.geometry.alphaPlanes.emplace(heapIndex, std::move(plane));
+            }
+            return;
+        }
+        TextureManager::DecodedImage decoded = !image.encoded.empty()
+            ? TextureManager::decodeRgba8(image.encoded)
+            : (!image.path.empty() ? TextureManager::decodeRgba8File(image.path) : TextureManager::DecodedImage{});
+        if (decoded.pixels) {
+            recordAlphaPlaneFromRgba(ctx.geometry, heapIndex, decoded.rgba(), static_cast<uint32_t>(decoded.width),
+                                     static_cast<uint32_t>(decoded.height));
+        }
+    }
+
     static uint32_t loadGltfImage(GltfLoadCtx& ctx, GltfImageSrc& image, TextureColorSpace colorSpace)
     {
         uint32_t& heap = colorSpace == TextureColorSpace::Srgb ? image.heapSrgb : image.heapLinear;
         if (heap != kNoneIndex || image.isBroken) {
+            if (heap != kNoneIndex) {
+                ensureAlphaPlaneForImage(ctx, image, heap);
+            }
             return heap;
         }
         // one undecodable image must not abort the model; material falls back to no texture
@@ -543,6 +597,7 @@ namespace
         }
         if (heap != kNoneIndex) {
             ctx.textureRefs.push_back(heap);
+            ensureAlphaPlaneForImage(ctx, image, heap);
         }
         return heap;
     }
@@ -607,6 +662,7 @@ namespace
     static std::vector<uint32_t> parseGltfSamplers(GltfLoadCtx& ctx, const tg3_model& model)
     {
         logDebug(std::format("glTF samplers: {}", model.samplers_count), "AssetLoader");
+        ctx.geometry.samplerOmmParams[ctx.defaultSamplerHeap] = SamplerOmmParams{};
         std::vector<uint32_t> heapIndices(model.samplers_count, ctx.defaultSamplerHeap);
         for (uint32_t i = 0; i < model.samplers_count; ++i) {
             const tg3_sampler& sampler = model.samplers[i];
@@ -616,6 +672,12 @@ namespace
                      "AssetLoader");
             heapIndices[i] =
                 ctx.textures.getOrCreateSampler(sampler.min_filter, sampler.mag_filter, sampler.wrap_s, sampler.wrap_t);
+            ctx.geometry.samplerOmmParams[heapIndices[i]] = SamplerOmmParams{
+                .minFilter = sampler.min_filter,
+                .magFilter = sampler.mag_filter,
+                .wrapS = sampler.wrap_s,
+                .wrapT = sampler.wrap_t,
+            };
             parseGltfExtras(ctx.geometry, AuxOwnerKind::Sampler, i, sampler.ext, std::format("sampler[{}]", i));
         }
         return heapIndices;
@@ -1195,16 +1257,37 @@ namespace
     static void collectGltfImageUses(GltfLoadCtx& ctx, const tg3_model& model)
     {
         ZoneScopedN("AssetLoader::collectGltfImageUses");
+        const auto markAlphaTexture = [&](int32_t textureIndex)
+        {
+            if (textureIndex < 0 || static_cast<uint32_t>(textureIndex) >= ctx.gltfTextures.size()) {
+                return;
+            }
+            const int32_t imageIndex = ctx.gltfTextures[static_cast<uint32_t>(textureIndex)].imageIndex;
+            if (imageIndex >= 0 && static_cast<uint32_t>(imageIndex) < ctx.images.size()) {
+                ctx.images[static_cast<uint32_t>(imageIndex)].usedForAlpha = true;
+            }
+        };
         ctx.collectImageUses = true;
         for (uint32_t i = 0; i < model.materials_count; ++i) {
             const tg3_material& material = model.materials[i];
             const tg3_pbr_metallic_roughness& pbr = material.pbr_metallic_roughness;
+            const bool isAlphaMaterial = (alphaModeFlags(strView(material.alpha_mode), 0) &
+                                          GpuMaterialFlag::AlphaModeMask) != GpuMaterialFlag::AlphaOpaque;
             // spec-gloss replaces baseColor and metallicRoughness; skip superseded fallback textures
-            if (findExtensionValue(material.ext, kSpecularGlossinessExtension) == nullptr) {
+            const tg3_value* specGloss = findExtensionValue(material.ext, kSpecularGlossinessExtension);
+            if (specGloss == nullptr) {
                 (void)resolveTextureImage(ctx, pbr.base_color_texture.index,
                                           gltfTextureSlotColorSpace("baseColorTexture"));
+                if (isAlphaMaterial) {
+                    markAlphaTexture(pbr.base_color_texture.index);
+                }
                 (void)resolveTextureImage(ctx, pbr.metallic_roughness_texture.index,
                                           gltfTextureSlotColorSpace("metallicRoughnessTexture"));
+            } else if (isAlphaMaterial) {
+                const tg3_value* diffuseTex = objectField(specGloss, "diffuseTexture");
+                if (diffuseTex != nullptr && diffuseTex->type == TG3_VALUE_OBJECT) {
+                    markAlphaTexture(valueAsInt(objectField(diffuseTex, "index"), -1));
+                }
             }
             (void)resolveTextureImage(ctx, material.normal_texture.index, gltfTextureSlotColorSpace("normalTexture"));
             (void)resolveTextureImage(ctx, material.occlusion_texture.index,

@@ -428,7 +428,7 @@ void Device::queryCapabilities()
         vk::PhysicalDeviceMaintenance5Properties, vk::PhysicalDeviceMaintenance6Properties,
         vk::PhysicalDeviceMaintenance7PropertiesKHR, vk::PhysicalDeviceMaintenance9PropertiesKHR,
         vk::PhysicalDeviceMaintenance10PropertiesKHR, vk::PhysicalDeviceRayTracingPipelinePropertiesKHR,
-        vk::PhysicalDevicePartitionedAccelerationStructurePropertiesNV,
+        vk::PhysicalDeviceOpacityMicromapPropertiesEXT, vk::PhysicalDevicePartitionedAccelerationStructurePropertiesNV,
         vk::PhysicalDeviceClusterAccelerationStructurePropertiesNV>
         propertiesChain;
     physicalDevice.getProperties2(&propertiesChain.get<vk::PhysicalDeviceProperties2>());
@@ -519,6 +519,7 @@ void Device::queryCapabilities()
     capabilities.maintenance9 = propertiesChain.get<vk::PhysicalDeviceMaintenance9PropertiesKHR>();
     capabilities.maintenance10 = propertiesChain.get<vk::PhysicalDeviceMaintenance10PropertiesKHR>();
     capabilities.rayTracingPipeline = propertiesChain.get<vk::PhysicalDeviceRayTracingPipelinePropertiesKHR>();
+    capabilities.opacityMicromap = propertiesChain.get<vk::PhysicalDeviceOpacityMicromapPropertiesEXT>();
     capabilities.partitionedAccelerationStructure =
         propertiesChain.get<vk::PhysicalDevicePartitionedAccelerationStructurePropertiesNV>();
     capabilities.clusterAccelerationStructure =
@@ -538,12 +539,15 @@ void Device::queryCapabilities()
                         capabilities.clusterAccelerationStructure.maxVerticesPerCluster,
                         capabilities.clusterAccelerationStructure.maxTrianglesPerCluster));
     }
-    logInfo(std::format("Cluster limits: mesh={}V/{}T clas={}V/{}T ptlasMaxPartitions={}",
-                        capabilities.meshShader.maxMeshOutputVertices, capabilities.meshShader.maxMeshOutputPrimitives,
-                        capabilities.clusterAccelerationStructure.maxVerticesPerCluster,
-                        capabilities.clusterAccelerationStructure.maxTrianglesPerCluster,
-                        capabilities.partitionedAccelerationStructure.maxPartitionCount),
-            "Device");
+    logInfo(
+        std::format("Cluster limits: mesh={}V/{}T clas={}V/{}T ptlasMaxPartitions={} ommMaxSubdiv=2state:{}/4state:{}",
+                    capabilities.meshShader.maxMeshOutputVertices, capabilities.meshShader.maxMeshOutputPrimitives,
+                    capabilities.clusterAccelerationStructure.maxVerticesPerCluster,
+                    capabilities.clusterAccelerationStructure.maxTrianglesPerCluster,
+                    capabilities.partitionedAccelerationStructure.maxPartitionCount,
+                    capabilities.opacityMicromap.maxOpacity2StateSubdivisionLevel,
+                    capabilities.opacityMicromap.maxOpacity4StateSubdivisionLevel),
+        "Device");
 }
 
 void Device::createLogicalDevice()

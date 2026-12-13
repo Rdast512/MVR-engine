@@ -914,7 +914,7 @@ void NrdDenoiser::recordPrepare(const vk::raii::CommandBuffer& cmd, const NrdEva
 }
 
 void NrdDenoiser::recordDispatchIsolated(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot,
-                                         const NrdEvalInputs& inputs, VkTracyContext* tracyCtx)
+                                         const NrdEvalInputs& inputs, [[maybe_unused]] VkTracyContext* tracyCtx)
 {
     if (!isReady()) {
         return;

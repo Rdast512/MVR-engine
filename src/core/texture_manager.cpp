@@ -2,14 +2,17 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstring>
 #include <format>
 #include <limits>
 #include <stdexcept>
 #include "stb_image.h"
 #include "tiny_gltf_v3.h"
 
-TextureManager::TextureManager(Device& deviceWrapper, const VkAllocator& allocator, DescriptorManager &descriptorManager) :
+TextureManager::TextureManager(Device& deviceWrapper, const VkAllocator& allocator,
+                               DescriptorManager& descriptorManager) :
     deviceWrapper(deviceWrapper), allocator(allocator), descriptorManager(descriptorManager),
     physicalDevice(deviceWrapper.physicalDevice), device(deviceWrapper.vkdevice),
     graphicsQueue(deviceWrapper.graphicsQueue), graphicsQueueFamilyIndex(deviceWrapper.graphicsIndex)
@@ -56,185 +59,402 @@ TextureManager::~TextureManager()
 
 // ── format-detecting texture loader ─────────────────────────
 
-namespace {
-
-enum class TextureFormat { Ktx, Png, Unknown };
-
-// KTX images are host-copied straight into the layout their heap descriptor declares
-constexpr vk::ImageLayout kKtxSampledLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
-
-// clamps sampling to level 0 for non-mipmapped min filters
-constexpr float kNoMipMaxLod = 0.25f;
-
-TextureFormat detectFormat(std::string_view path)
+namespace
 {
-    const auto dot = path.rfind('.');
-    if (dot == std::string_view::npos) {
+
+    enum class TextureFormat
+    {
+        Ktx,
+        Png,
+        Unknown
+    };
+
+    // KTX images are host-copied straight into the layout their heap descriptor declares
+    constexpr vk::ImageLayout kKtxSampledLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+
+    // clamps sampling to level 0 for non-mipmapped min filters
+    constexpr float kNoMipMaxLod = 0.25f;
+
+    TextureFormat detectFormat(std::string_view path)
+    {
+        const auto dot = path.rfind('.');
+        if (dot == std::string_view::npos) {
+            return TextureFormat::Unknown;
+        }
+
+        const std::string_view ext = path.substr(dot);
+        if (ext == ".ktx" || ext == ".ktx2") {
+            return TextureFormat::Ktx;
+        }
+        if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp") {
+            return TextureFormat::Png;
+        }
         return TextureFormat::Unknown;
     }
 
-    const std::string_view ext = path.substr(dot);
-    if (ext == ".ktx" || ext == ".ktx2") {
-        return TextureFormat::Ktx;
-    }
-    if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp") {
-        return TextureFormat::Png;
-    }
-    return TextureFormat::Unknown;
-}
-
-bool containsImageLayout(const std::vector<vk::ImageLayout>& layouts, vk::ImageLayout layout)
-{
-    return std::ranges::find(layouts, layout) != layouts.end();
-}
-
-// HOST_TRANSFER makes GENERAL as cheap as OPTIMAL for host copies / later sample.
-// other host-transition dests (TRANSFER_DST, SHADER_READ_ONLY) add no benefit.
-vk::ImageLayout stbHostCopyDstLayout(const vk::raii::PhysicalDevice& physicalDevice,
-                                     const HardwareCapabilities& capabilities, vk::Format format)
-{
-    const auto formatChain =
-        physicalDevice.getFormatProperties2<vk::FormatProperties2, vk::FormatProperties3>(format);
-    if (!(formatChain.get<vk::FormatProperties3>().optimalTilingFeatures &
-          vk::FormatFeatureFlagBits2::eHostImageTransfer)) {
-        throw std::runtime_error("RGBA8 format lacks HOST_IMAGE_TRANSFER");
+    bool containsImageLayout(const std::vector<vk::ImageLayout>& layouts, vk::ImageLayout layout)
+    {
+        return std::ranges::find(layouts, layout) != layouts.end();
     }
 
-    if (!containsImageLayout(capabilities.hostImageCopyDstLayouts, vk::ImageLayout::eGeneral)) {
-        throw std::runtime_error("host image copy dest layouts missing GENERAL");
+    // HOST_TRANSFER makes GENERAL as cheap as OPTIMAL for host copies / later sample.
+    // other host-transition dests (TRANSFER_DST, SHADER_READ_ONLY) add no benefit.
+    vk::ImageLayout stbHostCopyDstLayout(const vk::raii::PhysicalDevice& physicalDevice,
+                                         const HardwareCapabilities& capabilities, vk::Format format)
+    {
+        const auto formatChain =
+            physicalDevice.getFormatProperties2<vk::FormatProperties2, vk::FormatProperties3>(format);
+        if (!(formatChain.get<vk::FormatProperties3>().optimalTilingFeatures &
+              vk::FormatFeatureFlagBits2::eHostImageTransfer)) {
+            throw std::runtime_error("RGBA8 format lacks HOST_IMAGE_TRANSFER");
+        }
+
+        if (!containsImageLayout(capabilities.hostImageCopyDstLayouts, vk::ImageLayout::eGeneral)) {
+            throw std::runtime_error("host image copy dest layouts missing GENERAL");
+        }
+
+        const vk::PhysicalDeviceImageFormatInfo2 formatInfo{
+            .format = format,
+            .type = vk::ImageType::e2D,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eHostTransfer | vk::ImageUsageFlagBits::eTransferSrc |
+                vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+        };
+        const auto perfChain =
+            physicalDevice
+                .getImageFormatProperties2<vk::ImageFormatProperties2, vk::HostImageCopyDevicePerformanceQuery>(
+                    formatInfo);
+        const auto& perf = perfChain.get<vk::HostImageCopyDevicePerformanceQuery>();
+        logInfo(std::format("hostImageCopy perf ({}): optimalDeviceAccess={} identicalMemoryLayout={}",
+                            vk::to_string(format), static_cast<bool>(perf.optimalDeviceAccess),
+                            static_cast<bool>(perf.identicalMemoryLayout)),
+                "TextureManager");
+        if (!perf.optimalDeviceAccess) {
+            logInfo("HOST_TRANSFER may be slower to sample than a non-host-transfer image", "TextureManager");
+        }
+
+        // mip chain is built with linear blits
+        const vk::FormatProperties formatProperties = physicalDevice.getFormatProperties2(format).formatProperties;
+        if (!(formatProperties.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImageFilterLinear)) {
+            throw std::runtime_error("Texture image format does not support linear blitting!");
+        }
+
+        return vk::ImageLayout::eGeneral;
     }
 
-    const vk::PhysicalDeviceImageFormatInfo2 formatInfo{
-        .format = format,
-        .type = vk::ImageType::e2D,
-        .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eHostTransfer | vk::ImageUsageFlagBits::eTransferSrc |
-                 vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+    using KtxTexturePtr = std::unique_ptr<ktxTexture2, decltype(&ktxTexture2_Destroy)>;
+
+    // typed ktxTexture2 API: the generic ktxTexture_* vtable calls trip UBSan function-type checks
+    // zstd levels are inflated on load
+    KtxTexturePtr openKtx2(const std::string& path)
+    {
+        ktxTexture2* rawTexture = nullptr;
+        if (ktxTexture2_CreateFromNamedFile(path.c_str(), KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT, &rawTexture) !=
+                KTX_SUCCESS ||
+            !rawTexture) {
+            throw std::runtime_error("Failed to load KTX2 texture: " + path);
+        }
+        KtxTexturePtr texture(rawTexture, &ktxTexture2_Destroy);
+
+        if (texture->numDimensions != 2 || texture->numLayers != 1 || texture->numFaces != 1 ||
+            ktxTexture2_NeedsTranscoding(texture.get())) {
+            throw std::runtime_error("Unsupported KTX2 texture (expected 2D, single layer, not Basis): " + path);
+        }
+        return texture;
+    }
+
+    constexpr std::array<uint16_t, 64> kBc7Partition2Mask = {
+        0xccccu, 0x8888u, 0xeeeeu, 0xecc8u, 0xc880u, 0xfeecu, 0xfec8u, 0xec80u, 0xc800u, 0xffecu, 0xfe80u,
+        0xe800u, 0xffe8u, 0xff00u, 0xfff0u, 0xf000u, 0xf710u, 0x008eu, 0x7100u, 0x08ceu, 0x008cu, 0x7310u,
+        0x3100u, 0x8cceu, 0x088cu, 0x3110u, 0x6666u, 0x366cu, 0x17e8u, 0x0ff0u, 0x718eu, 0x399cu, 0xaaaau,
+        0xf0f0u, 0x5a5au, 0x33ccu, 0x3c3cu, 0x55aau, 0x9696u, 0xa55au, 0x73ceu, 0x13c8u, 0x324cu, 0x3bdcu,
+        0x6996u, 0xc33cu, 0x9966u, 0x0660u, 0x0272u, 0x04e4u, 0x4e40u, 0x2720u, 0xc936u, 0x936cu, 0x39c6u,
+        0x639cu, 0x9336u, 0x9cc6u, 0x817eu, 0xe718u, 0xccf0u, 0x0fccu, 0x7744u, 0xee22u,
     };
-    const auto perfChain =
-        physicalDevice.getImageFormatProperties2<vk::ImageFormatProperties2,
-                                                 vk::HostImageCopyDevicePerformanceQuery>(formatInfo);
-    const auto& perf = perfChain.get<vk::HostImageCopyDevicePerformanceQuery>();
-    logInfo(std::format("hostImageCopy perf ({}): optimalDeviceAccess={} identicalMemoryLayout={}",
-                         vk::to_string(format), static_cast<bool>(perf.optimalDeviceAccess),
-                         static_cast<bool>(perf.identicalMemoryLayout)),
-             "TextureManager");
-    if (!perf.optimalDeviceAccess) {
-        logInfo("HOST_TRANSFER may be slower to sample than a non-host-transfer image", "TextureManager");
-    }
 
-    // mip chain is built with linear blits
-    const vk::FormatProperties formatProperties = physicalDevice.getFormatProperties2(format).formatProperties;
-    if (!(formatProperties.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImageFilterLinear)) {
-        throw std::runtime_error("Texture image format does not support linear blitting!");
-    }
-
-    return vk::ImageLayout::eGeneral;
-}
-
-using KtxTexturePtr = std::unique_ptr<ktxTexture2, decltype(&ktxTexture2_Destroy)>;
-
-// typed ktxTexture2 API: the generic ktxTexture_* vtable calls trip UBSan function-type checks
-// zstd levels are inflated on load
-KtxTexturePtr openKtx2(const std::string& path)
-{
-    ktxTexture2* rawTexture = nullptr;
-    if (ktxTexture2_CreateFromNamedFile(path.c_str(), KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT, &rawTexture) !=
-            KTX_SUCCESS ||
-        !rawTexture) {
-        throw std::runtime_error("Failed to load KTX2 texture: " + path);
-    }
-    KtxTexturePtr texture(rawTexture, &ktxTexture2_Destroy);
-
-    if (texture->numDimensions != 2 || texture->numLayers != 1 || texture->numFaces != 1 ||
-        ktxTexture2_NeedsTranscoding(texture.get())) {
-        throw std::runtime_error("Unsupported KTX2 texture (expected 2D, single layer, not Basis): " + path);
-    }
-    return texture;
-}
-
-vk::Format rgbaFormat(TextureColorSpace colorSpace)
-{
-    return colorSpace == TextureColorSpace::Srgb ? vk::Format::eR8G8B8A8Srgb : vk::Format::eR8G8B8A8Unorm;
-}
-
-const char* colorSpaceSuffix(TextureColorSpace colorSpace)
-{
-    return colorSpace == TextureColorSpace::Srgb ? "|srgb" : "|linear";
-}
-
-uint64_t packSamplerKey(int32_t minFilter, int32_t magFilter, int32_t wrapS, int32_t wrapT)
-{
-    const auto u16 = [](int32_t v) { return static_cast<uint16_t>(v); };
-    return static_cast<uint64_t>(u16(minFilter)) | (static_cast<uint64_t>(u16(magFilter)) << 16) |
-           (static_cast<uint64_t>(u16(wrapS)) << 32) | (static_cast<uint64_t>(u16(wrapT)) << 48);
-}
-
-vk::SamplerAddressMode wrapToVk(int32_t wrap)
-{
-    switch (wrap) {
-    case TG3_TEXTURE_WRAP_CLAMP_TO_EDGE:
-        return vk::SamplerAddressMode::eClampToEdge;
-    case TG3_TEXTURE_WRAP_MIRRORED_REPEAT:
-        return vk::SamplerAddressMode::eMirroredRepeat;
-    default:
-        return vk::SamplerAddressMode::eRepeat;
-    }
-}
-
-vk::SamplerCreateInfo samplerInfoFromGltf(int32_t minFilter, int32_t magFilter, int32_t wrapS, int32_t wrapT,
-                                          float maxSamplerAnisotropy)
-{
-    const vk::Filter mag = magFilter == TG3_TEXTURE_FILTER_NEAREST ? vk::Filter::eNearest : vk::Filter::eLinear;
-    vk::Filter min = vk::Filter::eLinear;
-    vk::SamplerMipmapMode mip = vk::SamplerMipmapMode::eLinear;
-    float maxLod = vk::LodClampNone;
-    switch (minFilter) {
-    case TG3_TEXTURE_FILTER_NEAREST:
-        min = vk::Filter::eNearest;
-        mip = vk::SamplerMipmapMode::eNearest;
-        maxLod = kNoMipMaxLod;
-        break;
-    case TG3_TEXTURE_FILTER_LINEAR:
-        mip = vk::SamplerMipmapMode::eNearest;
-        maxLod = kNoMipMaxLod;
-        break;
-    case TG3_TEXTURE_FILTER_NEAREST_MIPMAP_NEAREST:
-        min = vk::Filter::eNearest;
-        mip = vk::SamplerMipmapMode::eNearest;
-        break;
-    case TG3_TEXTURE_FILTER_LINEAR_MIPMAP_NEAREST:
-        mip = vk::SamplerMipmapMode::eNearest;
-        break;
-    case TG3_TEXTURE_FILTER_NEAREST_MIPMAP_LINEAR:
-        min = vk::Filter::eNearest;
-        mip = vk::SamplerMipmapMode::eLinear;
-        break;
-    default:
-        break;
-    }
-
-    const vk::SamplerAddressMode addressS = wrapToVk(wrapS);
-    const vk::SamplerAddressMode addressT = wrapToVk(wrapT);
-    const bool anisotropy = mag == vk::Filter::eLinear && min == vk::Filter::eLinear &&
-                            mip == vk::SamplerMipmapMode::eLinear;
-
-    return vk::SamplerCreateInfo{
-        .magFilter = mag,
-        .minFilter = min,
-        .mipmapMode = mip,
-        .addressModeU = addressS,
-        .addressModeV = addressT,
-        .addressModeW = vk::SamplerAddressMode::eRepeat,
-        .mipLodBias = 0.0f,
-        .anisotropyEnable = anisotropy ? vk::True : vk::False,
-        .maxAnisotropy = anisotropy ? maxSamplerAnisotropy : 1.0f,
-        .compareEnable = vk::False,
-        .compareOp = vk::CompareOp::eAlways,
-        .minLod = 0.0f,
-        .maxLod = maxLod,
+    constexpr std::array<uint8_t, 64> kBc7AnchorIndex2 = {
+        15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 2,  8, 2,  2, 8,
+        8,  15, 2,  8,  2,  2,  8,  8,  2,  2,  15, 15, 6,  8,  2,  8,  15, 15, 2, 8,  2, 2,
+        2,  15, 15, 6,  6,  2,  6,  8,  15, 15, 2,  2,  15, 15, 15, 15, 15, 2,  2, 15,
     };
-}
+
+    constexpr std::array<uint32_t, 4> kBc7Weights2 = {0u, 21u, 43u, 64u};
+    constexpr std::array<uint32_t, 8> kBc7Weights3 = {0u, 9u, 18u, 27u, 37u, 46u, 55u, 64u};
+    constexpr std::array<uint32_t, 16> kBc7Weights4 = {0u,  4u,  9u,  13u, 17u, 21u, 26u, 30u,
+                                                       34u, 38u, 43u, 47u, 51u, 55u, 60u, 64u};
+
+    [[nodiscard]] uint32_t bc7ReadBits(uint64_t lo, uint64_t hi, uint32_t& pos, uint32_t count) noexcept
+    {
+        uint32_t value = 0;
+        if (pos < 64u) {
+            value = static_cast<uint32_t>((lo >> pos) & ((1ULL << count) - 1ULL));
+            if (pos + count > 64u) {
+                const uint32_t lowBits = 64u - pos;
+                value |= static_cast<uint32_t>((hi & ((1ULL << (count - lowBits)) - 1ULL)) << lowBits);
+            }
+        } else {
+            value = static_cast<uint32_t>((hi >> (pos - 64u)) & ((1ULL << count) - 1ULL));
+        }
+        pos += count;
+        return value;
+    }
+
+    [[nodiscard]] uint8_t bc7Interpolate(uint32_t e0, uint32_t e1, uint32_t weight) noexcept
+    {
+        return static_cast<uint8_t>(((64u - weight) * e0 + weight * e1 + 32u) >> 6u);
+    }
+
+    // Khronos Data Format Spec §22: extracts 4x4 UNORM8 alpha values from a 16-byte BC7 block.
+    void decodeBc7AlphaBlock(const uint8_t* block, std::array<uint8_t, 16>& outAlpha) noexcept
+    {
+        uint64_t lo = 0;
+        uint64_t hi = 0;
+        std::memcpy(&lo, block, sizeof(uint64_t));
+        std::memcpy(&hi, block + sizeof(uint64_t), sizeof(uint64_t));
+
+        const uint8_t modeByte = static_cast<uint8_t>(lo & 0xffu);
+        if (modeByte == 0u) {
+            outAlpha.fill(0u);
+            return;
+        }
+        const uint32_t mode = static_cast<uint32_t>(std::countr_zero(modeByte));
+        if (mode <= 3u) {
+            outAlpha.fill(255u);
+            return;
+        }
+
+        uint32_t pos = mode + 1u;
+        if (mode == 4u) {
+            const uint32_t rotation = bc7ReadBits(lo, hi, pos, 2u);
+            const uint32_t idxMode = bc7ReadBits(lo, hi, pos, 1u);
+            std::array<uint32_t, 6> rgb{};
+            for (uint32_t& c : rgb) {
+                const uint32_t v = bc7ReadBits(lo, hi, pos, 5u);
+                c = (v << 3u) | (v >> 2u);
+            }
+            const uint32_t a0Raw = bc7ReadBits(lo, hi, pos, 6u);
+            const uint32_t a1Raw = bc7ReadBits(lo, hi, pos, 6u);
+            const uint32_t a0 = (a0Raw << 2u) | (a0Raw >> 4u);
+            const uint32_t a1 = (a1Raw << 2u) | (a1Raw >> 4u);
+
+            std::array<uint8_t, 16> idx2{};
+            for (uint32_t t = 0; t < 16u; ++t) {
+                idx2[t] = static_cast<uint8_t>(bc7ReadBits(lo, hi, pos, t == 0u ? 1u : 2u));
+            }
+            std::array<uint8_t, 16> idx3{};
+            for (uint32_t t = 0; t < 16u; ++t) {
+                idx3[t] = static_cast<uint8_t>(bc7ReadBits(lo, hi, pos, t == 0u ? 2u : 3u));
+            }
+
+            const bool useRotatedColor = rotation != 0u;
+            const uint32_t e0 = useRotatedColor ? rgb[(rotation - 1u) * 2u] : a0;
+            const uint32_t e1 = useRotatedColor ? rgb[(rotation - 1u) * 2u + 1u] : a1;
+            const bool use3Bit = useRotatedColor ? (idxMode != 0u) : (idxMode == 0u);
+            for (uint32_t t = 0; t < 16u; ++t) {
+                const uint32_t w = use3Bit ? kBc7Weights3[idx3[t]] : kBc7Weights2[idx2[t]];
+                outAlpha[t] = bc7Interpolate(e0, e1, w);
+            }
+            return;
+        }
+
+        if (mode == 5u) {
+            const uint32_t rotation = bc7ReadBits(lo, hi, pos, 2u);
+            std::array<uint32_t, 6> rgb{};
+            for (uint32_t& c : rgb) {
+                const uint32_t v = bc7ReadBits(lo, hi, pos, 7u);
+                c = (v << 1u) | (v >> 6u);
+            }
+            const uint32_t a0 = bc7ReadBits(lo, hi, pos, 8u);
+            const uint32_t a1 = bc7ReadBits(lo, hi, pos, 8u);
+
+            std::array<uint8_t, 16> colorIdx{};
+            for (uint32_t t = 0; t < 16u; ++t) {
+                colorIdx[t] = static_cast<uint8_t>(bc7ReadBits(lo, hi, pos, t == 0u ? 1u : 2u));
+            }
+            std::array<uint8_t, 16> alphaIdx{};
+            for (uint32_t t = 0; t < 16u; ++t) {
+                alphaIdx[t] = static_cast<uint8_t>(bc7ReadBits(lo, hi, pos, t == 0u ? 1u : 2u));
+            }
+
+            const bool useRotatedColor = rotation != 0u;
+            const uint32_t e0 = useRotatedColor ? rgb[(rotation - 1u) * 2u] : a0;
+            const uint32_t e1 = useRotatedColor ? rgb[(rotation - 1u) * 2u + 1u] : a1;
+            const auto& idx = useRotatedColor ? colorIdx : alphaIdx;
+            for (uint32_t t = 0; t < 16u; ++t) {
+                outAlpha[t] = bc7Interpolate(e0, e1, kBc7Weights2[idx[t]]);
+            }
+            return;
+        }
+
+        if (mode == 6u) {
+            pos += 42u; // skip RGB endpoints (6 x 7 bits)
+            const uint32_t a0 = bc7ReadBits(lo, hi, pos, 7u);
+            const uint32_t a1 = bc7ReadBits(lo, hi, pos, 7u);
+            const uint32_t p0 = bc7ReadBits(lo, hi, pos, 1u);
+            const uint32_t p1 = bc7ReadBits(lo, hi, pos, 1u);
+            const uint32_t e0 = (a0 << 1u) | p0;
+            const uint32_t e1 = (a1 << 1u) | p1;
+            for (uint32_t t = 0; t < 16u; ++t) {
+                const uint32_t idx = bc7ReadBits(lo, hi, pos, t == 0u ? 3u : 4u);
+                outAlpha[t] = bc7Interpolate(e0, e1, kBc7Weights4[idx]);
+            }
+            return;
+        }
+
+        // mode 7: 2 subsets, 5-bit alpha endpoints + 1 p-bit each, 2-bit indices
+        const uint32_t partition = bc7ReadBits(lo, hi, pos, 6u);
+        pos += 60u; // skip RGB endpoints (12 x 5 bits)
+        std::array<uint32_t, 4> aRaw{};
+        for (uint32_t& v : aRaw) {
+            v = bc7ReadBits(lo, hi, pos, 5u);
+        }
+        std::array<uint32_t, 4> endpoints{};
+        for (uint32_t i = 0; i < 4u; ++i) {
+            const uint32_t pBit = bc7ReadBits(lo, hi, pos, 1u);
+            const uint32_t v6 = (aRaw[i] << 1u) | pBit;
+            endpoints[i] = (v6 << 2u) | (v6 >> 4u);
+        }
+        const uint16_t partMask = kBc7Partition2Mask[partition];
+        const uint32_t anchor2 = kBc7AnchorIndex2[partition];
+        for (uint32_t t = 0; t < 16u; ++t) {
+            const uint32_t idx = bc7ReadBits(lo, hi, pos, (t == 0u || t == anchor2) ? 1u : 2u);
+            const uint32_t subset = (partMask >> t) & 1u;
+            outAlpha[t] = bc7Interpolate(endpoints[subset * 2u], endpoints[subset * 2u + 1u], kBc7Weights2[idx]);
+        }
+    }
+
+    void decodeBc3AlphaBlock(const uint8_t* block, std::array<uint8_t, 16>& outAlpha) noexcept
+    {
+        std::array<uint8_t, 8> palette{};
+        palette[0] = block[0];
+        palette[1] = block[1];
+        if (palette[0] > palette[1]) {
+            for (uint32_t i = 1; i <= 6u; ++i) {
+                palette[i + 1u] = static_cast<uint8_t>(((7u - i) * palette[0] + i * palette[1] + 3u) / 7u);
+            }
+        } else {
+            for (uint32_t i = 1; i <= 4u; ++i) {
+                palette[i + 1u] = static_cast<uint8_t>(((5u - i) * palette[0] + i * palette[1] + 2u) / 5u);
+            }
+            palette[6] = 0u;
+            palette[7] = 255u;
+        }
+        uint64_t bits = 0;
+        for (uint32_t i = 0; i < 6u; ++i) {
+            bits |= static_cast<uint64_t>(block[2u + i]) << (i * 8u);
+        }
+        for (uint32_t t = 0; t < 16u; ++t) {
+            outAlpha[t] = palette[(bits >> (t * 3u)) & 7u];
+        }
+    }
+
+    void decodeBc2AlphaBlock(const uint8_t* block, std::array<uint8_t, 16>& outAlpha) noexcept
+    {
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const uint8_t loNibble = block[i] & 0x0fu;
+            const uint8_t hiNibble = block[i] >> 4u;
+            outAlpha[i * 2u] = static_cast<uint8_t>(loNibble | (loNibble << 4u));
+            outAlpha[i * 2u + 1u] = static_cast<uint8_t>(hiNibble | (hiNibble << 4u));
+        }
+    }
+
+    void decodeBc1RgbaAlphaBlock(const uint8_t* block, std::array<uint8_t, 16>& outAlpha) noexcept
+    {
+        const uint16_t c0 = static_cast<uint16_t>(block[0]) | (static_cast<uint16_t>(block[1]) << 8u);
+        const uint16_t c1 = static_cast<uint16_t>(block[2]) | (static_cast<uint16_t>(block[3]) << 8u);
+        if (c0 > c1) {
+            outAlpha.fill(255u);
+            return;
+        }
+        uint32_t indices = 0;
+        std::memcpy(&indices, block + 4u, sizeof(uint32_t));
+        for (uint32_t t = 0; t < 16u; ++t) {
+            outAlpha[t] = ((indices >> (t * 2u)) & 3u) == 3u ? 0u : 255u;
+        }
+    }
+
+    vk::Format rgbaFormat(TextureColorSpace colorSpace)
+    {
+        return colorSpace == TextureColorSpace::Srgb ? vk::Format::eR8G8B8A8Srgb : vk::Format::eR8G8B8A8Unorm;
+    }
+
+    const char* colorSpaceSuffix(TextureColorSpace colorSpace)
+    {
+        return colorSpace == TextureColorSpace::Srgb ? "|srgb" : "|linear";
+    }
+
+    uint64_t packSamplerKey(int32_t minFilter, int32_t magFilter, int32_t wrapS, int32_t wrapT)
+    {
+        const auto u16 = [](int32_t v) { return static_cast<uint16_t>(v); };
+        return static_cast<uint64_t>(u16(minFilter)) | (static_cast<uint64_t>(u16(magFilter)) << 16) |
+            (static_cast<uint64_t>(u16(wrapS)) << 32) | (static_cast<uint64_t>(u16(wrapT)) << 48);
+    }
+
+    vk::SamplerAddressMode wrapToVk(int32_t wrap)
+    {
+        switch (wrap) {
+        case TG3_TEXTURE_WRAP_CLAMP_TO_EDGE:
+            return vk::SamplerAddressMode::eClampToEdge;
+        case TG3_TEXTURE_WRAP_MIRRORED_REPEAT:
+            return vk::SamplerAddressMode::eMirroredRepeat;
+        default:
+            return vk::SamplerAddressMode::eRepeat;
+        }
+    }
+
+    vk::SamplerCreateInfo samplerInfoFromGltf(int32_t minFilter, int32_t magFilter, int32_t wrapS, int32_t wrapT,
+                                              float maxSamplerAnisotropy)
+    {
+        const vk::Filter mag = magFilter == TG3_TEXTURE_FILTER_NEAREST ? vk::Filter::eNearest : vk::Filter::eLinear;
+        vk::Filter min = vk::Filter::eLinear;
+        vk::SamplerMipmapMode mip = vk::SamplerMipmapMode::eLinear;
+        float maxLod = vk::LodClampNone;
+        switch (minFilter) {
+        case TG3_TEXTURE_FILTER_NEAREST:
+            min = vk::Filter::eNearest;
+            mip = vk::SamplerMipmapMode::eNearest;
+            maxLod = kNoMipMaxLod;
+            break;
+        case TG3_TEXTURE_FILTER_LINEAR:
+            mip = vk::SamplerMipmapMode::eNearest;
+            maxLod = kNoMipMaxLod;
+            break;
+        case TG3_TEXTURE_FILTER_NEAREST_MIPMAP_NEAREST:
+            min = vk::Filter::eNearest;
+            mip = vk::SamplerMipmapMode::eNearest;
+            break;
+        case TG3_TEXTURE_FILTER_LINEAR_MIPMAP_NEAREST:
+            mip = vk::SamplerMipmapMode::eNearest;
+            break;
+        case TG3_TEXTURE_FILTER_NEAREST_MIPMAP_LINEAR:
+            min = vk::Filter::eNearest;
+            mip = vk::SamplerMipmapMode::eLinear;
+            break;
+        default:
+            break;
+        }
+
+        const vk::SamplerAddressMode addressS = wrapToVk(wrapS);
+        const vk::SamplerAddressMode addressT = wrapToVk(wrapT);
+        const bool anisotropy =
+            mag == vk::Filter::eLinear && min == vk::Filter::eLinear && mip == vk::SamplerMipmapMode::eLinear;
+
+        return vk::SamplerCreateInfo{
+            .magFilter = mag,
+            .minFilter = min,
+            .mipmapMode = mip,
+            .addressModeU = addressS,
+            .addressModeV = addressT,
+            .addressModeW = vk::SamplerAddressMode::eRepeat,
+            .mipLodBias = 0.0f,
+            .anisotropyEnable = anisotropy ? vk::True : vk::False,
+            .maxAnisotropy = anisotropy ? maxSamplerAnisotropy : 1.0f,
+            .compareEnable = vk::False,
+            .compareOp = vk::CompareOp::eAlways,
+            .minLod = 0.0f,
+            .maxLod = maxLod,
+        };
+    }
 
 } // anonymous namespace
 
@@ -265,11 +485,11 @@ void TextureManager::init()
     defaultTextureIndex = loadTextureFromPixels("engine:default-white", kWhite, 1, 1, TextureColorSpace::Srgb);
     retain(std::span(&defaultTextureIndex, 1));
     const TextureAsset& white = loadedTextures.at(heapEntries.at(defaultTextureIndex).cacheKey);
-    descriptorManager.setFallbackImage(vk::ImageViewCreateInfo{
-        .image = *white.textureImage,
-        .viewType = vk::ImageViewType::e2D,
-        .format = rgbaFormat(TextureColorSpace::Srgb),
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}});
+    descriptorManager.setFallbackImage(
+        vk::ImageViewCreateInfo{.image = *white.textureImage,
+                                .viewType = vk::ImageViewType::e2D,
+                                .format = rgbaFormat(TextureColorSpace::Srgb),
+                                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}});
     logInfo("Initialized", "TextureManager");
 }
 
@@ -315,18 +535,15 @@ bool TextureManager::isCached(std::string cacheKey, TextureColorSpace colorSpace
     return loadedTextures.contains(cacheKey);
 }
 
-void TextureManager::StbFree::operator()(unsigned char* pixels) const
-{
-    stbi_image_free(pixels);
-}
+void TextureManager::StbFree::operator()(unsigned char* pixels) const { stbi_image_free(pixels); }
 
 TextureManager::DecodedImage TextureManager::decodeRgba8(std::span<const uint8_t> bytes)
 {
     ZoneScopedN("TextureManager::decodeRgba8");
     DecodedImage image{};
     int channels = 0;
-    image.pixels.reset(stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &image.width,
-                                             &image.height, &channels, STBI_rgb_alpha));
+    image.pixels.reset(stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &image.width, &image.height,
+                                             &channels, STBI_rgb_alpha));
     return image;
 }
 
@@ -361,9 +578,108 @@ size_t TextureManager::decodedRgba8FileBytes(const std::string& path)
     return static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
 }
 
-bool TextureManager::isKtxPath(std::string_view path)
+bool TextureManager::isKtxPath(std::string_view path) { return detectFormat(path) == TextureFormat::Ktx; }
+
+bool TextureManager::decodeAlphaPlaneFromKtx(const std::string& path, uint32_t& outWidth, uint32_t& outHeight,
+                                             std::vector<uint8_t>& outAlpha)
 {
-    return detectFormat(path) == TextureFormat::Ktx;
+    ZoneScopedN("TextureManager::decodeAlphaPlaneFromKtx");
+    try {
+        const std::string resolved = resolvePath(path);
+        ktxTexture2* rawTexture = nullptr;
+        if (ktxTexture2_CreateFromNamedFile(resolved.c_str(), KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT, &rawTexture) !=
+                KTX_SUCCESS ||
+            rawTexture == nullptr) {
+            return false;
+        }
+        KtxTexturePtr kTexture(rawTexture, &ktxTexture2_Destroy);
+        if (kTexture->numDimensions != 2 || kTexture->numLayers != 1 || kTexture->numFaces != 1) {
+            return false;
+        }
+        if (ktxTexture2_NeedsTranscoding(kTexture.get())) {
+            if (ktxTexture2_TranscodeBasis(kTexture.get(), KTX_TTF_RGBA32, 0) != KTX_SUCCESS) {
+                return false;
+            }
+        }
+
+        const uint32_t width = kTexture->baseWidth;
+        const uint32_t height = kTexture->baseHeight;
+        if (width == 0u || height == 0u) {
+            return false;
+        }
+        ktx_size_t offset = 0;
+        if (ktxTexture2_GetImageOffset(kTexture.get(), 0, 0, 0, &offset) != KTX_SUCCESS) {
+            return false;
+        }
+        const uint8_t* mipData = kTexture->pData + offset;
+        const auto fmt = static_cast<vk::Format>(kTexture->vkFormat);
+
+        outWidth = width;
+        outHeight = height;
+        outAlpha.resize(static_cast<size_t>(width) * static_cast<size_t>(height));
+
+        const auto decodeBlocks = [&](uint32_t blockBytes, auto&& blockFn)
+        {
+            const uint32_t blocksX = (width + 3u) / 4u;
+            const uint32_t blocksY = (height + 3u) / 4u;
+            std::array<uint8_t, 16> tile{};
+            for (uint32_t by = 0; by < blocksY; ++by) {
+                for (uint32_t bx = 0; bx < blocksX; ++bx) {
+                    const uint8_t* block =
+                        mipData + (static_cast<size_t>(by) * blocksX + bx) * static_cast<size_t>(blockBytes);
+                    blockFn(block, tile);
+                    const uint32_t yMax = std::min(4u, height - by * 4u);
+                    const uint32_t xMax = std::min(4u, width - bx * 4u);
+                    for (uint32_t y = 0; y < yMax; ++y) {
+                        uint8_t* dstRow = outAlpha.data() + static_cast<size_t>(by * 4u + y) * width + bx * 4u;
+                        std::memcpy(dstRow, tile.data() + static_cast<size_t>(y) * 4u, xMax);
+                    }
+                }
+            }
+        };
+
+        switch (fmt) {
+        case vk::Format::eR8G8B8A8Unorm:
+        case vk::Format::eR8G8B8A8Srgb:
+        case vk::Format::eB8G8R8A8Unorm:
+        case vk::Format::eB8G8R8A8Srgb:
+            for (size_t i = 0; i < outAlpha.size(); ++i) {
+                outAlpha[i] = mipData[i * 4u + 3u];
+            }
+            return true;
+        case vk::Format::eBc7UnormBlock:
+        case vk::Format::eBc7SrgbBlock:
+            decodeBlocks(16u, decodeBc7AlphaBlock);
+            return true;
+        case vk::Format::eBc3UnormBlock:
+        case vk::Format::eBc3SrgbBlock:
+            decodeBlocks(16u, decodeBc3AlphaBlock);
+            return true;
+        case vk::Format::eBc2UnormBlock:
+        case vk::Format::eBc2SrgbBlock:
+            decodeBlocks(16u, decodeBc2AlphaBlock);
+            return true;
+        case vk::Format::eBc1RgbaUnormBlock:
+        case vk::Format::eBc1RgbaSrgbBlock:
+            decodeBlocks(8u, decodeBc1RgbaAlphaBlock);
+            return true;
+        case vk::Format::eBc1RgbUnormBlock:
+        case vk::Format::eBc1RgbSrgbBlock:
+        case vk::Format::eR8G8B8Unorm:
+        case vk::Format::eR8G8B8Srgb:
+            std::ranges::fill(outAlpha, uint8_t{255u});
+            return true;
+        default:
+            logWarn(std::format("Unsupported KTX2 format {} for OMM alpha decode: {}", vk::to_string(fmt), path),
+                    "TextureManager");
+            outAlpha.clear();
+            return false;
+        }
+    } catch (const std::exception& error) {
+        logWarn(std::format("Failed to decode KTX2 alpha plane '{}': {}", path, error.what()), "TextureManager");
+        outAlpha.clear();
+        return false;
+    }
 }
 
 uint32_t TextureManager::loadTexture(std::string texturePath, TextureColorSpace colorSpace)
@@ -378,8 +694,10 @@ uint32_t TextureManager::loadTexture(std::string texturePath, TextureColorSpace 
         return *cached;
     }
     logDebug(std::format("loadTexture: {} → {}", path,
-                          fmt == TextureFormat::Ktx ? "KTX/KTX2" :
-                          fmt == TextureFormat::Png ? "PNG/STB" : "Unknown"), "TextureManager");
+                         fmt == TextureFormat::Ktx       ? "KTX/KTX2"
+                             : fmt == TextureFormat::Png ? "PNG/STB"
+                                                         : "Unknown"),
+             "TextureManager");
 
     if (fmt == TextureFormat::Ktx) {
         return uploadKtx(path);
@@ -459,7 +777,8 @@ uint32_t TextureManager::uploadKtx(const std::string& path)
     const auto formatChain = physicalDevice.getFormatProperties2<vk::FormatProperties2, vk::FormatProperties3>(format);
     if (!(formatChain.get<vk::FormatProperties3>().optimalTilingFeatures &
           vk::FormatFeatureFlagBits2::eHostImageTransfer)) {
-        throw std::runtime_error(std::format("KTX format {} lacks HOST_IMAGE_TRANSFER: {}", vk::to_string(format), path));
+        throw std::runtime_error(
+            std::format("KTX format {} lacks HOST_IMAGE_TRANSFER: {}", vk::to_string(format), path));
     }
 
     const uint32_t width = kTexture->baseWidth;
@@ -505,15 +824,14 @@ uint32_t TextureManager::uploadKtx(const std::string& path)
             .pRegions = regions.data(),
         });
     }
-    logDebug(std::format("KTX texture uploaded: {}×{}, {} mips, format={}", width, height, mipLevels,
-                          vk::to_string(format)),
-              "TextureManager");
+    logDebug(
+        std::format("KTX texture uploaded: {}×{}, {} mips, format={}", width, height, mipLevels, vk::to_string(format)),
+        "TextureManager");
 
-    const vk::ImageViewCreateInfo viewInfo{
-        .image = asset.textureImage,
-        .viewType = vk::ImageViewType::e2D,
-        .format = format,
-        .subresourceRange = allLevels};
+    const vk::ImageViewCreateInfo viewInfo{.image = asset.textureImage,
+                                           .viewType = vk::ImageViewType::e2D,
+                                           .format = format,
+                                           .subresourceRange = allLevels};
     asset.textureImageView = vk::raii::ImageView(device, viewInfo);
 
     descriptorManager.writeImageDescriptor(asset, viewInfo);
@@ -546,8 +864,7 @@ uint32_t TextureManager::uploadRgba8(const std::string& cacheKey, const void* pi
     tracyResourceAlloc(static_cast<VkImage>(*asset.textureImage), texBytes, "GPU/Textures");
 #ifdef TRACY_ENABLE
     {
-        const std::string texMsg =
-            std::format("Texture '{}' {}x{} mips={}", cacheKey, texWidth, texHeight, mipLevels);
+        const std::string texMsg = std::format("Texture '{}' {}x{} mips={}", cacheKey, texWidth, texHeight, mipLevels);
         TracyMessage(texMsg.c_str(), texMsg.size());
     }
     TracyPlot("Vulkan/HostImageCopyBytes", static_cast<double>(imageSize));
@@ -596,11 +913,10 @@ uint32_t TextureManager::uploadRgba8(const std::string& cacheKey, const void* pi
         flushUploadBatch();
     }
 
-    const vk::ImageViewCreateInfo viewInfo{
-        .image = asset.textureImage,
-        .viewType = vk::ImageViewType::e2D,
-        .format = format,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, mipLevels, 0, 1}};
+    const vk::ImageViewCreateInfo viewInfo{.image = asset.textureImage,
+                                           .viewType = vk::ImageViewType::e2D,
+                                           .format = format,
+                                           .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, mipLevels, 0, 1}};
     asset.textureImageView = vk::raii::ImageView(device, viewInfo);
     asset.width = static_cast<uint32_t>(texWidth);
     asset.height = static_cast<uint32_t>(texHeight);
@@ -608,8 +924,8 @@ uint32_t TextureManager::uploadRgba8(const std::string& cacheKey, const void* pi
     descriptorManager.writeImageDescriptor(asset, viewInfo);
 
     logDebug(std::format("STB texture loaded: {}×{}, {} mips (hostImageCopy) key={}", texWidth, texHeight, mipLevels,
-                          cacheKey),
-              "TextureManager");
+                         cacheKey),
+             "TextureManager");
     return registerTexture(cacheKey, std::move(asset));
 }
 
@@ -673,8 +989,7 @@ void TextureManager::release(std::span<const uint32_t> heapIndices)
 void TextureManager::releaseUnreferenced(std::span<const uint32_t> heapIndices)
 {
     for (const uint32_t heapIndex : heapIndices) {
-        if (const auto entry = heapEntries.find(heapIndex);
-            entry != heapEntries.end() && entry->second.refCount == 0) {
+        if (const auto entry = heapEntries.find(heapIndex); entry != heapEntries.end() && entry->second.refCount == 0) {
             destroyTexture(heapIndex);
         }
     }
@@ -717,8 +1032,8 @@ void TextureManager::flushUploadBatch()
 // Blit chain; all levels must be in TransferDst on entry, all end in ShaderReadOnly.
 // A level is promoted to TransferSrc only right before it is blitted from (avoids
 // BestPractices-PipelineBarrier-readToReadBarrier). Linear-blit support is checked in init().
-void TextureManager::generateMipmaps(vk::raii::CommandBuffer& commandBuffer, vk::raii::Image& image,
-                                     int32_t texWidth, int32_t texHeight, uint32_t mipLevelsIn)
+void TextureManager::generateMipmaps(vk::raii::CommandBuffer& commandBuffer, vk::raii::Image& image, int32_t texWidth,
+                                     int32_t texHeight, uint32_t mipLevelsIn)
 {
     ZoneScopedN("TextureManager::generateMipmaps");
 
@@ -726,17 +1041,16 @@ void TextureManager::generateMipmaps(vk::raii::CommandBuffer& commandBuffer, vk:
     int32_t mipHeight = texHeight;
 
     for (uint32_t i = 1; i < mipLevelsIn; ++i) {
-        const vk::ImageMemoryBarrier2 toSrc{
-            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
-            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
-            .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
-            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
-            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
-            .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
-            .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
-            .image = image,
-            .subresourceRange = {vk::ImageAspectFlagBits::eColor, i - 1, 1, 0, 1}};
+        const vk::ImageMemoryBarrier2 toSrc{.srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                                            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                                            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                                            .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+                                            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                                            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                                            .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
+                                            .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
+                                            .image = image,
+                                            .subresourceRange = {vk::ImageAspectFlagBits::eColor, i - 1, 1, 0, 1}};
         const vk::DependencyInfo toSrcDep{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toSrc};
         commandBuffer.pipelineBarrier2(toSrcDep);
 
@@ -757,17 +1071,16 @@ void TextureManager::generateMipmaps(vk::raii::CommandBuffer& commandBuffer, vk:
 
     // blit sources leave TransferSrc, the last level leaves TransferDst
     if (mipLevelsIn == 1) {
-        const vk::ImageMemoryBarrier2 toSampled{
-            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
-            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
-            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-            .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
-            .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
-            .image = image,
-            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}};
+        const vk::ImageMemoryBarrier2 toSampled{.srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                                                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                                                .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+                                                .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+                                                .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                                                .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                                                .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
+                                                .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
+                                                .image = image,
+                                                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}};
         const vk::DependencyInfo dep{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toSampled};
         commandBuffer.pipelineBarrier2(dep);
     } else {

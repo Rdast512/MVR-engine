@@ -238,6 +238,7 @@ vk::DeviceSize AssetBuffers::modelGpuBytes(ModelId modelId) const noexcept
     for (size_t i = 0; i < kAssetBufferCount; ++i) {
         bytes += modelAllocations[modelId].gpu[i].count * kAssetBufferInfo[i].stride;
     }
+    bytes += modelAllocations[modelId].ommData.totalGpuBytes();
     bytes += modelAllocations[modelId].megaGeometry.totalGpuBytes();
     return bytes;
 }
@@ -643,6 +644,7 @@ void AssetBuffers::flushGpuAssets()
         .textureRefs = std::move(geometryStore.textureRefs),
         .extraAttributeMask = 0,
         .refCount = 0,
+        .ommData = {},
         .megaGeometry = {},
     };
 
@@ -696,10 +698,26 @@ void AssetBuffers::flushGpuAssets()
     uploadAssetBuffers(uploads);
     materialStore.dirtyRows.clear();
 
+    // Bake & build opacity micromaps for alpha-tested primitives before CLAS build consumes them
+    const std::string modelLabel = std::filesystem::path(allocation.key).filename().string();
+    allocation.ommData = buildModelOmm(deviceWrapper, allocator, frameSync,
+                                       ModelOmmInput{
+                                           .modelName = modelLabel,
+                                           .scratchUv0 = geometryStore.uv0,
+                                           .scratchUv1 = geometryStore.uv1,
+                                           .scratchMeshlets = geometryStore.meshlets,
+                                           .scratchMeshletVertices = geometryStore.meshletVertices,
+                                           .scratchMeshletTriangles = geometryStore.meshletTriangles,
+                                           .modelPrimitives = packed.primitives,
+                                           .materialStore = materialStore,
+                                           .alphaPlanes = geometryStore.alphaPlanes,
+                                           .samplerOmmParams = geometryStore.samplerOmmParams,
+                                           .config = OmmBakeConfig::fromEnv(),
+                                       });
+
     // Build static compacted CLAS + per-primitive cluster BLAS reading uploaded MeshletTriangles + scratch positions
     const vk::DeviceAddress meshletTriBase =
         asset(AssetBuffer::MeshletTriangles).address + firsts[std::to_underlying(AssetBuffer::MeshletTriangles)];
-    const std::string modelLabel = std::filesystem::path(allocation.key).filename().string();
     allocation.megaGeometry = buildModelMegaGeometry(deviceWrapper, allocator, frameSync,
                                                      ModelMegaGeometryInput{
                                                          .modelName = modelLabel,
@@ -1036,13 +1054,19 @@ void AssetBuffers::tracyPlotResources() const
     uint32_t totalClas = 0;
     uint32_t totalBlas = 0;
     vk::DeviceSize totalClasBytes = 0;
+    uint32_t totalOmmCount = 0;
+    vk::DeviceSize totalOmmBytes = 0;
     for (const ModelAllocation& model : modelAllocations) {
         totalClas += model.megaGeometry.clasCount;
         totalBlas += model.megaGeometry.blasCount;
         totalClasBytes += model.megaGeometry.clasCompactedBytes;
+        totalOmmCount += model.ommData.totalUniqueOmms;
+        totalOmmBytes += model.ommData.totalGpuBytes();
     }
     TracyPlot("RT/ClasCount", static_cast<int64_t>(totalClas));
     TracyPlot("RT/ClasCompactedMiB", static_cast<double>(totalClasBytes) / (1024.0 * 1024.0));
     TracyPlot("RT/BlasCount", static_cast<int64_t>(totalBlas));
+    TracyPlot("RT/OmmCount", static_cast<int64_t>(totalOmmCount));
+    TracyPlot("RT/OmmBytes", static_cast<int64_t>(totalOmmBytes));
 #endif
 }
