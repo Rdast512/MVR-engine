@@ -34,9 +34,19 @@ RWTexture2D<float> rwTex2DFloat(uint heapIndex)
     return getDescriptorFromHandle(DescriptorHandle<RWTexture2D<float>>(uint2(heapIndex, 0)));
 }
 
+RWTexture2D<float2> rwTex2DFloat2(uint heapIndex)
+{
+    return getDescriptorFromHandle(DescriptorHandle<RWTexture2D<float2>>(uint2(heapIndex, 0)));
+}
+
 RWTexture2D<float4> rwTex2DFloat4(uint heapIndex)
 {
     return getDescriptorFromHandle(DescriptorHandle<RWTexture2D<float4>>(uint2(heapIndex, 0)));
+}
+
+RWTexture2D<int2> rwTex2DInt2(uint heapIndex)
+{
+    return getDescriptorFromHandle(DescriptorHandle<RWTexture2D<int2>>(uint2(heapIndex, 0)));
 }
 
 RWTexture2D<uint> rwTex2DUint(uint heapIndex)

@@ -52,7 +52,12 @@ public:
     VmaAllocator allocator = nullptr;
     SwapChain& swapChain;
     GpuCameraData cameraData = {};
-    glm::mat4 prevViewProj = {};
+    glm::mat4 prevViewProj{1.0f};
+    glm::mat4 prevInvView{1.0f};
+    glm::mat4 prevInvProj{1.0f};
+    glm::vec3 prevCameraPos{0.0f};
+    float prevNearZ = 0.1f;
+    bool hasPrevFrame = false;
     std::array<void*, 2> cameraBuffersMapped = {nullptr, nullptr};
     std::array<vk::raii::Buffer, 2> cameraBuffers = {nullptr, nullptr};
     std::array<VmaAllocation, 2> cameraBuffersMemory = {nullptr, nullptr};

@@ -145,8 +145,6 @@ void Camera::updateCameraData(uint8_t currentImage)
         updateProjection();
     }
 
-    cameraData.prevViewProj = prevViewProj;
-
     cameraData.view = glm::lookAt(cameraData.cameraPos, cameraData.cameraPos + forward, worldUp);
     cameraData.viewProj = cameraData.proj * cameraData.view;
 
@@ -155,7 +153,26 @@ void Camera::updateCameraData(uint8_t currentImage)
     cameraData.invProj = glm::inverse(cameraData.proj);
     cameraData.invViewProj = glm::inverse(cameraData.viewProj);
 
+    if (!hasPrevFrame) {
+        prevViewProj = cameraData.viewProj;
+        prevInvView = cameraData.invView;
+        prevInvProj = cameraData.invProj;
+        prevCameraPos = cameraData.cameraPos;
+        prevNearZ = cameraData.nearZ;
+        hasPrevFrame = true;
+    }
+
+    cameraData.prevViewProj = prevViewProj;
+    cameraData.prevInvView = prevInvView;
+    cameraData.prevInvProj = prevInvProj;
+    cameraData.prevCameraPos = prevCameraPos;
+    cameraData.prevNearZ = prevNearZ;
+
     std::memcpy(cameraBuffersMapped[currentImage], &cameraData, sizeof(cameraData));
 
     prevViewProj = cameraData.viewProj;
+    prevInvView = cameraData.invView;
+    prevInvProj = cameraData.invProj;
+    prevCameraPos = cameraData.cameraPos;
+    prevNearZ = cameraData.nearZ;
 }

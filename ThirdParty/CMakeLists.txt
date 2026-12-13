@@ -334,6 +334,12 @@ else ()
         message(FATAL_ERROR "meshoptimizer target not found after FetchContent_MakeAvailable(meshoptimizer).")
 endif ()
 
+# --- NVIDIA RTXDI 3.2 (vendored under ThirdParty/_deps/src/rtxdi) ---
+add_subdirectory("${ENGINE_TP_SRC}/rtxdi" "${ENGINE_TP_BIN}/rtxdi-build")
+set_target_properties(Rtxdi PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(Rtxdi SYSTEM PUBLIC "${ENGINE_TP_SRC}/rtxdi/Include")
+add_library(ThirdParty::rtxdi ALIAS Rtxdi)
+
 # ------------------------------------------------------------------------------
 set(IMGUI_SOURCES
         ${imgui_SOURCE_DIR}/imgui.cpp
@@ -471,6 +477,7 @@ target_link_libraries(ThirdPartyLibs INTERFACE
         imgui
         $<$<BOOL:${ENGINE_USE_MIMALLOC}>:ThirdParty::mimalloc>
         ThirdParty::meshoptimizer
+        ThirdParty::rtxdi
         Taskflow::Taskflow
 )
 

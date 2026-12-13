@@ -24,15 +24,37 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
     assetBuffers(assetBuffers), frameData(frameData), descriptorManager(descriptorManager),
     shaderObjects(shaderObjects), camera(camera), dgc(device, allocator, descriptorManager, shaderObjects),
     hizPyramid(device, allocator, descriptorManager), gpuCulling(device, allocator, descriptorManager),
-    gbuffer(device, allocator, descriptorManager), ptlas(device, allocator), tracyContext(tracyContext),
-    tracyComputeContext(tracyComputeContext), imguiEnabled(imguiEnabled)
+    gbuffer(device, allocator, descriptorManager), ptlas(device, allocator),
+    rtxdi(device, allocator, descriptorManager), tracyContext(tracyContext), tracyComputeContext(tracyComputeContext),
+    imguiEnabled(imguiEnabled)
 {
     dgc.init();
     hizPyramid.init(shaderObjects);
     gpuCulling.init(shaderObjects);
     gbuffer.init(shaderObjects);
     ptlas.init(shaderObjects);
+    rtxdi.init(shaderObjects);
     rtDebugShader = shaderObjects.createComputeShader("rt_debug.spv", "rtDebugMain", "RtDebug");
+
+    if (const char* envDirect = std::getenv("ENGINE_DIRECT_MODE"); envDirect != nullptr && *envDirect != '\0') {
+        const std::string_view v(envDirect);
+        if (v == "off" || v == "0") {
+            rtxdi.settings.mode = DirectLightingMode::Off;
+        } else if (v == "ris" || v == "streaming_ris") {
+            rtxdi.settings.mode = DirectLightingMode::StreamingRis;
+        } else if (v == "temporal") {
+            rtxdi.settings.mode = DirectLightingMode::RestirDiTemporal;
+        } else if (v == "spatial") {
+            rtxdi.settings.mode = DirectLightingMode::RestirDiSpatial;
+        } else if (v == "temporal_spatial" || v == "both") {
+            rtxdi.settings.mode = DirectLightingMode::RestirDiTemporalSpatial;
+        } else if (v == "reference" || v == "ref") {
+            rtxdi.settings.mode = DirectLightingMode::Reference;
+        }
+        logInfo(std::format("Initial direct lighting mode from ENGINE_DIRECT_MODE='{}': {}", v,
+                            directLightingModeName(rtxdi.settings.mode)),
+                "Renderer");
+    }
 
     if (const char* envAsync = std::getenv("ENGINE_ASYNC_COMPUTE"); envAsync != nullptr && *envAsync != '\0') {
         const std::string_view value(envAsync);
@@ -219,6 +241,7 @@ void Renderer::rebuildSwapchainResources()
     createDepthResources();
     hizPyramid.recreate(swapChain.swapChainExtent);
     gbuffer.recreate(swapChain.swapChainExtent);
+    rtxdi.recreate(swapChain.swapChainExtent);
     gpuCulling.onResize();
     // aspect ratio follows the new extent
     camera.setFov(camera.getFovDegrees());
@@ -277,6 +300,8 @@ void Renderer::drawFrame()
     gbuffer.updateTargets(currentFrame, frameNumber, visBuffer.sampledHeapIndex, depthAttachment.sampledHeapIndex,
                           swapChain.swapChainExtent);
     ptlas.beginFrame(currentFrame, frameData, scene, assetBuffers);
+    rtxdi.beginFrame(currentFrame, frameNumber, gbuffer.renderExtent(), scene.lightStore, frameData.sceneVersion(),
+                     debugView.view);
     {
         ZoneScopedN("UpdateUBO");
         frameData.updateFrame(currentFrame, debugView.packGpu(), gpuCulling.visibleMeshletsAddress(currentFrame),
@@ -717,6 +742,7 @@ void Renderer::recordAsyncComputePasses(const vk::raii::CommandBuffer& cmd, bool
         ZoneScopedN("AsyncRtPrep");
         VkTracyContext* activeCtx = onAsyncQueue ? tracyComputeContext : tracyContext;
         ptlas.recordUpdate(cmd, currentFrame, frameData.frameRootAddress(currentFrame), activeCtx);
+        rtxdi.recordLightWorld(cmd, frameNumber, frameData.frameRootAddress(currentFrame), onAsyncQueue, activeCtx);
     }
 
     if (onAsyncQueue && tracyComputeContext) {
@@ -784,6 +810,10 @@ void Renderer::recordPostRtPasses(vk::raii::CommandBuffer& cmd, uint32_t imageIn
             .subresourceRange = colorRange,
         };
         cmd.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &toRead});
+    } else if (rtxdi.isActiveThisFrame() && gbuffer.isValid()) {
+        // 8b. RTXDI direct lighting (Streaming RIS / ReSTIR DI / Reference) after PTLAS & LightWorld timeline join
+        rtxdi.recordDirectLighting(cmd, currentFrame, frameNumber, frameData.frameRootAddress(currentFrame),
+                                   gbuffer.resolvedColorImage(), tracyContext);
     }
 
     // 9. Transition acquired swapchain image for final composite + ImGui

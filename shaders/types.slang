@@ -19,9 +19,14 @@ struct GpuCameraData
     float4x4 invViewProj;
 
     float4x4 prevViewProj;
+    float4x4 prevInvView;
+    float4x4 prevInvProj;
 
     float3 cameraPos;
     float nearZ;
+
+    float3 prevCameraPos;
+    float prevNearZ;
 
     float2 renderTargetSize;
     float2 invRenderTargetSize;
@@ -335,7 +340,13 @@ struct GpuMaterial
     uint2 pad3;
 };
 
-// model space; loadWorldLight moves it to world space through its owning instance
+static const uint kLightTypeDirectional = 0u;
+static const uint kLightTypePoint       = 1u;
+static const uint kLightTypeSpot        = 2u;
+
+static const uint kWorldLightFlagActive = 1u << 0;
+
+// model space; light_world.slang moves it to world space through its owning instance
 struct GpuLight
 {
     float3 position;
@@ -347,6 +358,21 @@ struct GpuLight
     float innerCone;
     float outerCone;
     uint instanceIndex;
+    float pad0;
+};
+
+// world-space light written on async compute by light_world.slang (64 B)
+struct GpuWorldLight
+{
+    float3 position;
+    float range;
+    float3 direction;
+    float intensity;
+    float3 color;
+    uint type;
+    float cosInner; // spot: cos(innerCone); directional: angular radius in radians
+    float cosOuter; // spot: cos(outerCone)
+    uint flags;     // kWorldLightFlag*
     float pad0;
 };
 

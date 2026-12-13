@@ -5,6 +5,7 @@ set(RENDER_SOURCES
     vk_hiz.cpp
     vk_renderer.cpp
     vk_shader_objects.cpp
+    ../lighting/vk_rtxdi.cpp
     ../rt/vk_ptlas.cpp
 )
 

@@ -1,4 +1,5 @@
 #pragma once
+#include "../lighting/vk_rtxdi.hpp"
 #include "../rt/vk_ptlas.hpp"
 #include "core/vk_allocator.hpp"
 #include "core/vk_asset_buffers.hpp"
@@ -63,6 +64,9 @@ public:
     [[nodiscard]] AsyncComputeStatus asyncComputeStatus() const noexcept;
     [[nodiscard]] const PtlasStats& ptlasStats() const noexcept { return ptlas.stats(); }
     [[nodiscard]] vk::DeviceAddress tlasAddress() const noexcept { return ptlas.tlasAddress(); }
+    [[nodiscard]] DirectLightingSettings& directLightingSettings() noexcept { return rtxdi.settings; }
+    [[nodiscard]] const DirectLightingStats& directLightingStats() const noexcept { return rtxdi.stats(); }
+    [[nodiscard]] const RtxdiDirectLighting& getDirectLighting() const noexcept { return rtxdi; }
     // one-shot copy of the next frame's resolved swapchain image into dstBuffer before present
     void requestSwapchainCopy(vk::Buffer dstBuffer) noexcept { pendingSwapchainCopyBuffer = dstBuffer; }
     // live bitmask of DebugViewFeature::* subsystems currently active
@@ -118,6 +122,7 @@ private:
     GpuCulling gpuCulling;
     GBuffer gbuffer;
     PtlasScene ptlas;
+    RtxdiDirectLighting rtxdi;
     vk::raii::ShaderEXT rtDebugShader = nullptr;
     VkTracyContext* tracyContext = nullptr;
     VkTracyContext* tracyComputeContext = nullptr;

@@ -5,6 +5,7 @@
 #include "core/binding.slang"
 #include "core/frame.slang"
 #include "core/math.slang"
+#include "material/brdf.slang"
 
 float2 applyUvMatrix(GpuUvMatrix m, float2 uv)
 {
@@ -41,10 +42,13 @@ struct MaterialSample
     float4 baseColor;
     float3 diffuseAlbedo; // c_diff
     float3 f0;
-    float3 specAlbedo; // envBrdfApprox(f0, NdotV, roughness)
+    float f90;         // 1.0 default; lerp(specularWeight, 1.0, metallic) under KHR_materials_specular
+    float3 specAlbedo; // envBrdfApprox(f0, f90, NdotV, roughness)
     float3 emissive;
     float3 worldNormal;
     float3 worldGeoNormal;
+    float3 worldTangent;   // orthonormal tangent (rotated by anisotropyDirection when active)
+    float3 worldBitangent; // orthonormal bitangent matching worldNormal/worldTangent
     float metallic;
     float roughness;
     float ao;
@@ -146,6 +150,7 @@ MaterialSample evaluateMaterial(GpuFrameRoot root, GpuMaterial mat, MaterialSurf
     outMat.flags = mat.flags;
     outMat.worldGeoNormal = surf.worldGeoNormal;
     outMat.worldNormal = surf.worldNormal;
+    outMat.f90 = 1.0;
     outMat.ior = 1.5;
 
     // Extension defaults
@@ -217,11 +222,13 @@ MaterialSample evaluateMaterial(GpuFrameRoot root, GpuMaterial mat, MaterialSurf
     {
         outMat.diffuseAlbedo = float3(0.0, 0.0, 0.0);
         outMat.f0 = float3(0.0, 0.0, 0.0);
+        outMat.f90 = 0.0;
         outMat.specAlbedo = float3(0.0, 0.0, 0.0);
         outMat.emissive = outMat.baseColor.rgb;
         outMat.metallic = 0.0;
         outMat.roughness = 1.0;
         outMat.ao = 1.0;
+        buildOrthonormalBasis(outMat.worldNormal, outMat.worldTangent, outMat.worldBitangent);
         return outMat;
     }
 
@@ -261,14 +268,9 @@ MaterialSample evaluateMaterial(GpuFrameRoot root, GpuMaterial mat, MaterialSurf
             const float specWeight = saturate(ext->specularFactor * specTexA);
             dielectricF0 = min(baseDielectricF0 * ext->specularColorFactor * specColorTex, float3(1.0, 1.0, 1.0)) *
                            specWeight;
-            const float maxDielectricSpec = max(dielectricF0.r, max(dielectricF0.g, dielectricF0.b));
-            outMat.diffuseAlbedo = lerp(outMat.baseColor.rgb * (1.0 - maxDielectricSpec), float3(0.0, 0.0, 0.0),
-                                        outMat.metallic);
+            outMat.f90 = lerp(specWeight, 1.0, outMat.metallic);
         }
-        else
-        {
-            outMat.diffuseAlbedo = outMat.baseColor.rgb * (1.0 - outMat.metallic);
-        }
+        outMat.diffuseAlbedo = outMat.baseColor.rgb * (1.0 - outMat.metallic);
         outMat.f0 = lerp(dielectricF0, outMat.baseColor.rgb, outMat.metallic);
     }
 
@@ -287,6 +289,11 @@ MaterialSample evaluateMaterial(GpuFrameRoot root, GpuMaterial mat, MaterialSurf
                     sampleExtTexAuto(ext->clearcoatNormal, surf, useExplicitLod, float4(0.5, 0.5, 1.0, 1.0)).xyz;
                 outMat.clearcoatNormal =
                     applyNormalMap(surf.worldNormal, surf.worldTangent, ccNormRgb, ext->clearcoatNormalScale);
+                if (dot(outMat.clearcoatNormal, surf.worldGeoNormal) < 0.0)
+                {
+                    outMat.clearcoatNormal = normalize(
+                        outMat.clearcoatNormal - surf.worldGeoNormal * dot(outMat.clearcoatNormal, surf.worldGeoNormal) * 1.01);
+                }
             }
         }
         if ((extFlags & kMaterialExtFlagSheen) != 0u)
@@ -338,9 +345,53 @@ MaterialSample evaluateMaterial(GpuFrameRoot root, GpuMaterial mat, MaterialSurf
         }
     }
 
+    // Build orthonormal tangent frame around final shading normal and rotate by anisotropyDirection when present
+    const float tLen = length(surf.worldTangent.xyz);
+    const float3 tProj = (tLen > 1e-5) ? (surf.worldTangent.xyz / tLen - outMat.worldNormal * dot(outMat.worldNormal, surf.worldTangent.xyz / tLen)) : float3(0.0, 0.0, 0.0);
+    const float tpLen = length(tProj);
+    if (tpLen > 1e-5)
+    {
+        outMat.worldTangent = tProj / tpLen;
+        outMat.worldBitangent = cross(outMat.worldNormal, outMat.worldTangent) * surf.worldTangent.w;
+    }
+    else
+    {
+        buildOrthonormalBasis(outMat.worldNormal, outMat.worldTangent, outMat.worldBitangent);
+    }
+
+    if (outMat.anisotropyStrength > 0.0)
+    {
+        const float3 tBase = outMat.worldTangent;
+        const float3 bBase = outMat.worldBitangent;
+        outMat.worldTangent = normalize(tBase * outMat.anisotropyDirection.x + bBase * outMat.anisotropyDirection.y);
+        outMat.worldBitangent = normalize(bBase * outMat.anisotropyDirection.x - tBase * outMat.anisotropyDirection.y);
+    }
+
     const float NdotV = saturate(dot(outMat.worldNormal, surf.viewDir));
-    outMat.specAlbedo = envBrdfApprox(outMat.f0, NdotV, outMat.roughness);
+    outMat.specAlbedo = envBrdfApprox(outMat.f0, outMat.f90, NdotV, outMat.roughness);
     return outMat;
+}
+
+BrdfSurface brdfSurfaceFromMaterial(MaterialSample mat)
+{
+    BrdfSurface s;
+    s.normal = mat.worldNormal;
+    s.tangent = mat.worldTangent;
+    s.bitangent = mat.worldBitangent;
+    s.diffuseAlbedo = mat.diffuseAlbedo;
+    s.f0 = mat.f0;
+    s.f90 = mat.f90;
+    s.roughness = mat.roughness;
+    s.anisotropyStrength = mat.anisotropyStrength;
+    s.clearcoat = mat.clearcoat;
+    s.clearcoatRoughness = mat.clearcoatRoughness;
+    s.clearcoatNormal = mat.clearcoatNormal;
+    s.sheenColor = mat.sheenColor;
+    s.sheenRoughness = mat.sheenRoughness;
+    s.iridescence = mat.iridescence;
+    s.iridescenceIor = mat.iridescenceIor;
+    s.iridescenceThickness = mat.iridescenceThickness;
+    return s;
 }
 
 // Visibility-resolve overload using explicit analytic screen-space gradients (SampleGrad).

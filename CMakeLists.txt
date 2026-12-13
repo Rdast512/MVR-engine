@@ -295,6 +295,15 @@ engine_add_slang_pass(passes/vis_composite.slang ENTRIES visCompositeVertMain vi
 engine_add_slang_pass(passes/hiz_build.slang ENTRIES hizFirstMain hizFirstMsaaMain hizNextMain)
 engine_add_slang_pass(passes/hiz_debug.slang ENTRIES hizDebugVertMain hizDebugFragMain)
 engine_add_slang_pass(passes/rt_debug.slang ENTRIES rtDebugMain)
+engine_add_slang_pass(passes/light_world.slang ENTRIES lightWorldMain)
+engine_add_slang_pass(
+    passes/rtxdi_direct.slang
+    ENTRIES rtxdiStreamingRisMain rtxdiInitialSampleMain rtxdiTemporalMain rtxdiSpatialMain rtxdiShadeMain rtxdiReferenceMain
+    FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/rtxdi/Include" -warnings-disable 30081
+)
+if (ENGINE_BUILD_CHECKS)
+  engine_add_slang_pass(passes/brdf_check.slang ENTRIES brdfCheckMain)
+endif ()
 
 add_custom_target(Shaders ALL DEPENDS ${COMPILED_SHADERS})
 

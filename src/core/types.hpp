@@ -234,8 +234,20 @@ struct LightInstance
     glm::vec3 direction{0.0f, 0.0f, -1.0f};
 };
 
+namespace GpuLightType
+{
+    inline constexpr uint32_t Directional = 0;
+    inline constexpr uint32_t Point = 1;
+    inline constexpr uint32_t Spot = 2;
+} // namespace GpuLightType
+
+namespace GpuWorldLightFlag
+{
+    inline constexpr uint32_t Active = 1u << 0;
+} // namespace GpuWorldLightFlag
+
 // folded LightDef + LightInstance for the light SSBO (RT/PT later).
-// model space; shaders move it to world space with instances[instanceIndex].modelMatrix
+// model space; light_world.slang transforms it into per-frame world-space GpuWorldLight[]
 struct alignas(16) GpuLight
 {
     glm::vec3 position{0.0f};
@@ -243,7 +255,7 @@ struct alignas(16) GpuLight
     glm::vec3 direction{0.0f, 0.0f, -1.0f};
     float intensity = 1.0f;
     glm::vec3 color{1.0f};
-    uint32_t type = 1;
+    uint32_t type = GpuLightType::Point;
     float innerCone = 0.0f;
     float outerCone = 0.785398163f;
     // owning entity, absolute: shifts down on unload like every entity id
@@ -251,6 +263,27 @@ struct alignas(16) GpuLight
     float pad0 = 0.0f;
 };
 static_assert(sizeof(GpuLight) == 64, "GpuLight must stay 64 B");
+
+// World-space light written on async compute by light_world.slang (64 B, 1 cache line).
+// Layout in buffer: [0..localCount) = point/spot, [localCount..localCount+infiniteCount) = directional (+ fallback
+// sun).
+struct alignas(16) GpuWorldLight
+{
+    glm::vec3 position{0.0f};
+    float range = 0.0f;
+    glm::vec3 direction{0.0f, -1.0f, 0.0f}; // unit world-space emission direction
+    float intensity = 1.0f;
+    glm::vec3 color{1.0f};
+    uint32_t type = GpuLightType::Point;
+    float cosInner = 1.0f; // spot: cos(innerCone); directional: angular radius (radians)
+    float cosOuter = 0.70710678f; // spot: cos(outerCone)
+    uint32_t flags = 0; // GpuWorldLightFlag bits
+    float pad0 = 0.0f;
+};
+static_assert(sizeof(GpuWorldLight) == 64, "GpuWorldLight must stay 64 B");
+static_assert(offsetof(GpuWorldLight, direction) == 16);
+static_assert(offsetof(GpuWorldLight, color) == 32);
+static_assert(offsetof(GpuWorldLight, cosInner) == 48);
 
 namespace AuxOwnerKind
 {
@@ -286,12 +319,17 @@ struct alignas(16) GpuCameraData
     glm::mat4 invProj;
     glm::mat4 invViewProj;
 
-    // Temporal (for Motion Vectors / TAA / Velocity Buffers)
+    // Temporal (for Motion Vectors / TAA / ReSTIR previous-frame world reconstruction)
     glm::mat4 prevViewProj;
+    glm::mat4 prevInvView;
+    glm::mat4 prevInvProj;
 
     // Position & View Parameters
     glm::vec3 cameraPos; // World-space camera position (for specular/lighting calculations)
     float nearZ; // Near clipping plane
+
+    glm::vec3 prevCameraPos; // Previous-frame world-space camera position
+    float prevNearZ;
 
     glm::vec2 renderTargetSize; // Width, Height in pixels
     glm::vec2 invRenderTargetSize; // 1.0 / Width, 1.0 / Height
@@ -301,11 +339,14 @@ struct alignas(16) GpuCameraData
     float frameDeltaTime; // Delta time in seconds
     glm::vec4 cameraParams; // reserved
 };
-static_assert(sizeof(GpuCameraData) == 512);
+static_assert(sizeof(GpuCameraData) == 656);
 static_assert(offsetof(GpuCameraData, prevViewProj) == 384);
-static_assert(offsetof(GpuCameraData, cameraPos) == 448);
-static_assert(offsetof(GpuCameraData, renderTargetSize) == 464);
-static_assert(offsetof(GpuCameraData, cameraParams) == 496);
+static_assert(offsetof(GpuCameraData, prevInvView) == 448);
+static_assert(offsetof(GpuCameraData, prevInvProj) == 512);
+static_assert(offsetof(GpuCameraData, cameraPos) == 576);
+static_assert(offsetof(GpuCameraData, prevCameraPos) == 592);
+static_assert(offsetof(GpuCameraData, renderTargetSize) == 608);
+static_assert(offsetof(GpuCameraData, cameraParams) == 640);
 
 // one row per entity in the per-frame instance buffer
 struct alignas(16) GpuObjectUB

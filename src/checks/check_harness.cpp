@@ -186,6 +186,15 @@ void CheckHarness::afterInit(EngineCheckContext ctx)
     if (runner->isFinished()) {
         checkPassed = runner->passed();
         quitRequested = true;
+        if (!summaryLogged) {
+            summaryLogged = true;
+            if (checkPassed) {
+                logInfo(std::format("CheckHarness [PASS] runner='{}' frames={}", runner->name(), frameIndex), "Checks");
+            } else {
+                logError(std::format("CheckHarness [FAIL] runner='{}' frames={}", runner->name(), frameIndex),
+                         "Checks");
+            }
+        }
     }
 }
 

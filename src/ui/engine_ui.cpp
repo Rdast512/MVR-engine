@@ -359,7 +359,8 @@ EngineUi::PendingAction EngineUi::drawFrame(
     [[maybe_unused]] const FrameStats& stats, [[maybe_unused]] DebugViewSettings& debugView,
     [[maybe_unused]] uint32_t availableDebugFeatures, [[maybe_unused]] CullingSettings& cullingSettings,
     [[maybe_unused]] const CullingStats& cullingStats, [[maybe_unused]] AsyncComputeSettings& asyncSettings,
-    [[maybe_unused]] const AsyncComputeStatus& asyncStatus, [[maybe_unused]] const PtlasStats& ptlasStats)
+    [[maybe_unused]] const AsyncComputeStatus& asyncStatus, [[maybe_unused]] const PtlasStats& ptlasStats,
+    [[maybe_unused]] DirectLightingSettings& directSettings, [[maybe_unused]] const DirectLightingStats& directStats)
 {
     PendingAction action{};
 #if ENGINE_ENABLE_IMGUI
@@ -385,6 +386,7 @@ EngineUi::PendingAction EngineUi::drawFrame(
             drawLoadedModelsPanel();
             drawAssetsPanel();
             drawDebugViewPanel(debugView, availableDebugFeatures);
+            drawDirectLightingPanel(directSettings, directStats);
             drawCullingPanel(cullingSettings, cullingStats, asyncSettings, asyncStatus, ptlasStats);
         }
         ImGui::End();
@@ -709,6 +711,112 @@ void EngineUi::drawCullingPanel([[maybe_unused]] CullingSettings& cullingSetting
     if (c.overflowCount > 0u) {
         constexpr ImVec4 kErrorColor{1.0f, 0.4f, 0.4f, 1.0f};
         ImGui::TextColored(kErrorColor, "Work buffer overflows: %u", c.overflowCount);
+    }
+#endif
+}
+
+void EngineUi::drawDirectLightingPanel([[maybe_unused]] DirectLightingSettings& directSettings,
+                                       [[maybe_unused]] const DirectLightingStats& directStats) const
+{
+#if ENGINE_ENABLE_IMGUI
+    if (!ImGui::CollapsingHeader("Direct Lighting (RTXDI)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        return;
+    }
+
+    int modeIdx = static_cast<int>(directSettings.mode);
+    if (ImGui::BeginCombo("Mode", directLightingModeName(directSettings.mode))) {
+        for (int i = 0; i < static_cast<int>(DirectLightingMode::Count); ++i) {
+            const auto candidate = static_cast<DirectLightingMode>(i);
+            const bool selected = (i == modeIdx);
+            if (ImGui::Selectable(directLightingModeName(candidate), selected)) {
+                directSettings.mode = candidate;
+            }
+            if (selected) {
+                ImGui::SetItemDefaultFocus();
+            }
+        }
+        ImGui::EndCombo();
+    }
+
+    ImGui::TextDisabled("Lights: %u total (%u local, %u infinite%s) | Reservoirs: %s | History: %s",
+                        directStats.totalLightCount, directStats.localLightCount, directStats.infiniteLightCount,
+                        directStats.fallbackSunActive ? ", +sun" : "", formatSize(directStats.reservoirBytes).c_str(),
+                        directStats.historyValid ? "valid" : "reset");
+
+    if (directSettings.mode == DirectLightingMode::Off) {
+        return;
+    }
+
+    ImGui::DragFloat("Preview exposure", &directSettings.previewExposure, 0.02f, 0.01f, 20.0f, "%.2f",
+                     ImGuiSliderFlags_Logarithmic);
+
+    int outMode = static_cast<int>(directSettings.outputMode);
+    ImGui::TextUnformatted("Output:");
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Combined (DLSS-RR)", &outMode, 0)) {
+        directSettings.outputMode = DirectOutputMode::Combined;
+    }
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Demod (NRD)", &outMode, 1)) {
+        directSettings.outputMode = DirectOutputMode::DemodulatedNrd;
+    }
+    if (directSettings.outputMode == DirectOutputMode::DemodulatedNrd) {
+        ImGui::Checkbox("Write NRD confidence inputs", &directSettings.enableConfidenceOutputs);
+    }
+
+    if (ImGui::TreeNodeEx("Fallback Sun Light", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::Checkbox("Auto when scene has 0 lights", &directSettings.fallbackSun.autoWhenNoSceneLights);
+        ImGui::SameLine();
+        ImGui::Checkbox("Force ON", &directSettings.fallbackSun.forceEnabled);
+        ImGui::SliderFloat("Elevation (deg)", &directSettings.fallbackSun.elevationDeg, 2.0f, 89.0f, "%.1f");
+        ImGui::SliderFloat("Azimuth (deg)", &directSettings.fallbackSun.azimuthDeg, -180.0f, 180.0f, "%.1f");
+        ImGui::DragFloat("Sun intensity", &directSettings.fallbackSun.intensity, 0.1f, 0.0f, 100.0f, "%.2f");
+        ImGui::SliderFloat("Angular radius (deg)", &directSettings.fallbackSun.angularRadiusDeg, 0.0f, 5.0f, "%.2f");
+        ImGui::ColorEdit3("Sun color", &directSettings.fallbackSun.color.x);
+        ImGui::TreePop();
+    }
+
+    if (ImGui::TreeNode("ReSTIR DI Parameters")) {
+        int localSamples = static_cast<int>(directSettings.initialLocalSamples);
+        if (ImGui::SliderInt("Initial local samples", &localSamples, 1, 32)) {
+            directSettings.initialLocalSamples = static_cast<uint32_t>(localSamples);
+        }
+        int infSamples = static_cast<int>(directSettings.initialInfiniteSamples);
+        if (ImGui::SliderInt("Initial infinite samples", &infSamples, 1, 8)) {
+            directSettings.initialInfiniteSamples = static_cast<uint32_t>(infSamples);
+        }
+        ImGui::Checkbox("Initial visibility", &directSettings.enableInitialVisibility);
+        ImGui::SameLine();
+        ImGui::Checkbox("Final visibility", &directSettings.enableFinalVisibility);
+
+        if (directSettings.mode == DirectLightingMode::RestirDiTemporal ||
+            directSettings.mode == DirectLightingMode::RestirDiSpatial ||
+            directSettings.mode == DirectLightingMode::RestirDiTemporalSpatial) {
+            constexpr std::array<const char*, 4> kBiasNames = {"Off (1/M)", "Basic", "Pairwise (spatial)", "Raytraced"};
+            int biasIdx = static_cast<int>(directSettings.biasCorrection);
+            if (ImGui::Combo("Bias correction", &biasIdx, kBiasNames.data(), static_cast<int>(kBiasNames.size()))) {
+                directSettings.biasCorrection = static_cast<DirectBiasCorrection>(biasIdx);
+            }
+            int maxHist = static_cast<int>(directSettings.maxHistoryLength);
+            if (ImGui::SliderInt("Max temporal history", &maxHist, 1, 32)) {
+                directSettings.maxHistoryLength = static_cast<uint32_t>(maxHist);
+            }
+            int spatSamples = static_cast<int>(directSettings.spatialSamples);
+            if (ImGui::SliderInt("Spatial samples", &spatSamples, 1, 8)) {
+                directSettings.spatialSamples = static_cast<uint32_t>(spatSamples);
+            }
+            ImGui::SliderFloat("Spatial radius (px)", &directSettings.spatialRadius, 4.0f, 48.0f, "%.1f");
+            ImGui::Checkbox("Boiling filter", &directSettings.enableBoilingFilter);
+            ImGui::SameLine();
+            ImGui::Checkbox("Permutation", &directSettings.enablePermutationSampling);
+            ImGui::Checkbox("Material similarity", &directSettings.enableMaterialSimilarity);
+            ImGui::SameLine();
+            ImGui::Checkbox("Discount naive", &directSettings.discountNaiveSamples);
+            ImGui::Checkbox("Visibility shortcut", &directSettings.enableVisibilityShortcut);
+            ImGui::SameLine();
+            ImGui::Checkbox("Reuse final vis", &directSettings.reuseFinalVisibility);
+        }
+        ImGui::TreePop();
     }
 #endif
 }
