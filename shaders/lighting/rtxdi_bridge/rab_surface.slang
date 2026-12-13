@@ -70,7 +70,7 @@ float3 rabReconstructWorldPos(int2 pixelPos, float viewDepth, bool prevFrame)
 {
     const float2 uv = (float2(pixelPos) + float2(0.5, 0.5)) / float2(gTargets.renderWidth, gTargets.renderHeight);
     const float2 ndc = uv * 2.0 - 1.0;
-    const float4x4 invProj = prevFrame ? gCamera.prevInvProj : gCamera.invProj;
+    const float4x4 invProj = prevFrame ? gCamera.prevJitteredInvProj : gCamera.jitteredInvProj;
     const float4x4 invView = prevFrame ? gCamera.prevInvView : gCamera.invView;
     const float4 viewNear = mul(invProj, float4(ndc, 1.0, 1.0));
     const float3 viewRay = viewNear.xyz / max(abs(viewNear.w), 1e-6) * (viewNear.w >= 0.0 ? 1.0 : -1.0);

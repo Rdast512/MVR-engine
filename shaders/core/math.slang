@@ -8,6 +8,11 @@ float4x4 objectToClip(GpuCameraData camera, float4x4 worldMatrix)
     return mul(camera.proj, mul(camera.view, worldMatrix));
 }
 
+float4x4 objectToClipJittered(GpuCameraData camera, float4x4 worldMatrix)
+{
+    return mul(camera.jitteredProj, mul(camera.view, worldMatrix));
+}
+
 float3 octDecode(float2 p)
 {
     float3 n = float3(p.x, p.y, 1.0 - abs(p.x) - abs(p.y));

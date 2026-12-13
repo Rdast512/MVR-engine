@@ -340,6 +340,87 @@ set_target_properties(Rtxdi PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(Rtxdi SYSTEM PUBLIC "${ENGINE_TP_SRC}/rtxdi/Include")
 add_library(ThirdParty::rtxdi ALIAS Rtxdi)
 
+# --- NVIDIA DLSS / NGX SDK (vendored under ThirdParty/_deps/src/dlss) ---
+set(ENGINE_DLSS_ROOT "${ENGINE_TP_SRC}/dlss/9981c6350dc58c0ce21f024fd65e31e851c31689")
+add_library(ThirdPartyDlss INTERFACE)
+target_include_directories(ThirdPartyDlss SYSTEM INTERFACE "${ENGINE_DLSS_ROOT}/include")
+if (WIN32)
+        # nvsdk_ngx_d.lib is MSVC /MD code: the shim supplies the static MSVC CRT pieces,
+        # vcruntime140.dll the C++ EH, UCRT the rest; msvcprt/OLDNAMES have no mingw equivalent
+        add_library(ngx_msvc_shim STATIC ngx_msvc_shim.cpp)
+        set_target_properties(ngx_msvc_shim PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        target_link_libraries(ThirdPartyDlss INTERFACE
+                "${ENGINE_DLSS_ROOT}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib"
+                ngx_msvc_shim
+                vcruntime140
+                advapi32 ole32 shell32 shlwapi version cfgmgr32 setupapi
+        )
+        target_link_options(ThirdPartyDlss INTERFACE
+                "LINKER:-Xlink=-nodefaultlib:msvcprt"
+                "LINKER:-Xlink=-nodefaultlib:OLDNAMES"
+        )
+        set(ENGINE_DLSS_RUNTIME_DLLS
+                "${ENGINE_DLSS_ROOT}/lib/Windows_x86_64/rel/nvngx_dlssd.dll"
+                CACHE INTERNAL "DLSS-RR runtime DLLs to deploy next to engine.exe"
+        )
+endif ()
+add_library(ThirdParty::dlss ALIAS ThirdPartyDlss)
+
+# --- NVIDIA NRD v4.17 (vendored under ThirdParty/_deps/src/nrd) ---
+# Cache ShaderMake & MathLib under ENGINE_TP_SRC so all presets share one source tree.
+set(SHADERMAKE_TOOL ON CACHE BOOL "" FORCE)
+set(SHADERMAKE_FIND_FXC OFF CACHE BOOL "" FORCE)
+set(SHADERMAKE_FIND_DXC OFF CACHE BOOL "" FORCE)
+set(SHADERMAKE_FIND_SLANG OFF CACHE BOOL "" FORCE)
+set(SHADERMAKE_FIND_DXC_VK ON CACHE BOOL "" FORCE)
+engine_fetch_declare(shadermake
+        DOWNLOAD_EXTRACT_TIMESTAMP 1
+        DOWNLOAD_NO_PROGRESS 1
+        URL https://github.com/NVIDIA-RTX/ShaderMake/archive/18f5a344e7ca8fa65daaf079d07bc8ce38453e05.zip
+)
+engine_fetch_declare(mathlib
+        DOWNLOAD_EXTRACT_TIMESTAMP 1
+        DOWNLOAD_NO_PROGRESS 1
+        URL https://github.com/NVIDIA-RTX/MathLib/archive/refs/tags/v11.zip
+)
+FetchContent_MakeAvailable(shadermake mathlib)
+if (TARGET ShaderMakeBlob)
+        set_target_properties(ShaderMakeBlob PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif ()
+# ShaderMake 18f5a344 omits <algorithm> for std::unique under Clang 23 libc++.
+set(_shadermake_cpp "${ENGINE_TP_SRC}/shadermake/ShaderMake/ShaderMake.cpp")
+if (EXISTS "${_shadermake_cpp}")
+        file(READ "${_shadermake_cpp}" _sm_src)
+        string(FIND "${_sm_src}" "#include <algorithm>" _sm_has_alg)
+        if (_sm_has_alg EQUAL -1)
+                string(REPLACE "#include <sstream>" "#include <algorithm>\n#include <sstream>" _sm_src "${_sm_src}")
+                file(WRITE "${_shadermake_cpp}" "${_sm_src}")
+        endif ()
+endif ()
+
+set(NRD_STATIC_LIBRARY ON CACHE BOOL "" FORCE)
+set(NRD_NRI OFF CACHE BOOL "" FORCE)
+set(NRD_EMBEDS_SPIRV_SHADERS ON CACHE BOOL "" FORCE)
+set(NRD_EMBEDS_DXIL_SHADERS OFF CACHE BOOL "" FORCE)
+set(NRD_EMBEDS_DXBC_SHADERS OFF CACHE BOOL "" FORCE)
+set(NRD_SUPPORTS_HISTORY_CONFIDENCE ON CACHE BOOL "" FORCE)
+# NormalEncoding::RGBA16_SNORM (4) works directly with our RGBA16F NormalRoughness guide
+set(NRD_NORMAL_ENCODING "4" CACHE STRING "" FORCE)
+# RoughnessEncoding::LINEAR (1) matches our linear roughness channel
+set(NRD_ROUGHNESS_ENCODING "1" CACHE STRING "" FORCE)
+set(NRD_SHADERS_PATH "${ENGINE_TP_BIN}/nrd-shaders" CACHE STRING "" FORCE)
+if (WIN32)
+        set(DXC_SPIRV_PATH "${VULKAN_SDK_ROOT}/Bin/dxc.exe" CACHE FILEPATH "" FORCE)
+else ()
+        set(DXC_SPIRV_PATH "${VULKAN_SDK_ROOT}/bin/dxc" CACHE FILEPATH "" FORCE)
+endif ()
+add_subdirectory("${ENGINE_TP_SRC}/nrd" "${ENGINE_TP_BIN}/nrd-build")
+set_target_properties(NRD PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# Keep third-party NRD warning-clean under Clang 23 without breaking on -Werror
+target_compile_options(NRD PRIVATE -Wno-error)
+target_include_directories(NRD SYSTEM PUBLIC "${ENGINE_TP_SRC}/nrd/Include")
+add_library(ThirdParty::nrd ALIAS NRD)
+
 # ------------------------------------------------------------------------------
 set(IMGUI_SOURCES
         ${imgui_SOURCE_DIR}/imgui.cpp

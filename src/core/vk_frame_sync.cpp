@@ -95,6 +95,8 @@ void FrameSync::createCommandBuffers()
     const vk::raii::Device& vkDevice = device.vkdevice;
     commandBuffers.clear();
     postRtCommandBuffers.clear();
+    dlssCommandBuffers.clear();
+    compositeCommandBuffers.clear();
     transferCommandBuffer.clear();
     computeCommandBuffers.clear();
 
@@ -103,9 +105,13 @@ void FrameSync::createCommandBuffers()
                                                   .commandBufferCount = MAX_FRAMES_IN_FLIGHT};
     commandBuffers = vk::raii::CommandBuffers(vkDevice, allocInfo);
     postRtCommandBuffers = vk::raii::CommandBuffers(vkDevice, allocInfo);
+    dlssCommandBuffers = vk::raii::CommandBuffers(vkDevice, allocInfo);
+    compositeCommandBuffers = vk::raii::CommandBuffers(vkDevice, allocInfo);
     for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
         setDebugName(vkDevice, commandBuffers[i], std::format("GraphicsCommandBuffer_{}", i));
         setDebugName(vkDevice, postRtCommandBuffers[i], std::format("GraphicsPostRtCommandBuffer_{}", i));
+        setDebugName(vkDevice, dlssCommandBuffers[i], std::format("GraphicsDlssCommandBuffer_{}", i));
+        setDebugName(vkDevice, compositeCommandBuffers[i], std::format("GraphicsCompositeCommandBuffer_{}", i));
     }
 
     if (device.hasDedicatedTransferQueue()) {

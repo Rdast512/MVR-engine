@@ -46,16 +46,34 @@ public:
         projDirty = true;
     }
 
-    void updateCameraData(uint8_t currentImage);
+    // updates unjittered + jittered matrices and temporal history; defaults to native swapchain extent with zero jitter
+    void updateCameraData(uint8_t currentImage, vk::Extent2D renderExtent = {}, vk::Extent2D displayExtent = {},
+                          bool enableJitter = false, uint32_t jitterFrameIndex = 0);
+
+    // halton(2, 3) subpixel jitter in [-0.5, +0.5] px and phase count = max(8, round(8 * (display/render)^2))
+    [[nodiscard]] static uint32_t computeJitterPhaseCount(vk::Extent2D renderExtent,
+                                                          vk::Extent2D displayExtent) noexcept;
+    [[nodiscard]] static glm::vec2 computeHaltonJitter(uint32_t frameIndex, uint32_t phaseCount) noexcept;
+
+    [[nodiscard]] bool movedThisFrame() const noexcept { return cameraMovedThisFrame; }
+    [[nodiscard]] bool cutThisFrame() const noexcept { return cameraCutThisFrame; }
+    [[nodiscard]] uint32_t jitterPhaseCount() const noexcept { return currentJitterPhaseCount; }
 
     // stable gpu handles, accessed directly
     VmaAllocator allocator = nullptr;
     SwapChain& swapChain;
     GpuCameraData cameraData = {};
+    // previous frame's unjittered view/proj for the current draw call (valid after updateCameraData)
+    glm::mat4 framePrevView{1.0f};
+    glm::mat4 framePrevProj{1.0f};
+    glm::mat4 prevView{1.0f};
+    glm::mat4 prevProj{1.0f};
     glm::mat4 prevViewProj{1.0f};
     glm::mat4 prevInvView{1.0f};
     glm::mat4 prevInvProj{1.0f};
+    glm::mat4 prevJitteredInvProj{1.0f};
     glm::vec3 prevCameraPos{0.0f};
+    glm::vec2 prevJitterOffset{0.0f, 0.0f};
     float prevNearZ = 0.1f;
     bool hasPrevFrame = false;
     std::array<void*, 2> cameraBuffersMapped = {nullptr, nullptr};
@@ -65,7 +83,7 @@ public:
 
 private:
     void updateVectors();
-    void updateProjection();
+    void updateProjection(vk::Extent2D renderExtent, vk::Extent2D displayExtent);
 
     // orientation in radians
     float yaw = -glm::half_pi<float>(); // facing -Z initially
@@ -80,6 +98,14 @@ private:
     float nearPlane = 0.1f;
     float farPlane = 1000.0f;
     bool projDirty = true;
+    vk::Extent2D lastRenderExtent{};
+    vk::Extent2D lastDisplayExtent{};
+    uint32_t currentJitterPhaseCount = 8u;
+    bool cameraMovedThisFrame = true;
+    bool cameraCutThisFrame = true;
+    bool pendingCut = true;
+    glm::vec3 prevForward{0.0f, 0.0f, -1.0f};
+    float prevFov = glm::radians(45.0f);
 
     static constexpr float kPitchLimit = glm::radians(89.0f);
     static constexpr float kMouseSensitivity = 0.002f; // rad/pixel

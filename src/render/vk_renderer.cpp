@@ -11,10 +11,49 @@
 #endif
 
 #include <array>
+#include <bit>
 #include <cstdlib>
 #include <format>
 #include <stdexcept>
 #include <string_view>
+
+namespace
+{
+    struct AccumulatePushData
+    {
+        uint32_t noisyColorSampled = kNoneIndex;
+        uint32_t accumStorage = kNoneIndex;
+        uint32_t outputStorage = kNoneIndex;
+        uint32_t sampleIndex = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+    };
+    static_assert(sizeof(AccumulatePushData) == 24);
+
+    [[nodiscard]] uint32_t divCeil(uint32_t value, uint32_t divisor) noexcept
+    {
+        return (value + divisor - 1u) / divisor;
+    }
+
+    [[nodiscard]] NrdVariant toNrdVariant(DenoiserMode mode) noexcept
+    {
+        switch (mode) {
+        case DenoiserMode::NrdReblur:
+            return NrdVariant::Reblur;
+        case DenoiserMode::NrdRelax:
+            return NrdVariant::Relax;
+        case DenoiserMode::NrdReference:
+            return NrdVariant::Reference;
+        default:
+            return NrdVariant::Reblur;
+        }
+    }
+
+    void hashCombine(uint64_t& seed, uint64_t value) noexcept
+    {
+        seed ^= value + 0x9e3779b97f4a7c15ull + (seed << 6u) + (seed >> 2u);
+    }
+} // namespace
 
 Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allocator, FrameSync& frameSync,
                    const Scene& scene, const AssetBuffers& assetBuffers, FrameData& frameData,
@@ -25,8 +64,9 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
     shaderObjects(shaderObjects), camera(camera), dgc(device, allocator, descriptorManager, shaderObjects),
     hizPyramid(device, allocator, descriptorManager), gpuCulling(device, allocator, descriptorManager),
     gbuffer(device, allocator, descriptorManager), ptlas(device, allocator),
-    rtxdi(device, allocator, descriptorManager), tracyContext(tracyContext), tracyComputeContext(tracyComputeContext),
-    imguiEnabled(imguiEnabled)
+    rtxdi(device, allocator, descriptorManager), dlssRR(device, allocator, descriptorManager),
+    nrd(device, allocator, descriptorManager), postProcessor(device, allocator, descriptorManager),
+    tracyContext(tracyContext), tracyComputeContext(tracyComputeContext), imguiEnabled(imguiEnabled)
 {
     dgc.init();
     hizPyramid.init(shaderObjects);
@@ -34,7 +74,76 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
     gbuffer.init(shaderObjects);
     ptlas.init(shaderObjects);
     rtxdi.init(shaderObjects);
+    nrd.init(shaderObjects);
+    postProcessor.init(shaderObjects, frameSync.commandBuffers[0]);
     rtDebugShader = shaderObjects.createComputeShader("rt_debug.spv", "rtDebugMain", "RtDebug");
+    accumulateShader = shaderObjects.createComputeShader("accumulate.spv", "accumulateMain", "Accumulate");
+
+    if (const char* envTonemap = std::getenv("ENGINE_TONEMAP"); envTonemap != nullptr && *envTonemap != '\0') {
+        const std::string_view tm(envTonemap);
+        if (tm == "agx") {
+            postProcessor.settings.tonemap = TonemapOperator::AgX;
+        } else if (tm == "aces") {
+            postProcessor.settings.tonemap = TonemapOperator::Aces;
+        } else if (tm == "none" || tm == "linear") {
+            postProcessor.settings.tonemap = TonemapOperator::None;
+        }
+        logInfo(std::format("Initial tonemapper from ENGINE_TONEMAP='{}': {}", tm,
+                            tonemapOperatorName(postProcessor.settings.tonemap)),
+                "Renderer");
+    }
+    if (const char* envAutoExp = std::getenv("ENGINE_AUTO_EXPOSURE"); envAutoExp != nullptr && *envAutoExp != '\0') {
+        const std::string_view ae(envAutoExp);
+        if (ae == "0" || ae == "false" || ae == "off") {
+            postProcessor.settings.autoExposure = false;
+        } else if (ae == "1" || ae == "true" || ae == "on") {
+            postProcessor.settings.autoExposure = true;
+        }
+    }
+    if (const char* envManualEv = std::getenv("ENGINE_MANUAL_EV"); envManualEv != nullptr && *envManualEv != '\0') {
+        postProcessor.settings.manualEv = std::strtof(envManualEv, nullptr);
+    }
+
+    const bool dlssOk = dlssRR.init();
+    denoiseSettings.mode = dlssOk ? DenoiserMode::DlssRR : DenoiserMode::OffNoAA;
+
+    if (const char* envDenoiser = std::getenv("ENGINE_DENOISER"); envDenoiser != nullptr && *envDenoiser != '\0') {
+        const std::string_view v(envDenoiser);
+        if (v == "dlss" || v == "dlss_rr" || v == "dlssrr") {
+            denoiseSettings.mode = dlssOk ? DenoiserMode::DlssRR : DenoiserMode::OffNoAA;
+        } else if (v == "reblur" || v == "nrd_reblur" || v == "nrd") {
+            denoiseSettings.mode = DenoiserMode::NrdReblur;
+        } else if (v == "relax" || v == "nrd_relax") {
+            denoiseSettings.mode = DenoiserMode::NrdRelax;
+        } else if (v == "nrd_ref" || v == "nrd_reference") {
+            denoiseSettings.mode = DenoiserMode::NrdReference;
+        } else if (v == "off" || v == "noaa" || v == "no_aa" || v == "0") {
+            denoiseSettings.mode = DenoiserMode::OffNoAA;
+        } else if (v == "accum" || v == "accumulation") {
+            denoiseSettings.mode = DenoiserMode::OffAccumulation;
+        }
+        logInfo(
+            std::format("Initial denoiser from ENGINE_DENOISER='{}': {}", v, denoiserModeName(denoiseSettings.mode)),
+            "Renderer");
+    }
+
+    if (const char* envQuality = std::getenv("ENGINE_DLSS_QUALITY"); envQuality != nullptr && *envQuality != '\0') {
+        const std::string_view q(envQuality);
+        if (q == "dlaa") {
+            denoiseSettings.dlssQuality = DlssQuality::Dlaa;
+        } else if (q == "quality") {
+            denoiseSettings.dlssQuality = DlssQuality::Quality;
+        } else if (q == "balanced") {
+            denoiseSettings.dlssQuality = DlssQuality::Balanced;
+        } else if (q == "performance" || q == "perf") {
+            denoiseSettings.dlssQuality = DlssQuality::Performance;
+        } else if (q == "ultra_performance" || q == "ultraperf") {
+            denoiseSettings.dlssQuality = DlssQuality::UltraPerformance;
+        }
+        logInfo(std::format("Initial DLSS quality from ENGINE_DLSS_QUALITY='{}': {}", q,
+                            dlssQualityName(denoiseSettings.dlssQuality)),
+                "Renderer");
+    }
 
     if (const char* envDirect = std::getenv("ENGINE_DIRECT_MODE"); envDirect != nullptr && *envDirect != '\0') {
         const std::string_view v(envDirect);
@@ -95,7 +204,8 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
 
 uint32_t Renderer::availableDebugFeatures() const noexcept
 {
-    uint32_t features = DebugViewFeature::GeometryRaster | DebugViewFeature::Culling | DebugViewFeature::Material;
+    uint32_t features = DebugViewFeature::GeometryRaster | DebugViewFeature::Culling | DebugViewFeature::Material |
+        DebugViewFeature::Dlss;
     if (*rtDebugShader != nullptr && device.capabilities.partitionedAccelerationStructure.maxPartitionCount > 0u) {
         features |= DebugViewFeature::RayTracing;
     }
@@ -104,6 +214,9 @@ uint32_t Renderer::availableDebugFeatures() const noexcept
 
 Renderer::~Renderer()
 {
+    destroyAccumResources();
+    nrd.release();
+    dlssRR.releaseFeature();
     destroyAttachment(visBuffer);
     destroyAttachment(depthAttachment);
 }
@@ -126,6 +239,20 @@ AsyncComputeStatus Renderer::asyncComputeStatus() const noexcept
     };
 }
 
+DenoiserStatus Renderer::denoiserStatus() const noexcept
+{
+    return DenoiserStatus{
+        .activeMode = activeDenoiserMode,
+        .dlssAvailable = dlssRR.isAvailable(),
+        .renderExtent = renderExtent,
+        .displayExtent = swapChain.swapChainExtent,
+        .jitterPhaseCount = camera.jitterPhaseCount(),
+        .jitterActive = jitterActiveThisFrame,
+        .accumulationSamples = accumSampleCount,
+        .nrdAllocated = nrd.isReady(),
+    };
+}
+
 bool Renderer::hasStencilComponent(vk::Format format) noexcept
 {
     return format == vk::Format::eD32SfloatS8Uint || format == vk::Format::eD24UnormS8Uint ||
@@ -134,11 +261,34 @@ bool Renderer::hasStencilComponent(vk::Format format) noexcept
 
 vk::Format Renderer::findDepthFormat() const
 {
-    // reverse-Z D32_SFLOAT depth precision (sampled by Hi-Z build and visibility resolve)
+    // reverse-Z D32_SFLOAT depth precision (sampled by Hi-Z build, visibility resolve, and DLSS-RR HW depth)
     constexpr std::array kCandidates = {vk::Format::eD32Sfloat};
     return findSupportedFormat(device.physicalDevice, kCandidates, vk::ImageTiling::eOptimal,
                                vk::FormatFeatureFlagBits::eDepthStencilAttachment |
                                    vk::FormatFeatureFlagBits::eSampledImage);
+}
+
+uint64_t Renderer::computeLightingStateHash() const noexcept
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    const DirectLightingSettings& s = rtxdi.settings;
+    hashCombine(h, frameData.sceneVersion());
+    hashCombine(h, static_cast<uint64_t>(s.mode));
+    hashCombine(h, static_cast<uint64_t>(s.biasCorrection));
+    hashCombine(h, static_cast<uint64_t>(s.initialLocalSamples));
+    hashCombine(h, static_cast<uint64_t>(s.initialInfiniteSamples));
+    hashCombine(h, static_cast<uint64_t>(s.enableInitialVisibility));
+    hashCombine(h, static_cast<uint64_t>(s.enableFinalVisibility));
+    hashCombine(h, static_cast<uint64_t>(s.fallbackSun.autoWhenNoSceneLights));
+    hashCombine(h, static_cast<uint64_t>(s.fallbackSun.forceEnabled));
+    hashCombine(h, std::bit_cast<uint32_t>(s.fallbackSun.elevationDeg));
+    hashCombine(h, std::bit_cast<uint32_t>(s.fallbackSun.azimuthDeg));
+    hashCombine(h, std::bit_cast<uint32_t>(s.fallbackSun.intensity));
+    hashCombine(h, std::bit_cast<uint32_t>(s.fallbackSun.angularRadiusDeg));
+    hashCombine(h, std::bit_cast<uint32_t>(s.fallbackSun.color.r));
+    hashCombine(h, std::bit_cast<uint32_t>(s.fallbackSun.color.g));
+    hashCombine(h, std::bit_cast<uint32_t>(s.fallbackSun.color.b));
+    return h;
 }
 
 void Renderer::destroyAttachment(AttachmentImage& target)
@@ -160,12 +310,12 @@ void Renderer::createAttachment(AttachmentImage& target, const AttachmentDesc& d
 {
     destroyAttachment(target);
     // visibility-buffer pipeline is strictly single-sample (1x, zero MSAA)
-    allocator.createImage2D(swapChain.swapChainExtent.width, swapChain.swapChainExtent.height, 1,
-                            vk::SampleCountFlagBits::e1, desc.format, desc.usage, target.image, target.memory,
-                            std::format("{}Memory", desc.debugName));
+    allocator.createImage2D(desc.extent.width, desc.extent.height, 1, vk::SampleCountFlagBits::e1, desc.format,
+                            desc.usage, target.image, target.memory, std::format("{}Memory", desc.debugName));
     setDebugName(device.vkdevice, target.image, desc.debugName);
 
     vk::raii::CommandBuffer& cmd = frameSync.commandBuffers[0];
+    cmd.reset();
     cmd.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
     transitionImageLayout(
         &cmd, target.image, vk::ImageLayout::eUndefined, desc.layout,
@@ -176,11 +326,12 @@ void Renderer::createAttachment(AttachmentImage& target, const AttachmentDesc& d
 
 void Renderer::createVisResources()
 {
-    if (swapChain.swapChainExtent.width == 0 || swapChain.swapChainExtent.height == 0) {
+    if (renderExtent.width == 0 || renderExtent.height == 0) {
         return;
     }
     createAttachment(visBuffer,
-                     {.format = vk::Format::eR32Uint,
+                     {.extent = renderExtent,
+                      .format = vk::Format::eR32Uint,
                       .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled,
                       .viewAspect = vk::ImageAspectFlagBits::eColor,
                       .barrierAspect = vk::ImageAspectFlagBits::eColor,
@@ -203,15 +354,21 @@ void Renderer::createVisResources()
 
 void Renderer::createDepthResources()
 {
+    if (renderExtent.width == 0 || renderExtent.height == 0) {
+        return;
+    }
     depthFormat = findDepthFormat();
-    logInfo(std::format("Depth format selected: {} (1x)", vk::to_string(depthFormat)), "Renderer");
+    logInfo(std::format("Depth format selected: {} (1x, {}x{})", vk::to_string(depthFormat), renderExtent.width,
+                        renderExtent.height),
+            "Renderer");
 
     vk::ImageAspectFlags barrierAspect = vk::ImageAspectFlagBits::eDepth;
     if (hasStencilComponent(depthFormat)) {
         barrierAspect |= vk::ImageAspectFlagBits::eStencil;
     }
     createAttachment(depthAttachment,
-                     {.format = depthFormat,
+                     {.extent = renderExtent,
+                      .format = depthFormat,
                       .usage = vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eSampled,
                       .viewAspect = vk::ImageAspectFlagBits::eDepth,
                       .barrierAspect = barrierAspect,
@@ -232,19 +389,272 @@ void Renderer::createDepthResources()
         depthSampleViewInfo, vk::DescriptorType::eSampledImage, vk::ImageLayout::eDepthStencilReadOnlyOptimal);
 }
 
+void Renderer::destroyAccumResources() noexcept
+{
+    destroyAttachment(accumBuffer);
+    destroyAttachment(accumOutput);
+    accumExtent = vk::Extent2D{0u, 0u};
+    accumSampleCount = 0u;
+}
+
+void Renderer::createAccumResources(vk::Extent2D extent)
+{
+    destroyAccumResources();
+    if (extent.width == 0u || extent.height == 0u) {
+        return;
+    }
+
+    const auto makeTarget = [&](AttachmentImage& target, vk::Format format, const char* debugName)
+    {
+        allocator.createImage2D(extent.width, extent.height, 1u, vk::SampleCountFlagBits::e1, format,
+                                vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled, target.image,
+                                target.memory, std::format("{}Memory", debugName));
+        setDebugName(device.vkdevice, target.image, debugName);
+
+        const vk::ImageViewCreateInfo viewInfo{
+            .image = *target.image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = format,
+            .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eColor,
+                                 .baseMipLevel = 0u,
+                                 .levelCount = 1u,
+                                 .baseArrayLayer = 0u,
+                                 .layerCount = 1u},
+        };
+        target.sampledHeapIndex = descriptorManager.writeImageDescriptor(viewInfo, vk::DescriptorType::eSampledImage,
+                                                                         vk::ImageLayout::eShaderReadOnlyOptimal);
+        target.storageHeapIndex = descriptorManager.writeImageDescriptor(viewInfo, vk::DescriptorType::eStorageImage,
+                                                                         vk::ImageLayout::eGeneral);
+    };
+
+    makeTarget(accumBuffer, vk::Format::eR32G32B32A32Sfloat, "AccumBuffer");
+    makeTarget(accumOutput, vk::Format::eR16G16B16A16Sfloat, "AccumOutput");
+    accumExtent = extent;
+    accumSampleCount = 0u;
+}
+
+void Renderer::recreateRenderResolutionResources(vk::Extent2D newRenderExtent)
+{
+    renderExtent = newRenderExtent;
+    createVisResources();
+    createDepthResources();
+    hizPyramid.recreate(renderExtent);
+    gbuffer.recreate(renderExtent);
+    rtxdi.recreate(renderExtent);
+    gpuCulling.onResize();
+}
+
+void Renderer::updateDenoiserState()
+{
+    const vk::Extent2D displayExtent = swapChain.swapChainExtent;
+    if (displayExtent.width == 0u || displayExtent.height == 0u) {
+        return;
+    }
+
+    const bool directEnabled = (rtxdi.settings.mode != DirectLightingMode::Off);
+    DenoiserMode targetMode = denoiseSettings.mode;
+    if (targetMode == DenoiserMode::DlssRR && !dlssRR.isAvailable()) {
+        targetMode = DenoiserMode::OffNoAA;
+        denoiseSettings.mode = DenoiserMode::OffNoAA;
+    }
+
+    // When Direct Lighting is Off, skip denoising and render natively at display resolution (0 ms denoiser cost)
+    const DenoiserMode effectiveMode = directEnabled ? targetMode : DenoiserMode::OffNoAA;
+
+    const vk::Extent2D desiredRenderExtent = (effectiveMode == DenoiserMode::DlssRR)
+        ? dlssRR.queryOptimalRenderExtent(displayExtent, denoiseSettings.dlssQuality)
+        : displayExtent;
+
+    const bool modeChanged = (effectiveMode != activeDenoiserMode);
+    const bool dlssNeedsConfig = (effectiveMode == DenoiserMode::DlssRR) &&
+        (!dlssRR.isReady() || dlssRR.displayExtent() != displayExtent ||
+         dlssRR.activeQuality() != denoiseSettings.dlssQuality);
+    const bool nrdNeedsConfig = isNrdDenoiserMode(effectiveMode) &&
+        (!nrd.isReady() || nrd.activeExtent() != desiredRenderExtent ||
+         nrd.activeVariant() != toNrdVariant(effectiveMode) ||
+         nrd.confidenceAllocated() !=
+             (effectiveMode == DenoiserMode::NrdRelax && nrd.settings.enableGradientConfidence));
+    const bool accumNeedsConfig = (effectiveMode == DenoiserMode::OffAccumulation) && (accumExtent != displayExtent);
+    const bool renderExtentChanged = (desiredRenderExtent != renderExtent);
+
+    if (modeChanged || dlssNeedsConfig || nrdNeedsConfig || accumNeedsConfig || renderExtentChanged) {
+        device.vkdevice.waitIdle();
+
+        // Release inactive denoiser GPU pools cleanly (0 MB VRAM, 0.00 ms when off)
+        if (!isNrdDenoiserMode(effectiveMode) && nrd.isReady()) {
+            nrd.release();
+        }
+        if (effectiveMode != DenoiserMode::OffAccumulation && accumBuffer.image != nullptr) {
+            destroyAccumResources();
+        }
+        if (effectiveMode != DenoiserMode::DlssRR && dlssRR.isReady()) {
+            dlssRR.releaseFeature();
+        }
+
+        if (effectiveMode == DenoiserMode::DlssRR) {
+            if (!dlssRR.configure(displayExtent, denoiseSettings.dlssQuality, frameSync.commandBuffers[0])) {
+                logWarn("DLSS-RR configure failed; falling back to Off - No AA", "Renderer");
+                denoiseSettings.mode = DenoiserMode::OffNoAA;
+                activeDenoiserMode = DenoiserMode::OffNoAA;
+                if (renderExtent != displayExtent) {
+                    recreateRenderResolutionResources(displayExtent);
+                }
+                rtxdi.settings.outputMode = DirectOutputMode::Combined;
+                rtxdi.settings.enableConfidenceOutputs = false;
+                denoiserResetNextFrame = true;
+                return;
+            }
+        } else if (isNrdDenoiserMode(effectiveMode)) {
+            const NrdVariant variant = toNrdVariant(effectiveMode);
+            if (!nrd.configure(desiredRenderExtent, variant, nrd.settings.enableGradientConfidence)) {
+                logWarn("NRD configure failed; falling back to Off - No AA", "Renderer");
+                denoiseSettings.mode = DenoiserMode::OffNoAA;
+                activeDenoiserMode = DenoiserMode::OffNoAA;
+            }
+        } else if (effectiveMode == DenoiserMode::OffAccumulation) {
+            createAccumResources(displayExtent);
+        }
+
+        const vk::Extent2D finalRenderExtent =
+            (effectiveMode == DenoiserMode::DlssRR && dlssRR.isReady()) ? dlssRR.renderExtent() : displayExtent;
+        if (finalRenderExtent != renderExtent) {
+            recreateRenderResolutionResources(finalRenderExtent);
+        }
+
+        // Keep RTXDI output format & NRD ReSTIR defaults synchronized with the active denoiser
+        if (isNrdDenoiserMode(effectiveMode) && nrd.isReady()) {
+            const bool enteringNrd = !isNrdDenoiserMode(activeDenoiserMode);
+            if (enteringNrd && denoiseSettings.autoApplyNrdRestirDefaults) {
+                rtxdi.applyNrdRecommendedRestirDefaults();
+            }
+            if (effectiveMode == DenoiserMode::NrdReference) {
+                rtxdi.settings.outputMode = DirectOutputMode::Combined;
+                rtxdi.settings.enableConfidenceOutputs = false;
+            } else {
+                rtxdi.settings.outputMode = DirectOutputMode::DemodulatedNrd;
+                rtxdi.settings.enableConfidenceOutputs =
+                    (effectiveMode == DenoiserMode::NrdRelax && nrd.settings.enableGradientConfidence);
+            }
+        } else if (modeChanged && isNrdDenoiserMode(activeDenoiserMode)) {
+            rtxdi.settings.outputMode = DirectOutputMode::Combined;
+            rtxdi.settings.enableConfidenceOutputs = false;
+        }
+
+        activeDenoiserMode = effectiveMode;
+        denoiserResetNextFrame = true;
+        accumSampleCount = 0u;
+        rtxdi.invalidateHistory();
+    } else if (isNrdDenoiserMode(effectiveMode)) {
+        // Keep NRD confidence output flag synced with live UI checkbox
+        rtxdi.settings.enableConfidenceOutputs =
+            (effectiveMode == DenoiserMode::NrdRelax && nrd.settings.enableGradientConfidence);
+    }
+
+    if (denoiseSettings.forceResetHistory) {
+        denoiseSettings.forceResetHistory = false;
+        denoiserResetNextFrame = true;
+        accumSampleCount = 0u;
+        rtxdi.invalidateHistory();
+    }
+}
+
 void Renderer::rebuildSwapchainResources()
 {
     frameSync.recreate(static_cast<uint32_t>(swapChain.swapChainImages.size()));
     asyncActiveThisFrame = false;
     wasAsyncActive = false;
-    createVisResources();
-    createDepthResources();
-    hizPyramid.recreate(swapChain.swapChainExtent);
-    gbuffer.recreate(swapChain.swapChainExtent);
-    rtxdi.recreate(swapChain.swapChainExtent);
-    gpuCulling.onResize();
-    // aspect ratio follows the new extent
+
+    // Release resolution-dependent denoiser resources; updateDenoiserState() recreates them at the new displayExtent
+    nrd.release();
+    dlssRR.releaseFeature();
+    destroyAccumResources();
+    renderExtent = vk::Extent2D{0u, 0u};
+
+    updateDenoiserState();
+    if (renderExtent.width == 0u || renderExtent.height == 0u) {
+        recreateRenderResolutionResources(swapChain.swapChainExtent);
+    }
+
+    // aspect ratio follows the new display extent
     camera.setFov(camera.getFovDegrees());
+    denoiserResetNextFrame = true;
+}
+
+void Renderer::recordAccumulate(const vk::raii::CommandBuffer& cmd)
+{
+    if (*accumulateShader == nullptr || accumBuffer.image == nullptr || accumOutput.image == nullptr) {
+        return;
+    }
+
+    ZoneScopedN("Accumulate");
+#ifdef TRACY_ENABLE
+    const bool gpuTrace = tracyContext != nullptr && tracyContext->isActive();
+    TracyVkCtx const gpuCtx = gpuTrace ? tracyContext->getHandle() : nullptr;
+    TracyVkNamedZone(gpuCtx, gpuZoneAccumulate, *cmd, "GPU_Accumulate", gpuTrace);
+#endif
+
+    const vk::ImageSubresourceRange colorRange{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
+    const std::array<vk::ImageMemoryBarrier2, 2> preBarriers = {
+        vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask =
+                (accumSampleCount > 0u) ? vk::AccessFlagBits2::eShaderStorageWrite : vk::AccessFlagBits2::eNone,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite,
+            .oldLayout = (accumSampleCount > 0u) ? vk::ImageLayout::eGeneral : vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = *accumBuffer.image,
+            .subresourceRange = colorRange,
+        },
+        vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eNone,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = *accumOutput.image,
+            .subresourceRange = colorRange,
+        },
+    };
+    cmd.pipelineBarrier2(vk::DependencyInfo{
+        .imageMemoryBarrierCount = static_cast<uint32_t>(preBarriers.size()),
+        .pImageMemoryBarriers = preBarriers.data(),
+    });
+
+    cmd.bindResourceHeapEXT(descriptorManager.resourceHeapInfo);
+    cmd.bindSamplerHeapEXT(descriptorManager.samplerHeapInfo);
+    cmd.bindShadersEXT(vk::ShaderStageFlagBits::eCompute, *accumulateShader);
+
+    const AccumulatePushData push{
+        .noisyColorSampled = rtxdi.directRadianceSampledHeapIndex(),
+        .accumStorage = accumBuffer.storageHeapIndex,
+        .outputStorage = accumOutput.storageHeapIndex,
+        .sampleIndex = accumSampleCount,
+        .width = accumExtent.width,
+        .height = accumExtent.height,
+    };
+    cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0u, .data = {.address = &push, .size = sizeof(push)}});
+    cmd.dispatch(divCeil(accumExtent.width, 8u), divCeil(accumExtent.height, 8u), 1u);
+
+    const vk::ImageMemoryBarrier2 outToRead{
+        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+        .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
+        .oldLayout = vk::ImageLayout::eGeneral,
+        .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = *accumOutput.image,
+        .subresourceRange = colorRange,
+    };
+    cmd.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &outToRead});
+    ++accumSampleCount;
 }
 
 void Renderer::drawFrame()
@@ -270,8 +680,52 @@ void Renderer::drawFrame()
         frameSync.waitRtTimeline(frameSync.slotAsyncDoneValue[currentFrame]);
     }
 
+    // Track real frame delta time for temporal eye adaptation
+    const auto now = std::chrono::steady_clock::now();
+    if (hasLastFrameTime) {
+        lastFrameDeltaSec = std::clamp(std::chrono::duration<float>(now - lastFrameTime).count(), 0.001f, 0.25f);
+    } else {
+        lastFrameDeltaSec = 1.0f / 60.0f;
+        hasLastFrameTime = true;
+    }
+    lastFrameTime = now;
+    camera.cameraData.frameDeltaTime = lastFrameDeltaSec;
+
+    // Read completed GPU exposure from this frame slot (zero stall)
+    postProcessor.beginFrame(currentFrame);
+
+    // Reconcile runtime denoiser switches & render-vs-display resolution before updating camera/targets
+    updateDenoiserState();
+
+    // Feed adapted exposure into NRD exposure-normalized demodulation (D:\Solis lesson, M3.3)
+    if (isNrdDenoiserMode(activeDenoiserMode)) {
+        const float activeExp = postProcessor.settings.autoExposure
+            ? (postProcessor.stats().hasGpuReadback ? postProcessor.stats().exposure : 1.0f)
+            : std::exp2(postProcessor.settings.manualEv);
+        rtxdi.settings.demodExposure = std::clamp(activeExp, 0.05f, 32.0f);
+    }
+
+    // Halton(2, 3) subpixel jitter is required for DLSS-RR and disabled for NRD / Off modes
+    jitterActiveThisFrame = (activeDenoiserMode == DenoiserMode::DlssRR && dlssRR.isReady());
+    if (jitterActiveThisFrame) {
+        ++jitterFrameCounter;
+    }
+
     // after the fence: this slot's camera buffer is no longer read by the GPU
-    camera.updateCameraData(currentFrame);
+    camera.updateCameraData(currentFrame, renderExtent, swapChain.swapChainExtent, jitterActiveThisFrame,
+                            jitterFrameCounter);
+
+    const uint64_t lightingHash = computeLightingStateHash();
+    const bool lightingChanged = (lightingHash != lastLightingHash);
+    lastLightingHash = lightingHash;
+
+    if (camera.movedThisFrame() || lightingChanged) {
+        accumSampleCount = 0u;
+    }
+    if (camera.cutThisFrame()) {
+        denoiserResetNextFrame = true;
+        rtxdi.invalidateHistory();
+    }
 
     vk::Result result{};
     uint32_t imageIndex{0};
@@ -296,17 +750,42 @@ void Renderer::drawFrame()
     // keep active debug view valid if runtime toggles disable its backing subsystem
     debugView.sanitize(availableDebugFeatures());
 
-    gpuCulling.beginFrame(currentFrame, camera, frameData, hizPyramid, swapChain.swapChainExtent);
-    gbuffer.updateTargets(currentFrame, frameNumber, visBuffer.sampledHeapIndex, depthAttachment.sampledHeapIndex,
-                          swapChain.swapChainExtent);
+    gpuCulling.beginFrame(currentFrame, camera, frameData, hizPyramid, renderExtent);
     ptlas.beginFrame(currentFrame, frameData, scene, assetBuffers);
-    rtxdi.beginFrame(currentFrame, frameNumber, gbuffer.renderExtent(), scene.lightStore, frameData.sceneVersion(),
+    rtxdi.beginFrame(currentFrame, frameNumber, renderExtent, scene.lightStore, frameData.sceneVersion(),
                      debugView.view);
+
+    const bool isRtDebugView = (debugView.view == DebugView::RtClusters || debugView.view == DebugView::RtHitDistance);
+    const bool directRuns = rtxdi.isActiveThisFrame() && !isRtDebugView && gbuffer.isValid();
+    runDlssThisFrame = directRuns && (activeDenoiserMode == DenoiserMode::DlssRR) && dlssRR.isReady();
+    runNrdThisFrame = directRuns && isNrdDenoiserMode(activeDenoiserMode) && nrd.isReady();
+    runAccumThisFrame =
+        directRuns && (activeDenoiserMode == DenoiserMode::OffAccumulation) && (accumOutput.image != nullptr);
+
+    uint32_t denoisedSampledIdx = kNoneIndex;
+    if (directRuns) {
+        if (runDlssThisFrame) {
+            denoisedSampledIdx = dlssRR.outputSampledHeapIndex();
+        } else if (runNrdThisFrame) {
+            denoisedSampledIdx = nrd.outputSampledHeapIndex();
+        } else if (runAccumThisFrame) {
+            denoisedSampledIdx = accumOutput.sampledHeapIndex;
+        } else {
+            // Off - No AA: 0.00 ms direct linear HDR passthrough
+            denoisedSampledIdx = rtxdi.directRadianceSampledHeapIndex();
+        }
+    }
+    const uint32_t noisySampledIdx = directRuns ? rtxdi.directRadianceSampledHeapIndex() : kNoneIndex;
+    activeDenoisedSampledIdx = denoisedSampledIdx;
+
+    gbuffer.updateTargets(currentFrame, frameNumber, visBuffer.sampledHeapIndex, depthAttachment.sampledHeapIndex,
+                          swapChain.swapChainExtent, denoisedSampledIdx, noisySampledIdx);
     {
         ZoneScopedN("UpdateUBO");
         frameData.updateFrame(currentFrame, debugView.packGpu(), gpuCulling.visibleMeshletsAddress(currentFrame),
                               gbuffer.targetsAddress(currentFrame), frameNumber, ptlas.tlasAddress(),
-                              ptlas.rayInstancesAddress(), ptlas.instanceCount());
+                              ptlas.rayInstancesAddress(), ptlas.instanceCount(),
+                              postProcessor.exposureBufferAddress());
     }
 
     asyncActiveThisFrame = asyncSettings.enabled && device.hasDedicatedComputeQueue() &&
@@ -321,6 +800,50 @@ void Renderer::drawFrame()
     deviceRef.resetFences(fence);
 
     auto& renderSemaphore = *frameSync.renderFinishedSemaphore[imageIndex];
+    auto& dlssCmd = frameSync.dlssCommandBuffers[currentFrame];
+    auto& compositeCmd = frameSync.compositeCommandBuffers[currentFrame];
+
+    const auto recordIsolatedDlss = [&]()
+    {
+        const GBuffer::GuideView diffG = gbuffer.diffuseAlbedo(frameNumber);
+        const GBuffer::GuideView specG = gbuffer.specAlbedo(frameNumber);
+        const GBuffer::GuideView normG = gbuffer.normalRoughness(frameNumber);
+        const GBuffer::GuideView motG = gbuffer.motion(frameNumber);
+        const DlssEvalInputs dlssInputs{
+            .noisyColorImage = rtxdi.directRadianceImage(),
+            .noisyColorView = rtxdi.directRadianceView(),
+            .noisyColorFormat = vk::Format::eR16G16B16A16Sfloat,
+            .depthImage = *depthAttachment.image,
+            .depthView = *depthAttachment.view,
+            .depthFormat = depthFormat,
+            .diffuseAlbedoImage = diffG.image,
+            .diffuseAlbedoView = diffG.view,
+            .diffuseAlbedoFormat = diffG.format,
+            .specAlbedoImage = specG.image,
+            .specAlbedoView = specG.view,
+            .specAlbedoFormat = specG.format,
+            .normalRoughnessImage = normG.image,
+            .normalRoughnessView = normG.view,
+            .normalRoughnessFormat = normG.format,
+            .motionImage = motG.image,
+            .motionView = motG.view,
+            .motionFormat = motG.format,
+            .jitterOffset = camera.cameraData.jitterOffset,
+            .worldToView = camera.cameraData.view,
+            .viewToClip = camera.cameraData.proj,
+            .reset = denoiserResetNextFrame,
+        };
+        dlssCmd.reset();
+        dlssCmd.begin({});
+        dlssRR.recordEvaluate(dlssCmd, dlssInputs, tracyContext);
+        dlssCmd.end();
+
+        compositeCmd.reset();
+        compositeCmd.begin({});
+        recordCompositeAndPresent(compositeCmd, imageIndex);
+        compositeCmd.end();
+    };
+
     if (asyncActiveThisFrame) {
         auto& computeCmd = frameSync.computeCommandBuffers[currentFrame];
         auto& postCmd = frameSync.postRtCommandBuffers[currentFrame];
@@ -339,8 +862,15 @@ void Renderer::drawFrame()
             preCmd.end();
 
             postCmd.begin({});
-            recordPostRtPasses(postCmd, imageIndex);
+            recordPostRtLightingAndDenoise(postCmd);
+            if (!runDlssThisFrame) {
+                recordCompositeAndPresent(postCmd, imageIndex);
+            }
             postCmd.end();
+
+            if (runDlssThisFrame) {
+                recordIsolatedDlss();
+            }
         }
 
         const uint64_t asyncWaitValue = frameSync.lastGfxRtDoneValue;
@@ -372,7 +902,14 @@ void Renderer::drawFrame()
 
         // Pre-RT runs with zero waits to overlap async compute and swapchain acquire; Post-RT joins both
         const vk::CommandBufferSubmitInfo preCmdInfo{.commandBuffer = *preCmd};
-        const vk::CommandBufferSubmitInfo postCmdInfo{.commandBuffer = *postCmd};
+        std::array<vk::CommandBufferSubmitInfo, 3> postCmdInfos{};
+        uint32_t postCmdCount = 0u;
+        postCmdInfos[postCmdCount++] = {.commandBuffer = *postCmd};
+        if (runDlssThisFrame) {
+            postCmdInfos[postCmdCount++] = {.commandBuffer = *dlssCmd};
+            postCmdInfos[postCmdCount++] = {.commandBuffer = *compositeCmd};
+        }
+
         const std::array<vk::SemaphoreSubmitInfo, 2> postWaitInfos = {
             vk::SemaphoreSubmitInfo{
                 .semaphore = *frameSync.rtTimelineSemaphore,
@@ -404,8 +941,8 @@ void Renderer::drawFrame()
             vk::SubmitInfo2{
                 .waitSemaphoreInfoCount = static_cast<uint32_t>(postWaitInfos.size()),
                 .pWaitSemaphoreInfos = postWaitInfos.data(),
-                .commandBufferInfoCount = 1u,
-                .pCommandBufferInfos = &postCmdInfo,
+                .commandBufferInfoCount = postCmdCount,
+                .pCommandBufferInfos = postCmdInfos.data(),
                 .signalSemaphoreInfoCount = static_cast<uint32_t>(postSignalInfos.size()),
                 .pSignalSemaphoreInfos = postSignalInfos.data(),
             },
@@ -423,8 +960,15 @@ void Renderer::drawFrame()
             preCmd.begin({});
             recordPreRtPasses(preCmd);
             recordAsyncComputePasses(preCmd, false);
-            recordPostRtPasses(preCmd, imageIndex);
+            recordPostRtLightingAndDenoise(preCmd);
+            if (!runDlssThisFrame) {
+                recordCompositeAndPresent(preCmd, imageIndex);
+            }
             preCmd.end();
+
+            if (runDlssThisFrame) {
+                recordIsolatedDlss();
+            }
         }
         frameSync.slotAsyncDoneValue[currentFrame] = 0;
 
@@ -432,7 +976,13 @@ void Renderer::drawFrame()
             .semaphore = presentSemaphore,
             .stageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
         };
-        const vk::CommandBufferSubmitInfo commandBufferInfo = {.commandBuffer = *preCmd};
+        std::array<vk::CommandBufferSubmitInfo, 3> cmdInfos{};
+        uint32_t cmdCount = 0u;
+        cmdInfos[cmdCount++] = {.commandBuffer = *preCmd};
+        if (runDlssThisFrame) {
+            cmdInfos[cmdCount++] = {.commandBuffer = *dlssCmd};
+            cmdInfos[cmdCount++] = {.commandBuffer = *compositeCmd};
+        }
         // eAllCommands covers TransitionToPresent's dstStage=eNone layout transition before present
         const vk::SemaphoreSubmitInfo signalSemaphoreInfo = {
             .semaphore = renderSemaphore,
@@ -441,8 +991,8 @@ void Renderer::drawFrame()
         const vk::SubmitInfo2 submitInfo{
             .waitSemaphoreInfoCount = 1u,
             .pWaitSemaphoreInfos = &waitSemaphoreInfo,
-            .commandBufferInfoCount = 1u,
-            .pCommandBufferInfos = &commandBufferInfo,
+            .commandBufferInfoCount = cmdCount,
+            .pCommandBufferInfos = cmdInfos.data(),
             .signalSemaphoreInfoCount = 1u,
             .pSignalSemaphoreInfos = &signalSemaphoreInfo,
         };
@@ -452,6 +1002,9 @@ void Renderer::drawFrame()
         }
     }
     wasAsyncActive = asyncActiveThisFrame;
+    if (runDlssThisFrame || runNrdThisFrame) {
+        denoiserResetNextFrame = false;
+    }
 
     const vk::PresentInfoKHR presentInfoKHR{.waitSemaphoreCount = 1,
                                             .pWaitSemaphores = &renderSemaphore,
@@ -497,7 +1050,7 @@ void Renderer::recordPreRtPasses(const vk::raii::CommandBuffer& cmd)
         gpuCulling.recordSceneUpdate(cmd, currentFrame, frameData);
     }
 
-    // 2. Prepare shared 1x visBuffer (eDontCare) and 1x depthAttachment (eClear); swapchain waits for Post-RT
+    // 2. Prepare shared 1x visBuffer (eDontCare) and 1x depthAttachment (eClear) at renderExtent
     {
         ZoneScopedN("TransitionToRender");
 #ifdef TRACY_ENABLE
@@ -541,9 +1094,9 @@ void Renderer::recordPreRtPasses(const vk::raii::CommandBuffer& cmd)
     const bool useDgc = gpuCulling.isUsingDgcThisFrame();
     const bool runPhase2 = gpuCulling.shouldRunPhase2();
     const bool rebuildHiZ = gpuCulling.shouldRebuildHiZ();
-    const vk::Viewport viewport(0.0f, 0.0f, static_cast<float>(swapChain.swapChainExtent.width),
-                                static_cast<float>(swapChain.swapChainExtent.height), 0.0f, 1.0f);
-    const vk::Rect2D scissor(vk::Offset2D(0, 0), swapChain.swapChainExtent);
+    const vk::Viewport viewport(0.0f, 0.0f, static_cast<float>(renderExtent.width),
+                                static_cast<float>(renderExtent.height), 0.0f, 1.0f);
+    const vk::Rect2D scissor(vk::Offset2D(0, 0), renderExtent);
 
     const auto recordVisPhaseDraw = [&](uint32_t phase)
     {
@@ -602,12 +1155,11 @@ void Renderer::recordPreRtPasses(const vk::raii::CommandBuffer& cmd)
                                                          .loadOp = vk::AttachmentLoadOp::eClear,
                                                          .storeOp = vk::AttachmentStoreOp::eStore,
                                                          .clearValue = clearDepth};
-    const vk::RenderingInfo phase1RenderingInfo = {
-        .renderArea = {.offset = {0, 0}, .extent = swapChain.swapChainExtent},
-        .layerCount = 1,
-        .colorAttachmentCount = 1,
-        .pColorAttachments = &phase1VisInfo,
-        .pDepthAttachment = &phase1DepthInfo};
+    const vk::RenderingInfo phase1RenderingInfo = {.renderArea = {.offset = {0, 0}, .extent = renderExtent},
+                                                   .layerCount = 1,
+                                                   .colorAttachmentCount = 1,
+                                                   .pColorAttachments = &phase1VisInfo,
+                                                   .pDepthAttachment = &phase1DepthInfo};
 
     cmd.beginRendering(phase1RenderingInfo);
     {
@@ -625,7 +1177,7 @@ void Renderer::recordPreRtPasses(const vk::raii::CommandBuffer& cmd)
 #ifdef TRACY_ENABLE
         TracyVkNamedZone(gpuCtx, gpuZoneHiZBuild1, *cmd, "GPU_HiZPhase1", gpuTrace);
 #endif
-        hizPyramid.build(cmd, *depthAttachment.image, depthAttachment.sampledHeapIndex, swapChain.swapChainExtent,
+        hizPyramid.build(cmd, *depthAttachment.image, depthAttachment.sampledHeapIndex, renderExtent,
                          vk::SampleCountFlagBits::e1);
     }
 
@@ -685,12 +1237,11 @@ void Renderer::recordPreRtPasses(const vk::raii::CommandBuffer& cmd)
                                                                  vk::ImageLayout::eDepthStencilAttachmentOptimal,
                                                              .loadOp = vk::AttachmentLoadOp::eLoad,
                                                              .storeOp = vk::AttachmentStoreOp::eStore};
-        const vk::RenderingInfo phase2RenderingInfo = {
-            .renderArea = {.offset = {0, 0}, .extent = swapChain.swapChainExtent},
-            .layerCount = 1,
-            .colorAttachmentCount = 1,
-            .pColorAttachments = &phase2VisInfo,
-            .pDepthAttachment = &phase2DepthInfo};
+        const vk::RenderingInfo phase2RenderingInfo = {.renderArea = {.offset = {0, 0}, .extent = renderExtent},
+                                                       .layerCount = 1,
+                                                       .colorAttachmentCount = 1,
+                                                       .pColorAttachments = &phase2VisInfo,
+                                                       .pDepthAttachment = &phase2DepthInfo};
 
         cmd.beginRendering(phase2RenderingInfo);
         {
@@ -707,7 +1258,7 @@ void Renderer::recordPreRtPasses(const vk::raii::CommandBuffer& cmd)
 #ifdef TRACY_ENABLE
             TracyVkNamedZone(gpuCtx, gpuZoneHiZBuild2, *cmd, "GPU_HiZPhase2", gpuTrace);
 #endif
-            hizPyramid.build(cmd, *depthAttachment.image, depthAttachment.sampledHeapIndex, swapChain.swapChainExtent,
+            hizPyramid.build(cmd, *depthAttachment.image, depthAttachment.sampledHeapIndex, renderExtent,
                              vk::SampleCountFlagBits::e1);
         }
     }
@@ -751,7 +1302,7 @@ void Renderer::recordAsyncComputePasses(const vk::raii::CommandBuffer& cmd, bool
     }
 }
 
-void Renderer::recordPostRtPasses(vk::raii::CommandBuffer& cmd, uint32_t imageIndex)
+void Renderer::recordPostRtLightingAndDenoise(const vk::raii::CommandBuffer& cmd)
 {
     ZoneScoped;
 #ifdef TRACY_ENABLE
@@ -760,10 +1311,6 @@ void Renderer::recordPostRtPasses(vk::raii::CommandBuffer& cmd, uint32_t imageIn
 #endif
 
     const vk::ImageSubresourceRange colorRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
-    const bool isHiZDebug = (debugView.view == DebugView::HiZPyramid);
-    const vk::Viewport viewport(0.0f, 0.0f, static_cast<float>(swapChain.swapChainExtent.width),
-                                static_cast<float>(swapChain.swapChainExtent.height), 0.0f, 1.0f);
-    const vk::Rect2D scissor(vk::Offset2D(0, 0), swapChain.swapChainExtent);
 
     // 8. Primary-ray RT geometry debug pass (RtClusters / RtHitDistance) after PTLAS timeline join
     const bool runRtDebug = (debugView.view == DebugView::RtClusters || debugView.view == DebugView::RtHitDistance) &&
@@ -794,8 +1341,7 @@ void Renderer::recordPostRtPasses(vk::raii::CommandBuffer& cmd, uint32_t imageIn
 
         const RtDebugPushData rtPush{.frameRoot = frameData.frameRootAddress(currentFrame)};
         cmd.pushDataEXT(vk::PushDataInfoEXT{.offset = 0, .data = {.address = &rtPush, .size = sizeof(rtPush)}});
-        const vk::Extent2D renderExtent = gbuffer.renderExtent();
-        cmd.dispatch((renderExtent.width + 7u) / 8u, (renderExtent.height + 7u) / 8u, 1u);
+        cmd.dispatch(divCeil(renderExtent.width, 8u), divCeil(renderExtent.height, 8u), 1u);
 
         const vk::ImageMemoryBarrier2 toRead{
             .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
@@ -814,6 +1360,57 @@ void Renderer::recordPostRtPasses(vk::raii::CommandBuffer& cmd, uint32_t imageIn
         // 8b. RTXDI direct lighting (Streaming RIS / ReSTIR DI / Reference) after PTLAS & LightWorld timeline join
         rtxdi.recordDirectLighting(cmd, currentFrame, frameNumber, frameData.frameRootAddress(currentFrame),
                                    gbuffer.resolvedColorImage(), tracyContext);
+
+        // 8c. Active denoiser (NRD or Accumulation runs inline; DLSS-RR runs in its own isolated primary cmdbuf)
+        if (runNrdThisFrame) {
+            const GBuffer::GuideView normG = gbuffer.normalRoughness(frameNumber);
+            const GBuffer::GuideView motG = gbuffer.motion(frameNumber);
+            const bool hasConf = rtxdi.hasConfidenceInputsThisFrame();
+            const NrdEvalInputs nrdInputs{
+                .frameRootAddress = frameData.frameRootAddress(currentFrame),
+                .rawDiffHitDistSampled = rtxdi.diffuseHitDistSampledHeapIndex(),
+                .rawSpecHitDistSampled = rtxdi.specularHitDistSampledHeapIndex(),
+                .noisyColorSampled = rtxdi.directRadianceSampledHeapIndex(),
+                .normalRoughnessImage = normG.image,
+                .normalRoughnessView = normG.view,
+                .motionImage = motG.image,
+                .motionView = motG.view,
+                .currLuminanceSampled = hasConf ? rtxdi.luminanceSampledHeapIndex(frameNumber) : kNoneIndex,
+                .prevLuminanceSampled = hasConf ? rtxdi.prevLuminanceSampledHeapIndex(frameNumber) : kNoneIndex,
+                .temporalSamplePosSampled = hasConf ? rtxdi.temporalSamplePosSampledHeapIndex() : kNoneIndex,
+                .view = camera.cameraData.view,
+                .prevView = camera.framePrevView,
+                .proj = camera.cameraData.proj,
+                .prevProj = camera.framePrevProj,
+                .jitter = camera.cameraData.jitterOffset,
+                .prevJitter = camera.cameraData.prevJitterOffset,
+                .demodExposure = rtxdi.settings.demodExposure,
+                .frameNumber = frameNumber,
+                .historyValid = rtxdi.hasConfidenceHistoryThisFrame(),
+                .reset = denoiserResetNextFrame,
+            };
+            nrd.recordDenoise(cmd, currentFrame, nrdInputs, tracyContext);
+        } else if (runAccumThisFrame) {
+            recordAccumulate(cmd);
+        }
+    }
+}
+
+void Renderer::recordCompositeAndPresent(vk::raii::CommandBuffer& cmd, uint32_t imageIndex)
+{
+    ZoneScoped;
+#ifdef TRACY_ENABLE
+    const bool gpuTrace = tracyContext != nullptr && tracyContext->isActive();
+    TracyVkCtx const gpuCtx = gpuTrace ? tracyContext->getHandle() : nullptr;
+#endif
+
+    const vk::ImageSubresourceRange colorRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+    const bool isHiZDebug = (debugView.view == DebugView::HiZPyramid);
+
+    // 8d. Compute auto exposure (256-bin log2 histogram + temporal adaptation -> DeviceOnly GpuExposure)
+    if (activeDenoisedSampledIdx != kNoneIndex) {
+        postProcessor.recordAutoExposure(cmd, currentFrame, activeDenoisedSampledIdx, swapChain.swapChainExtent,
+                                         lastFrameDeltaSec, camera.cutThisFrame(), tracyContext);
     }
 
     // 9. Transition acquired swapchain image for final composite + ImGui
@@ -829,12 +1426,8 @@ void Renderer::recordPostRtPasses(vk::raii::CommandBuffer& cmd, uint32_t imageIn
                               vk::AccessFlagBits2::eColorAttachmentWrite);
     }
 
-    // 9. Fullscreen composite / Hi-Z debug + 1x ImGui directly into swapchain image (M2.3+ RT runs prior)
+    // 9b. Display-resolution composite (exposure + AgX/ACES tonemap or debug view) + ImGui directly on swapchain
     {
-        ZoneScopedN("VisComposite");
-#ifdef TRACY_ENABLE
-        TracyVkNamedZone(gpuCtx, gpuZoneVisComposite, *cmd, "GPU_VisComposite", gpuTrace);
-#endif
         const vk::RenderingAttachmentInfo swapColorInfo{
             .imageView = swapChain.swapChainImageViews[imageIndex],
             .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
@@ -851,19 +1444,15 @@ void Renderer::recordPostRtPasses(vk::raii::CommandBuffer& cmd, uint32_t imageIn
         };
 
         cmd.beginRendering(compositeRenderingInfo);
+        // Rebind engine resource + sampler heaps immediately (required after isolated NGX DLSS-RR evaluation)
         cmd.bindResourceHeapEXT(descriptorManager.resourceHeapInfo);
         cmd.bindSamplerHeapEXT(descriptorManager.samplerHeapInfo);
         if (isHiZDebug) {
             hizPyramid.drawDebug(cmd, shaderObjects, frameData.frameRootAddress(currentFrame),
                                  swapChain.swapChainExtent, vk::SampleCountFlagBits::e1);
         } else {
-            shaderObjects.bindFullscreenState(cmd, shaderObjects.visCompositeShaders, vk::SampleCountFlagBits::e1);
-            cmd.setViewportWithCount(viewport);
-            cmd.setScissorWithCount(scissor);
-            const VisCompositePushData compositePush{.frameRoot = frameData.frameRootAddress(currentFrame)};
-            cmd.pushDataEXT(
-                vk::PushDataInfoEXT{.offset = 0, .data = {.address = &compositePush, .size = sizeof(compositePush)}});
-            cmd.draw(3u, 1u, 0u, 0u);
+            postProcessor.recordComposite(cmd, shaderObjects, frameData.frameRootAddress(currentFrame),
+                                          swapChain.swapChainExtent, tracyContext);
         }
 #if ENGINE_ENABLE_IMGUI
         if (imguiEnabled) {

@@ -360,7 +360,10 @@ EngineUi::PendingAction EngineUi::drawFrame(
     [[maybe_unused]] uint32_t availableDebugFeatures, [[maybe_unused]] CullingSettings& cullingSettings,
     [[maybe_unused]] const CullingStats& cullingStats, [[maybe_unused]] AsyncComputeSettings& asyncSettings,
     [[maybe_unused]] const AsyncComputeStatus& asyncStatus, [[maybe_unused]] const PtlasStats& ptlasStats,
-    [[maybe_unused]] DirectLightingSettings& directSettings, [[maybe_unused]] const DirectLightingStats& directStats)
+    [[maybe_unused]] DirectLightingSettings& directSettings, [[maybe_unused]] const DirectLightingStats& directStats,
+    [[maybe_unused]] DenoiserSettings& denoiserSettings, [[maybe_unused]] NrdSettings& nrdSettings,
+    [[maybe_unused]] const DenoiserStatus& denoiserStatus, [[maybe_unused]] PostProcessSettings& postSettings,
+    [[maybe_unused]] const PostProcessStats& postStats)
 {
     PendingAction action{};
 #if ENGINE_ENABLE_IMGUI
@@ -387,6 +390,8 @@ EngineUi::PendingAction EngineUi::drawFrame(
             drawAssetsPanel();
             drawDebugViewPanel(debugView, availableDebugFeatures);
             drawDirectLightingPanel(directSettings, directStats);
+            drawDenoiserPanel(denoiserSettings, nrdSettings, denoiserStatus);
+            drawPostProcessPanel(postSettings, postStats);
             drawCullingPanel(cullingSettings, cullingStats, asyncSettings, asyncStatus, ptlasStats);
         }
         ImGui::End();
@@ -817,6 +822,142 @@ void EngineUi::drawDirectLightingPanel([[maybe_unused]] DirectLightingSettings& 
             ImGui::Checkbox("Reuse final vis", &directSettings.reuseFinalVisibility);
         }
         ImGui::TreePop();
+    }
+#endif
+}
+
+void EngineUi::drawDenoiserPanel([[maybe_unused]] DenoiserSettings& denoiserSettings,
+                                 [[maybe_unused]] NrdSettings& nrdSettings,
+                                 [[maybe_unused]] const DenoiserStatus& denoiserStatus) const
+{
+#if ENGINE_ENABLE_IMGUI
+    if (!ImGui::CollapsingHeader("Denoiser & Upscaling", ImGuiTreeNodeFlags_DefaultOpen)) {
+        return;
+    }
+
+    constexpr std::array<DenoiserMode, 6> kModes = {
+        DenoiserMode::DlssRR,       DenoiserMode::NrdReblur, DenoiserMode::NrdRelax,
+        DenoiserMode::NrdReference, DenoiserMode::OffNoAA,   DenoiserMode::OffAccumulation,
+    };
+    const std::string activeName(denoiserModeName(denoiserSettings.mode));
+    if (ImGui::BeginCombo("Denoiser", activeName.c_str())) {
+        for (const DenoiserMode m : kModes) {
+            const bool unavailable = (m == DenoiserMode::DlssRR && !denoiserStatus.dlssAvailable);
+            ImGui::BeginDisabled(unavailable);
+            const std::string label =
+                unavailable ? std::format("{} (unavailable)", denoiserModeName(m)) : std::string(denoiserModeName(m));
+            const bool isSelected = (m == denoiserSettings.mode);
+            if (ImGui::Selectable(label.c_str(), isSelected)) {
+                denoiserSettings.mode = m;
+            }
+            if (isSelected) {
+                ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndDisabled();
+        }
+        ImGui::EndCombo();
+    }
+
+    ImGui::TextDisabled("Active: %s | Render %ux%u -> Display %ux%u | Jitter: %s (%u phases)",
+                        std::string(denoiserModeName(denoiserStatus.activeMode)).c_str(),
+                        denoiserStatus.renderExtent.width, denoiserStatus.renderExtent.height,
+                        denoiserStatus.displayExtent.width, denoiserStatus.displayExtent.height,
+                        denoiserStatus.jitterActive ? "Halton" : "off", denoiserStatus.jitterPhaseCount);
+
+    if (denoiserSettings.mode == DenoiserMode::DlssRR && denoiserStatus.dlssAvailable) {
+        constexpr std::array<DlssQuality, 5> kQualities = {
+            DlssQuality::Dlaa,        DlssQuality::Quality,          DlssQuality::Balanced,
+            DlssQuality::Performance, DlssQuality::UltraPerformance,
+        };
+        const std::string curQ(dlssQualityName(denoiserSettings.dlssQuality));
+        if (ImGui::BeginCombo("DLSS quality", curQ.c_str())) {
+            for (const DlssQuality q : kQualities) {
+                const std::string qLabel(dlssQualityName(q));
+                const bool isSelected = (q == denoiserSettings.dlssQuality);
+                if (ImGui::Selectable(qLabel.c_str(), isSelected)) {
+                    denoiserSettings.dlssQuality = q;
+                }
+                if (isSelected) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+    } else if (isNrdDenoiserMode(denoiserSettings.mode)) {
+        ImGui::Checkbox("Auto-apply NRD ReSTIR defaults", &denoiserSettings.autoApplyNrdRestirDefaults);
+        if (denoiserSettings.mode == DenoiserMode::NrdRelax) {
+            ImGui::Checkbox("RTXDI gradient confidence", &nrdSettings.enableGradientConfidence);
+        }
+        if (denoiserSettings.mode != DenoiserMode::NrdReference) {
+            ImGui::Checkbox("Anti-firefly", &nrdSettings.enableAntiFirefly);
+            int maxHist = static_cast<int>(nrdSettings.maxAccumulatedFrames);
+            if (ImGui::SliderInt("Max history frames", &maxHist, 1, 60)) {
+                nrdSettings.maxAccumulatedFrames = static_cast<uint32_t>(maxHist);
+            }
+            int fastHist = static_cast<int>(nrdSettings.maxFastAccumulatedFrames);
+            if (ImGui::SliderInt("Fast history frames", &fastHist, 1, 15)) {
+                nrdSettings.maxFastAccumulatedFrames = static_cast<uint32_t>(fastHist);
+            }
+        }
+    } else if (denoiserSettings.mode == DenoiserMode::OffAccumulation) {
+        ImGui::TextDisabled("Accumulated samples: %u (auto-resets on camera/light change)",
+                            denoiserStatus.accumulationSamples);
+    }
+
+    if (ImGui::SmallButton("Reset denoiser history")) {
+        denoiserSettings.forceResetHistory = true;
+    }
+#endif
+}
+
+void EngineUi::drawPostProcessPanel([[maybe_unused]] PostProcessSettings& postSettings,
+                                    [[maybe_unused]] const PostProcessStats& postStats) const
+{
+#if ENGINE_ENABLE_IMGUI
+    if (!ImGui::CollapsingHeader("Post-Processing (Exposure & Tonemap)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        return;
+    }
+
+    constexpr std::array<TonemapOperator, 3> kOperators = {
+        TonemapOperator::AgX,
+        TonemapOperator::Aces,
+        TonemapOperator::None,
+    };
+    const std::string activeOp(tonemapOperatorName(postSettings.tonemap));
+    if (ImGui::BeginCombo("Tonemap", activeOp.c_str())) {
+        for (const TonemapOperator op : kOperators) {
+            const std::string label(tonemapOperatorName(op));
+            const bool isSelected = (op == postSettings.tonemap);
+            if (ImGui::Selectable(label.c_str(), isSelected)) {
+                postSettings.tonemap = op;
+            }
+            if (isSelected) {
+                ImGui::SetItemDefaultFocus();
+            }
+        }
+        ImGui::EndCombo();
+    }
+    if (postSettings.tonemap == TonemapOperator::AgX) {
+        ImGui::Checkbox("AgX Punchy look", &postSettings.agxPunchy);
+    }
+
+    ImGui::Checkbox("Auto exposure", &postSettings.autoExposure);
+    if (postStats.hasGpuReadback) {
+        ImGui::TextDisabled("Exposure: %.3fx (target %.3fx) | Avg Lum: %.4f | EV100: %.2f | Active px: %u",
+                            postStats.exposure, postStats.targetExposure, postStats.avgLuminance, postStats.ev100,
+                            postStats.validPixelCount);
+    }
+
+    if (postSettings.autoExposure) {
+        ImGui::SliderFloat("EV bias (stops)", &postSettings.evBias, -6.0f, 6.0f, "%.2f");
+        ImGui::SliderFloat("Key value", &postSettings.keyValue, 0.05f, 0.50f, "%.2f");
+        ImGui::SliderFloat("Adapt speed up", &postSettings.speedUp, 0.2f, 12.0f, "%.2f");
+        ImGui::SliderFloat("Adapt speed down", &postSettings.speedDown, 0.2f, 12.0f, "%.2f");
+        if (ImGui::SmallButton("Reset eye adaptation")) {
+            postSettings.forceResetAdaptation = true;
+        }
+    } else {
+        ImGui::SliderFloat("Manual EV (stops)", &postSettings.manualEv, -8.0f, 8.0f, "%.2f");
     }
 #endif
 }

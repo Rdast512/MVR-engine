@@ -89,10 +89,28 @@ void writeDirectOutputs(
     const float3 safeDiff = all(isfinite(diffuse)) ? max(diffuse, float3(0.0, 0.0, 0.0)) : float3(0.0, 0.0, 0.0);
     const float3 safeSpec = all(isfinite(specular)) ? max(specular, float3(0.0, 0.0, 0.0)) : float3(0.0, 0.0, 0.0);
     const float3 direct = safeDiff + safeSpec;
+    const float3 emissive = (gTargets.emissiveSampled != kNoneIndex)
+                                ? tex2D(gTargets.emissiveSampled).Load(int3(int2(pix), 0)).rgb
+                                : float3(0.0, 0.0, 0.0);
+
+    // Linear HDR noisyColor (direct + emissive for lit surfaces, emissive for unlit, black for background)
+    float3 noisyHdr = float3(0.0, 0.0, 0.0);
+    if (surface.valid)
+    {
+        noisyHdr = direct + emissive;
+    }
+    else
+    {
+        const uint4 surfWord = tex2DUint4(gTargets.surfaceSampled).Load(int3(int2(pix), 0));
+        if ((unpackSurfaceFlags(surfWord.w) & kSurfaceFlagUnlit) != 0u)
+        {
+            noisyHdr = emissive;
+        }
+    }
 
     if (gRtxdi.directRadianceStorage != kNoneIndex)
     {
-        rwTex2DFloat4(gRtxdi.directRadianceStorage)[pix] = float4(direct, hitDistance);
+        rwTex2DFloat4(gRtxdi.directRadianceStorage)[pix] = float4(noisyHdr, hitDistance);
     }
 
     if (gRtxdi.outputMode == kRtxdiOutputDemodulatedNrd)
@@ -137,22 +155,7 @@ void writeDirectOutputs(
         }
         else
         {
-            const float3 emissive = (gTargets.emissiveSampled != kNoneIndex)
-                                        ? tex2D(gTargets.emissiveSampled).Load(int3(int2(pix), 0)).rgb
-                                        : float3(0.0, 0.0, 0.0);
-            if (surface.valid)
-            {
-                outColor = previewAces((direct + emissive) * gRtxdi.previewExposure);
-            }
-            else
-            {
-                // Preserve unlit emissive surfaces; empty background stays black
-                const uint4 surfWord = tex2DUint4(gTargets.surfaceSampled).Load(int3(int2(pix), 0));
-                if ((unpackSurfaceFlags(surfWord.w) & kSurfaceFlagUnlit) != 0u)
-                {
-                    outColor = emissive;
-                }
-            }
+            outColor = surface.valid ? previewAces(noisyHdr * gRtxdi.previewExposure) : noisyHdr;
         }
 
         rwTex2DFloat4(gTargets.resolvedColorStorage)[pix] = float4(outColor, 1.0);

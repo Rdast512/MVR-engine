@@ -26,9 +26,18 @@ public:
     void init(const ShaderObjects& shaderObjects);
     void recreate(vk::Extent2D renderExtent);
 
+    struct GuideView
+    {
+        vk::Image image = nullptr;
+        vk::ImageView view = nullptr;
+        vk::Format format = vk::Format::eUndefined;
+        uint32_t sampledHeapIndex = kNoneIndex;
+    };
+
     // Writes current/previous guide heap indices and extents into frameSlot's GpuTargets buffer.
     void updateTargets(uint32_t frameSlot, uint32_t frameNumber, uint32_t visBufferSampled, uint32_t depthSampled,
-                       vk::Extent2D displayExtent);
+                       vk::Extent2D displayExtent, uint32_t denoisedColorSampled = kNoneIndex,
+                       uint32_t noisyColorSampled = kNoneIndex);
 
     // Transitions visBuffer/depth -> compute read, runs 8x8 vis_resolve, transitions guide targets -> read-only.
     void recordResolve(const vk::raii::CommandBuffer& cmd, uint32_t frameNumber, vk::DeviceAddress frameRootAddress,
@@ -40,6 +49,11 @@ public:
     }
     [[nodiscard]] vk::Image resolvedColorImage() const noexcept { return *resolvedColor.image; }
     [[nodiscard]] uint32_t resolvedColorSampledHeapIndex() const noexcept { return resolvedColor.sampledHeapIndex; }
+    [[nodiscard]] GuideView normalRoughness(uint32_t frameNumber) const noexcept;
+    [[nodiscard]] GuideView diffuseAlbedo(uint32_t frameNumber) const noexcept;
+    [[nodiscard]] GuideView specAlbedo(uint32_t frameNumber) const noexcept;
+    [[nodiscard]] GuideView emissive(uint32_t frameNumber) const noexcept;
+    [[nodiscard]] GuideView motion(uint32_t frameNumber) const noexcept;
     [[nodiscard]] vk::Extent2D renderExtent() const noexcept { return extent; }
     [[nodiscard]] bool isValid() const noexcept { return extent.width > 0 && extent.height > 0; }
 
@@ -48,6 +62,8 @@ private:
     {
         vk::raii::Image image = nullptr;
         VmaAllocation memory = nullptr;
+        vk::raii::ImageView view = nullptr;
+        vk::Format format = vk::Format::eUndefined;
         uint32_t sampledHeapIndex = kNoneIndex;
         uint32_t storageHeapIndex = kNoneIndex;
     };

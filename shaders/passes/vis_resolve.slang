@@ -81,9 +81,10 @@ void visResolveMain(uint3 tid : SV_DispatchThreadID)
     const float4 wp0 = mul(ni.worldMatrix, float4(lp0, 1.0));
     const float4 wp1 = mul(ni.worldMatrix, float4(lp1, 1.0));
     const float4 wp2 = mul(ni.worldMatrix, float4(lp2, 1.0));
-    const float4 c0 = mul(camera.viewProj, wp0);
-    const float4 c1 = mul(camera.viewProj, wp1);
-    const float4 c2 = mul(camera.viewProj, wp2);
+    // barycentrics match the jittered rasterization clip positions
+    const float4 c0 = mul(camera.jitteredViewProj, wp0);
+    const float4 c1 = mul(camera.jitteredViewProj, wp1);
+    const float4 c2 = mul(camera.jitteredViewProj, wp2);
 
     const float2 pixelCenter = float2(pix) + float2(0.5, 0.5);
     const float2 invRenderSize = float2(1.0 / float(targets.renderWidth), 1.0 / float(targets.renderHeight));
@@ -255,6 +256,22 @@ void visResolveMain(uint3 tid : SV_DispatchThreadID)
     {
         const float d = saturate(viewDepth * scale);
         outColor = float3(d, d, d);
+    }
+    else if (mode == kDebugViewDlssMotionVectors)
+    {
+        outColor = debugMotionVectorColor(motionPx * invRenderSize, scale);
+    }
+    else if (mode == kDebugViewDlssDiffuseAlbedo)
+    {
+        outColor = debugApplyChannel(float4(matSample.diffuseAlbedo, matSample.ao), channel);
+    }
+    else if (mode == kDebugViewDlssSpecularAlbedo)
+    {
+        outColor = debugApplyChannel(float4(matSample.specAlbedo, matSample.metallic), channel);
+    }
+    else if (mode == kDebugViewDlssNormalsRoughness)
+    {
+        outColor = debugApplyChannel(float4(debugNormalColor(matSample.worldNormal), matSample.roughness), channel);
     }
     else
     {

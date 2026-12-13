@@ -77,7 +77,7 @@ void rasterVisMeshlet(
     }
 
     const GpuCameraData camera = loadCamera(root);
-    const float4x4 mvp = objectToClip(camera, ni.worldMatrix);
+    const float4x4 mvp = objectToClipJittered(camera, ni.worldMatrix);
 
     for (uint vi = gtid; vi < vertCount; vi += kGroupSize)
     {

@@ -51,8 +51,8 @@ void computePrimaryRay(GpuCameraData camera, uint2 pix, uint2 renderSize,
 {
     const float2 uv = (float2(pix) + float2(0.5, 0.5)) / float2(renderSize);
     const float2 ndc = uv * 2.0 - 1.0;
-    // Reverse-Z near plane is z_ndc = 1.0
-    const float4 viewNear = mul(camera.invProj, float4(ndc, 1.0, 1.0));
+    // Reverse-Z near plane is z_ndc = 1.0 (matches jittered raster depth)
+    const float4 viewNear = mul(camera.jitteredInvProj, float4(ndc, 1.0, 1.0));
     const float3 viewDir = normalize(viewNear.xyz / viewNear.w);
     const float negViewZ = max(-viewDir.z, 1e-6);
 

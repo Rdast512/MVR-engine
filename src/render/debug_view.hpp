@@ -225,19 +225,19 @@ inline constexpr std::array<DebugViewSpec, std::to_underlying(DebugView::Count)>
     // Upscaling / DLSS-RR
     {DebugView::DlssInput, "DLSS-RR input", "Noisy render-resolution color fed to DLSS-RR",
      DebugViewCategory::Upscaling, DebugViewPass::Upscaling, DebugViewFeature::Dlss,
-     DebugViewControl::Scale | DebugViewControl::Channels, 1.0f, nullptr, 0, false},
+     DebugViewControl::Scale | DebugViewControl::Channels, 1.0f, nullptr, 0, true},
     {DebugView::DlssMotionVectors, "DLSS-RR motion vectors", "Screen-space motion vectors (hue = dir, value = speed)",
      DebugViewCategory::Upscaling, DebugViewPass::Upscaling, DebugViewFeature::Dlss, DebugViewControl::Scale, 16.0f,
-     nullptr, 0, false},
+     nullptr, 0, true},
     {DebugView::DlssDiffuseAlbedo, "DLSS-RR diffuse albedo", "Diffuse albedo guide buffer",
      DebugViewCategory::Upscaling, DebugViewPass::Upscaling, DebugViewFeature::Dlss, DebugViewControl::Channels, 1.0f,
-     nullptr, 0, false},
+     nullptr, 0, true},
     {DebugView::DlssSpecularAlbedo, "DLSS-RR specular albedo", "Specular albedo guide buffer",
      DebugViewCategory::Upscaling, DebugViewPass::Upscaling, DebugViewFeature::Dlss, DebugViewControl::Channels, 1.0f,
-     nullptr, 0, false},
+     nullptr, 0, true},
     {DebugView::DlssNormalsRoughness, "DLSS-RR normals & roughness", "World normals (RGB) and roughness (A) guide",
      DebugViewCategory::Upscaling, DebugViewPass::Upscaling, DebugViewFeature::Dlss, DebugViewControl::Channels, 1.0f,
-     nullptr, 0, false},
+     nullptr, 0, true},
 }};
 
 // guarantees kDebugViews stays in 1:1 order with enum class DebugView

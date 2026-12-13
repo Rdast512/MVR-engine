@@ -45,6 +45,8 @@ void GBuffer::destroyGuideImage(GuideImage& target) noexcept
         descriptorManager.freeImageDescriptor(target.storageHeapIndex);
         target.storageHeapIndex = kNoneIndex;
     }
+    target.view = nullptr;
+    target.format = vk::Format::eUndefined;
     destroyVmaImage(allocator.allocator, target.image, target.memory);
 }
 
@@ -81,6 +83,8 @@ void GBuffer::createGuideImage(GuideImage& target, vk::Format format, std::strin
                              .baseArrayLayer = 0,
                              .layerCount = 1},
     };
+    target.view = vk::raii::ImageView(device.vkdevice, viewInfo);
+    target.format = format;
     target.sampledHeapIndex = descriptorManager.writeImageDescriptor(viewInfo, vk::DescriptorType::eSampledImage,
                                                                      vk::ImageLayout::eShaderReadOnlyOptimal);
     target.storageHeapIndex =
@@ -132,7 +136,7 @@ void GBuffer::recreate(vk::Extent2D renderExtent)
 }
 
 void GBuffer::updateTargets(uint32_t frameSlot, uint32_t frameNumber, uint32_t visBufferSampled, uint32_t depthSampled,
-                            vk::Extent2D displayExtent)
+                            vk::Extent2D displayExtent, uint32_t denoisedColorSampled, uint32_t noisyColorSampled)
 {
     const uint32_t currIdx = frameNumber & 1u;
     const uint32_t prevIdx = currIdx ^ 1u;
@@ -171,9 +175,43 @@ void GBuffer::updateTargets(uint32_t frameSlot, uint32_t frameNumber, uint32_t v
         .displayWidth = displayExtent.width,
         .displayHeight = displayExtent.height,
         .mipLodBias = std::log2(ratio),
+        .denoisedColorSampled = denoisedColorSampled,
+        .noisyColorSampled = noisyColorSampled,
         .pad0 = 0,
+        .pad1 = 0,
+        .pad2 = 0,
     };
     std::memcpy(targetsBuffers[frameSlot].mapped, &targets, sizeof(GpuTargets));
+}
+
+GBuffer::GuideView GBuffer::normalRoughness(uint32_t frameNumber) const noexcept
+{
+    const GuideImage& g = sets[frameNumber & 1u].normalRoughness;
+    return {.image = *g.image, .view = *g.view, .format = g.format, .sampledHeapIndex = g.sampledHeapIndex};
+}
+
+GBuffer::GuideView GBuffer::diffuseAlbedo(uint32_t frameNumber) const noexcept
+{
+    const GuideImage& g = sets[frameNumber & 1u].diffuseAlbedo;
+    return {.image = *g.image, .view = *g.view, .format = g.format, .sampledHeapIndex = g.sampledHeapIndex};
+}
+
+GBuffer::GuideView GBuffer::specAlbedo(uint32_t frameNumber) const noexcept
+{
+    const GuideImage& g = sets[frameNumber & 1u].specAlbedo;
+    return {.image = *g.image, .view = *g.view, .format = g.format, .sampledHeapIndex = g.sampledHeapIndex};
+}
+
+GBuffer::GuideView GBuffer::emissive(uint32_t frameNumber) const noexcept
+{
+    const GuideImage& g = sets[frameNumber & 1u].emissive;
+    return {.image = *g.image, .view = *g.view, .format = g.format, .sampledHeapIndex = g.sampledHeapIndex};
+}
+
+GBuffer::GuideView GBuffer::motion(uint32_t frameNumber) const noexcept
+{
+    const GuideImage& g = sets[frameNumber & 1u].motion;
+    return {.image = *g.image, .view = *g.view, .format = g.format, .sampledHeapIndex = g.sampledHeapIndex};
 }
 
 void GBuffer::recordResolve(const vk::raii::CommandBuffer& cmd, uint32_t frameNumber,

@@ -291,7 +291,6 @@ engine_add_slang_pass(passes/cull_clusters.slang ENTRIES cullClustersPhase2Main)
 engine_add_slang_pass(passes/cull_build_draws.slang ENTRIES buildPhase1DrawsMain buildPhase2DrawsMain)
 engine_add_slang_pass(passes/vis_raster.slang ENTRIES visMeshIndirectMain visMeshDgcMain visFragMain)
 engine_add_slang_pass(passes/vis_resolve.slang ENTRIES visResolveMain)
-engine_add_slang_pass(passes/vis_composite.slang ENTRIES visCompositeVertMain visCompositeFragMain)
 engine_add_slang_pass(passes/hiz_build.slang ENTRIES hizFirstMain hizFirstMsaaMain hizNextMain)
 engine_add_slang_pass(passes/hiz_debug.slang ENTRIES hizDebugVertMain hizDebugFragMain)
 engine_add_slang_pass(passes/rt_debug.slang ENTRIES rtDebugMain)
@@ -301,6 +300,23 @@ engine_add_slang_pass(
     ENTRIES rtxdiStreamingRisMain rtxdiInitialSampleMain rtxdiTemporalMain rtxdiSpatialMain rtxdiShadeMain rtxdiReferenceMain
     FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/rtxdi/Include" -warnings-disable 30081
 )
+engine_add_slang_pass(passes/accumulate.slang ENTRIES accumulateMain)
+engine_add_slang_pass(
+    passes/nrd_pack.slang
+    ENTRIES nrdPackMain
+    FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/nrd/Shaders" -warnings-disable 30081
+)
+engine_add_slang_pass(
+    passes/nrd_remodulate.slang
+    ENTRIES nrdRemodulateMain
+    FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/nrd/Shaders" -warnings-disable 30081
+)
+engine_add_slang_pass(
+    passes/rtxdi_confidence.slang
+    ENTRIES rtxdiGradientsMain rtxdiGradientsFilterMain rtxdiConfidenceMain
+)
+engine_add_slang_pass(passes/auto_exposure.slang ENTRIES exposureHistogramMain exposureAdaptMain)
+engine_add_slang_pass(passes/composite.slang ENTRIES compositeVertMain compositeFragMain)
 if (ENGINE_BUILD_CHECKS)
   engine_add_slang_pass(passes/brdf_check.slang ENTRIES brdfCheckMain)
 endif ()

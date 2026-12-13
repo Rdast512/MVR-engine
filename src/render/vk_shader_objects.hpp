@@ -47,7 +47,6 @@ public:
 
     MeshShaderPair visIndirectShaders;
     MeshShaderPair visDgcShaders;
-    FullscreenShaderPair visCompositeShaders;
 
 private:
     struct MeshShaderSource

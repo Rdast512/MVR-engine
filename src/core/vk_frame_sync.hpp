@@ -51,6 +51,10 @@ public:
     std::vector<vk::raii::CommandBuffer> commandBuffers;
     // graphics Post-RT (waits on rtTimelineSemaphore + presentCompleteSemaphore when async compute is on)
     std::vector<vk::raii::CommandBuffer> postRtCommandBuffers;
+    // isolated primary command buffer for NGX DLSS-RR driver-heap evaluation (M3 §4)
+    std::vector<vk::raii::CommandBuffer> dlssCommandBuffers;
+    // graphics post-DLSS composite + ImGui + present transition (rebinds engine descriptor heaps immediately)
+    std::vector<vk::raii::CommandBuffer> compositeCommandBuffers;
     std::vector<vk::raii::CommandBuffer> transferCommandBuffer;
     std::vector<vk::raii::CommandBuffer> computeCommandBuffers;
 

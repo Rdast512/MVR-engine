@@ -157,6 +157,15 @@ if(WIN32)
         endif()
     endforeach()
     # engine_* DLLs already land in CMAKE_RUNTIME_OUTPUT_DIRECTORY (== binary dir)
+    foreach(_dlssDll ${ENGINE_DLSS_RUNTIME_DLLS})
+        if(EXISTS "${_dlssDll}")
+            add_custom_command(TARGET engine POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${_dlssDll}"
+                    $<TARGET_FILE_DIR:engine>
+                COMMENT "Copying DLSS runtime DLL ${_dlssDll}...")
+        endif()
+    endforeach()
 else()
     # On Linux copy third-party shared libs next to the executable
     set(SHARED_LIBS_TO_COPY

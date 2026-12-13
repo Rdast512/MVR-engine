@@ -2,8 +2,10 @@ set(CHECKS_SOURCES
     check_harness.cpp
     check_readback.cpp
     check_suite_brdf.cpp
+    check_suite_denoiser.cpp
     check_suite_direct.cpp
     check_suite_pbr.cpp
+    check_suite_post.cpp
     check_suite_ptlas.cpp
     check_suite_rt_parity.cpp
 )

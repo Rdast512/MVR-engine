@@ -245,6 +245,13 @@ void Device::createInstance()
                           vk::KHRGetDisplayProperties2ExtensionName,
                           vk::KHRGetSurfaceCapabilities2ExtensionName,
                       });
+    // NGX/DLSS checks for these promoted 1.1 instance extensions explicitly
+    for (const char* optExt :
+         {vk::KHRGetPhysicalDeviceProperties2ExtensionName, vk::KHRExternalMemoryCapabilitiesExtensionName}) {
+        if (isExtensionSupported(extensionProperties, optExt)) {
+            extensions.push_back(optExt);
+        }
+    }
     std::string enabledNames;
     for (const char* extension : extensions) {
         enabledNames += std::format("{}{}", enabledNames.empty() ? "" : ", ", extension);
@@ -377,11 +384,16 @@ void Device::queryCapabilities()
         isExtensionSupported(availableExtensions, vk::NVComputeOccupancyPriorityExtensionName);
     capabilities.hasCooperativeVector = isExtensionSupported(availableExtensions, vk::NVCooperativeVectorExtensionName);
     capabilities.hasBinaryImport = isExtensionSupported(availableExtensions, vk::NVXBinaryImportExtensionName);
+    capabilities.hasImageViewHandle = isExtensionSupported(availableExtensions, vk::NVXImageViewHandleExtensionName);
+    capabilities.hasPushDescriptor = isExtensionSupported(availableExtensions, vk::KHRPushDescriptorExtensionName);
+    capabilities.hasComputeShaderDerivatives =
+        isExtensionSupported(availableExtensions, vk::KHRComputeShaderDerivativesExtensionName);
     capabilities.hasMaintenance11 = isExtensionSupported(availableExtensions, vk::KHRMaintenance11ExtensionName);
     logInfo(std::format("Driver-gated extensions: computeOccupancyPriority={} cooperativeVector={} binaryImport={} "
-                        "maintenance11={}",
+                        "imageViewHandle={} pushDescriptor={} computeShaderDerivatives={} maintenance11={}",
                         capabilities.hasComputeOccupancyPriority, capabilities.hasCooperativeVector,
-                        capabilities.hasBinaryImport, capabilities.hasMaintenance11),
+                        capabilities.hasBinaryImport, capabilities.hasImageViewHandle, capabilities.hasPushDescriptor,
+                        capabilities.hasComputeShaderDerivatives, capabilities.hasMaintenance11),
             "Device");
 
     const vk::PhysicalDeviceMemoryProperties memProps = physicalDevice.getMemoryProperties2().memoryProperties;
@@ -573,6 +585,7 @@ void Device::createLogicalDevice()
         vk::PhysicalDeviceShaderUntypedPointersFeaturesKHR, vk::PhysicalDeviceRobustness2FeaturesKHR,
         vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR, vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR,
         vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR, vk::PhysicalDeviceDepthClampZeroOneFeaturesKHR,
+        vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR,
         // NV
         vk::PhysicalDeviceClusterAccelerationStructureFeaturesNV,
         vk::PhysicalDevicePartitionedAccelerationStructureFeaturesNV,
@@ -645,6 +658,8 @@ void Device::createLogicalDevice()
                 .maintenance5 = true,
                 .maintenance6 = true,
                 .hostImageCopy = true,
+                // promoted to 1.4: required alongside VK_KHR_push_descriptor for NGX DLSS-RR
+                .pushDescriptor = true,
             },
             // vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT
             {.extendedDynamicState = true},
@@ -729,6 +744,8 @@ void Device::createLogicalDevice()
             {.shaderSubgroupUniformControlFlow = true},
             // vk::PhysicalDeviceDepthClampZeroOneFeaturesKHR
             {.depthClampZeroOne = true},
+            // vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR (NRD ReLAX ComputeDerivativeGroupQuadsKHR)
+            {.computeDerivativeGroupQuads = true},
             // vk::PhysicalDeviceClusterAccelerationStructureFeaturesNV
             {.clusterAccelerationStructure = true},
             // vk::PhysicalDevicePartitionedAccelerationStructureFeaturesNV
@@ -757,6 +774,19 @@ void Device::createLogicalDevice()
     }
     if (capabilities.hasBinaryImport) {
         enabledExtensions.push_back(vk::NVXBinaryImportExtensionName);
+    }
+    if (capabilities.hasImageViewHandle) {
+        enabledExtensions.push_back(vk::NVXImageViewHandleExtensionName);
+    }
+    if (capabilities.hasPushDescriptor) {
+        enabledExtensions.push_back(vk::KHRPushDescriptorExtensionName);
+    } else {
+        featureChain.get<vk::PhysicalDeviceVulkan14Features>().pushDescriptor = vk::False;
+    }
+    if (capabilities.hasComputeShaderDerivatives) {
+        enabledExtensions.push_back(vk::KHRComputeShaderDerivativesExtensionName);
+    } else {
+        featureChain.unlink<vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>();
     }
 
     // one create info per distinct family; duplicates are a validation error.

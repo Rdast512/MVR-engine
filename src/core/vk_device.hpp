@@ -42,6 +42,9 @@ struct HardwareCapabilities
     bool hasComputeOccupancyPriority = false;
     bool hasCooperativeVector = false;
     bool hasBinaryImport = false;
+    bool hasImageViewHandle = false;
+    bool hasPushDescriptor = false;
+    bool hasComputeShaderDerivatives = false;
     bool hasMaintenance11 = false;
 };
 

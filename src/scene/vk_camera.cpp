@@ -6,14 +6,45 @@
 
 #include <glm/gtc/constants.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <format>
+
+namespace
+{
+    [[nodiscard]] float haltonSequence(uint32_t index, uint32_t base) noexcept
+    {
+        float result = 0.0f;
+        float invBase = 1.0f / static_cast<float>(base);
+        float factor = invBase;
+        uint32_t i = index;
+        while (i > 0u) {
+            result += factor * static_cast<float>(i % base);
+            i /= base;
+            factor *= invBase;
+        }
+        return result;
+    }
+
+    [[nodiscard]] bool matricesDiffer(const glm::mat4& a, const glm::mat4& b, float eps = 1e-6f) noexcept
+    {
+        for (int c = 0; c < 4; ++c) {
+            for (int r = 0; r < 4; ++r) {
+                if (std::abs(a[c][r] - b[c][r]) > eps) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+} // namespace
 
 Camera::Camera(SwapChain& swapChain) : swapChain(swapChain)
 {
     // default until focusOn() is called
     cameraData.cameraPos = glm::vec3(2.0f, 2.0f, 6.0f);
-    updateProjection();
+    updateProjection(swapChain.swapChainExtent, swapChain.swapChainExtent);
 }
 
 void Camera::focusOn(const glm::vec3& target, float distance)
@@ -40,9 +71,14 @@ void Camera::lookAt(const glm::vec3& position, const glm::vec3& target)
     //   forward.z = cos(pitch)*cos(yaw)
     pitch = glm::clamp(glm::asin(glm::clamp(-dir.y, -1.0f, 1.0f)), -kPitchLimit, kPitchLimit);
     yaw = glm::atan(dir.x, dir.z);
+    pendingCut = true;
 }
 
-void Camera::teleportTo(const glm::vec3& position) { cameraData.cameraPos = position; }
+void Camera::teleportTo(const glm::vec3& position)
+{
+    cameraData.cameraPos = position;
+    pendingCut = true;
+}
 
 Camera::~Camera()
 {
@@ -111,10 +147,29 @@ void Camera::updateVectors()
     right = glm::normalize(glm::cross(forward, worldUp));
 }
 
-void Camera::updateProjection()
+uint32_t Camera::computeJitterPhaseCount(vk::Extent2D renderExtent, vk::Extent2D displayExtent) noexcept
 {
-    const float aspect =
-        static_cast<float>(swapChain.swapChainExtent.width) / static_cast<float>(swapChain.swapChainExtent.height);
+    if (renderExtent.width == 0u || renderExtent.height == 0u || displayExtent.width == 0u ||
+        displayExtent.height == 0u) {
+        return 8u;
+    }
+    const float sx = static_cast<float>(displayExtent.width) / static_cast<float>(renderExtent.width);
+    const float sy = static_cast<float>(displayExtent.height) / static_cast<float>(renderExtent.height);
+    return std::max(8u, static_cast<uint32_t>(std::lround(8.0f * sx * sy)));
+}
+
+glm::vec2 Camera::computeHaltonJitter(uint32_t frameIndex, uint32_t phaseCount) noexcept
+{
+    const uint32_t safePhase = std::max(phaseCount, 1u);
+    const uint32_t sampleIdx = (frameIndex % safePhase) + 1u;
+    return glm::vec2(haltonSequence(sampleIdx, 2u) - 0.5f, haltonSequence(sampleIdx, 3u) - 0.5f);
+}
+
+void Camera::updateProjection(vk::Extent2D renderExtent, vk::Extent2D displayExtent)
+{
+    const float displayW = static_cast<float>(std::max(displayExtent.width, 1u));
+    const float displayH = static_cast<float>(std::max(displayExtent.height, 1u));
+    const float aspect = displayW / displayH;
 
     // reverse-Z RH [0, 1] finite far plane (near -> 1.0, far -> 0.0) with Vulkan Y-flip
     const float focal = 1.0f / glm::tan(fov * 0.5f);
@@ -129,50 +184,102 @@ void Camera::updateProjection()
     cameraData.proj = proj;
     cameraData.nearZ = nearPlane;
     cameraData.farZ = farPlane;
-    cameraData.renderTargetSize = glm::vec2(swapChain.swapChainExtent.width, swapChain.swapChainExtent.height);
+    cameraData.renderTargetSize = glm::vec2(static_cast<float>(std::max(renderExtent.width, 1u)),
+                                            static_cast<float>(std::max(renderExtent.height, 1u)));
     cameraData.invRenderTargetSize = 1.0f / cameraData.renderTargetSize;
 
+    lastRenderExtent = renderExtent;
+    lastDisplayExtent = displayExtent;
     projDirty = false;
 }
 
-void Camera::updateCameraData(uint8_t currentImage)
+void Camera::updateCameraData(uint8_t currentImage, vk::Extent2D renderExtent, vk::Extent2D displayExtent,
+                              bool enableJitter, uint32_t jitterFrameIndex)
 {
     ZoneScopedN("Camera::updateCameraData");
 
-    updateVectors();
-
-    if (projDirty) {
-        updateProjection();
+    if (displayExtent.width == 0u || displayExtent.height == 0u) {
+        displayExtent = swapChain.swapChainExtent;
+    }
+    if (renderExtent.width == 0u || renderExtent.height == 0u) {
+        renderExtent = displayExtent;
     }
 
+    updateVectors();
+
+    const bool extentChanged = (renderExtent != lastRenderExtent) || (displayExtent != lastDisplayExtent);
+    if (projDirty || extentChanged) {
+        updateProjection(renderExtent, displayExtent);
+    }
+
+    // strictly unjittered primary matrices for culling, Hi-Z, motion vectors, and DLSS/NRD
     cameraData.view = glm::lookAt(cameraData.cameraPos, cameraData.cameraPos + forward, worldUp);
     cameraData.viewProj = cameraData.proj * cameraData.view;
-
-    // inverses for screen-to-world reconstruction
     cameraData.invView = glm::inverse(cameraData.view);
     cameraData.invProj = glm::inverse(cameraData.proj);
     cameraData.invViewProj = glm::inverse(cameraData.viewProj);
 
+    // subpixel Halton(2, 3) jitter for raster + primary barycentrics + RT primary-hit reconstruction
+    currentJitterPhaseCount = computeJitterPhaseCount(renderExtent, displayExtent);
+    const glm::vec2 jitter =
+        enableJitter ? computeHaltonJitter(jitterFrameIndex, currentJitterPhaseCount) : glm::vec2(0.0f, 0.0f);
+    glm::mat4 jitteredProj = cameraData.proj;
+    // in RH proj (clip.w = -view.z), +2*j/size on col 2 shifts projected pixel by -j so pixel center samples +j
+    jitteredProj[2][0] += 2.0f * jitter.x / cameraData.renderTargetSize.x;
+    jitteredProj[2][1] += 2.0f * jitter.y / cameraData.renderTargetSize.y;
+
+    cameraData.jitterOffset = jitter;
+    cameraData.jitteredProj = jitteredProj;
+    cameraData.jitteredViewProj = jitteredProj * cameraData.view;
+    cameraData.jitteredInvProj = glm::inverse(jitteredProj);
+
     if (!hasPrevFrame) {
+        prevView = cameraData.view;
+        prevProj = cameraData.proj;
         prevViewProj = cameraData.viewProj;
         prevInvView = cameraData.invView;
         prevInvProj = cameraData.invProj;
+        prevJitteredInvProj = cameraData.jitteredInvProj;
         prevCameraPos = cameraData.cameraPos;
+        prevJitterOffset = jitter;
         prevNearZ = cameraData.nearZ;
+        prevForward = forward;
+        prevFov = fov;
         hasPrevFrame = true;
+        cameraMovedThisFrame = true;
+        cameraCutThisFrame = true;
+    } else {
+        cameraMovedThisFrame =
+            extentChanged || matricesDiffer(cameraData.view, prevView) || matricesDiffer(cameraData.proj, prevProj);
+        const float jumpDist = glm::length(cameraData.cameraPos - prevCameraPos);
+        const float dirDot = glm::dot(forward, prevForward);
+        cameraCutThisFrame =
+            pendingCut || extentChanged || (jumpDist > 5.0f) || (dirDot < 0.5f) || (std::abs(fov - prevFov) > 1e-3f);
     }
+    pendingCut = false;
 
+    framePrevView = prevView;
+    framePrevProj = prevProj;
     cameraData.prevViewProj = prevViewProj;
     cameraData.prevInvView = prevInvView;
     cameraData.prevInvProj = prevInvProj;
+    cameraData.prevJitteredInvProj = prevJitteredInvProj;
     cameraData.prevCameraPos = prevCameraPos;
+    cameraData.prevJitterOffset = prevJitterOffset;
     cameraData.prevNearZ = prevNearZ;
+    cameraData.padJitter = glm::vec2(0.0f, 0.0f);
 
     std::memcpy(cameraBuffersMapped[currentImage], &cameraData, sizeof(cameraData));
 
+    prevView = cameraData.view;
+    prevProj = cameraData.proj;
     prevViewProj = cameraData.viewProj;
     prevInvView = cameraData.invView;
     prevInvProj = cameraData.invProj;
+    prevJitteredInvProj = cameraData.jitteredInvProj;
     prevCameraPos = cameraData.cameraPos;
+    prevJitterOffset = jitter;
     prevNearZ = cameraData.nearZ;
+    prevForward = forward;
+    prevFov = fov;
 }

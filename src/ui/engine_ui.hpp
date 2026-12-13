@@ -60,7 +60,9 @@ public:
                                           const CullingStats& cullingStats, AsyncComputeSettings& asyncSettings,
                                           const AsyncComputeStatus& asyncStatus, const PtlasStats& ptlasStats,
                                           DirectLightingSettings& directSettings,
-                                          const DirectLightingStats& directStats);
+                                          const DirectLightingStats& directStats, DenoiserSettings& denoiserSettings,
+                                          NrdSettings& nrdSettings, const DenoiserStatus& denoiserStatus,
+                                          PostProcessSettings& postSettings, const PostProcessStats& postStats);
     void setLoadStatus(std::string message, bool isError);
     void scanFolder();
 
@@ -76,6 +78,9 @@ private:
                           AsyncComputeSettings& asyncSettings, const AsyncComputeStatus& asyncStatus,
                           const PtlasStats& ptlasStats) const;
     void drawDirectLightingPanel(DirectLightingSettings& directSettings, const DirectLightingStats& directStats) const;
+    void drawDenoiserPanel(DenoiserSettings& denoiserSettings, NrdSettings& nrdSettings,
+                           const DenoiserStatus& denoiserStatus) const;
+    void drawPostProcessPanel(PostProcessSettings& postSettings, const PostProcessStats& postStats) const;
 
     bool enabled = (ENGINE_ENABLE_IMGUI != 0);
     bool uiOpen = false;

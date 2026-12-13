@@ -36,6 +36,13 @@ struct GpuCameraData
     float frameDeltaTime;
 
     float4 cameraParams;
+
+    float4x4 jitteredProj;
+    float4x4 jitteredViewProj;
+    float4x4 jitteredInvProj;
+    float4x4 prevJitteredInvProj;
+    float2 prevJitterOffset;
+    float2 padJitter;
 };
 
 struct GpuObjectUB
@@ -499,7 +506,24 @@ struct GpuTargets
     uint displayWidth;
     uint displayHeight;
     float mipLodBias;
+    uint denoisedColorSampled;
+    uint noisyColorSampled;
     uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+// GPU auto-exposure state written by auto_exposure.slang (32 B, matches GpuExposure in src/core/types.hpp)
+struct GpuExposure
+{
+    float exposure;
+    float avgLuminance;
+    float targetExposure;
+    float adaptedLogLum;
+    uint validPixelCount;
+    uint pad0;
+    uint pad1;
+    uint pad2;
 };
 
 // per-frame root, matches GpuFrameRoot in src/core/types.hpp (144 B)
@@ -517,14 +541,13 @@ struct GpuFrameRoot
     uint64_t targets;         // GpuTargets (guide/composite heap indices + extents)
     uint64_t visibleMeshlets; // GpuVisibleMeshlet[] written by GPU culling
     uint64_t rayInstances;    // GpuRayInstance[rayInstanceCount] written alongside PTLAS ops
+    uint64_t exposureBuffer;  // GpuExposure in DeviceOnly memory
     uint lightCount;
     uint instanceCount;
     uint primitiveCount;
     uint nodeInstanceCount;
     uint rayInstanceCount;
     uint frameIndex;
-    uint pad0;
-    uint pad1;
     GpuDebugView debugView;
 };
 

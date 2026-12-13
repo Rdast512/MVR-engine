@@ -172,6 +172,7 @@ void RtxdiDirectLighting::destroyTargetImage(TargetImage& target) noexcept
         descriptorManager.freeImageDescriptor(target.storageHeapIndex);
         target.storageHeapIndex = kNoneIndex;
     }
+    target.view = nullptr;
     destroyVmaImage(allocator.allocator, target.image, target.memory);
 }
 
@@ -193,6 +194,7 @@ void RtxdiDirectLighting::createTargetImage(TargetImage& target, vk::Format form
                              .baseArrayLayer = 0,
                              .layerCount = 1},
     };
+    target.view = vk::raii::ImageView(device.vkdevice, viewInfo);
     target.sampledHeapIndex = descriptorManager.writeImageDescriptor(viewInfo, vk::DescriptorType::eSampledImage,
                                                                      vk::ImageLayout::eShaderReadOnlyOptimal);
     target.storageHeapIndex =
@@ -208,7 +210,11 @@ void RtxdiDirectLighting::destroyNrdTargets() noexcept
 void RtxdiDirectLighting::destroyConfidenceTargets() noexcept
 {
     destroyTargetImage(temporalSamplePos);
-    destroyTargetImage(luminance);
+    destroyTargetImage(luminance[0]);
+    destroyTargetImage(luminance[1]);
+    luminanceInitialized = {false, false};
+    confidenceWrittenThisFrame = false;
+    confidenceHistoryValidThisFrame = false;
 }
 
 void RtxdiDirectLighting::destroyAllImages() noexcept
@@ -320,13 +326,24 @@ void RtxdiDirectLighting::ensureNrdTargets()
     createTargetImage(specularHitDist, vk::Format::eR16G16B16A16Sfloat, "NrdSpecularHitDist");
 }
 
+void RtxdiDirectLighting::applyNrdRecommendedRestirDefaults() noexcept
+{
+    settings.biasCorrection = DirectBiasCorrection::Pairwise;
+    settings.enableVisibilityShortcut = false;
+    settings.reuseFinalVisibility = false;
+    settings.enableMaterialSimilarity = true;
+    settings.discountNaiveSamples = true;
+}
+
 void RtxdiDirectLighting::ensureConfidenceTargets()
 {
     if (!isValid() || temporalSamplePos.image != nullptr) {
         return;
     }
     createTargetImage(temporalSamplePos, vk::Format::eR16G16Sint, "RtxdiTemporalSamplePos");
-    createTargetImage(luminance, vk::Format::eR16G16Sfloat, "RtxdiLuminance");
+    createTargetImage(luminance[0], vk::Format::eR16G16Sfloat, "RtxdiLuminance_0");
+    createTargetImage(luminance[1], vk::Format::eR16G16Sfloat, "RtxdiLuminance_1");
+    luminanceInitialized = {false, false};
 }
 
 void RtxdiDirectLighting::ensureWorldLightCapacity(uint32_t requiredLights)
@@ -445,6 +462,8 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
     if (settings.mode == DirectLightingMode::Off || renderExtent.width == 0 || renderExtent.height == 0) {
         activeThisFrame = false;
         historyValid = false;
+        confidenceWrittenThisFrame = false;
+        confidenceHistoryValidThisFrame = false;
         prevMode = DirectLightingMode::Off;
         lastStats = DirectLightingStats{
             .activeMode = DirectLightingMode::Off,
@@ -534,6 +553,7 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
         boilParams.boilingFilterStrength = std::clamp(settings.boilingFilterStrength, 0.01f, 1.0f);
         rtxdiContext->SetBoilingFilterParameters(boilParams);
 
+        const bool hasTemporal = usesTemporalResampling(settings.mode);
         RTXDI_DISpatialResamplingParameters spatParams = rtxdiContext->GetSpatialResamplingParameters();
         spatParams.numSamples = std::clamp(settings.spatialSamples, 1u, 16u);
         spatParams.numDisocclusionBoostSamples = std::clamp(settings.disocclusionBoostSamples, 0u, 16u);
@@ -541,9 +561,10 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
         spatParams.biasCorrectionMode = static_cast<ReSTIRDI_SpatialBiasCorrectionMode>(settings.biasCorrection);
         spatParams.depthThreshold = settings.depthThreshold;
         spatParams.normalThreshold = settings.normalThreshold;
-        spatParams.targetHistoryLength = 4u;
+        // Disocclusion boost and naive-sample discounting assume temporal history (M > 2); disable in spatial-only mode
+        spatParams.targetHistoryLength = hasTemporal ? 4u : 0u;
         spatParams.enableMaterialSimilarityTest = settings.enableMaterialSimilarity ? 1u : 0u;
-        spatParams.discountNaiveSamples = settings.discountNaiveSamples ? 1u : 0u;
+        spatParams.discountNaiveSamples = (hasTemporal && settings.discountNaiveSamples) ? 1u : 0u;
         spatParams.neighborOffsetSamplingMode = ReSTIRDI_SpatialSamplingMode::StratifiedLowDiscrepancy;
         rtxdiContext->SetSpatialResamplingParameters(spatParams);
 
@@ -617,10 +638,17 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
     gpu.specularHitDistStorage = specularHitDist.storageHeapIndex;
     gpu.rayCountStorage = rayCount.storageHeapIndex;
     gpu.temporalSamplePosStorage = temporalSamplePos.storageHeapIndex;
-    gpu.luminanceStorage = luminance.storageHeapIndex;
+    gpu.luminanceStorage = luminance[currIdx].storageHeapIndex;
 
     gpu.outputMode =
         (settings.outputMode == DirectOutputMode::DemodulatedNrd) ? kRtxdiOutputDemodulatedNrd : kRtxdiOutputCombined;
+
+    // Confidence gradients require temporalSamplePos written by rtxdiTemporalMain
+    confidenceWrittenThisFrame = (settings.outputMode == DirectOutputMode::DemodulatedNrd) &&
+        settings.enableConfidenceOutputs && usesTemporalResampling(settings.mode) &&
+        (temporalSamplePos.storageHeapIndex != kNoneIndex) && (luminance[currIdx].storageHeapIndex != kNoneIndex);
+    // Snapshot prior-frame validity before recordDirectLighting flips historyValid = true for the next frame
+    confidenceHistoryValidThisFrame = confidenceWrittenThisFrame && historyValid && luminanceInitialized[prevIdx];
 
     uint32_t flags = 0u;
     if (historyValid) {
@@ -629,8 +657,7 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
     if (writeResolvedColorThisFrame) {
         flags |= kRtxdiFlagWriteResolvedColor;
     }
-    if (settings.outputMode == DirectOutputMode::DemodulatedNrd && settings.enableConfidenceOutputs &&
-        temporalSamplePos.storageHeapIndex != kNoneIndex && luminance.storageHeapIndex != kNoneIndex) {
+    if (confidenceWrittenThisFrame) {
         flags |= kRtxdiFlagWriteConfidence;
     }
     if (writeRayCountThisFrame) {
@@ -707,7 +734,7 @@ void RtxdiDirectLighting::recordLightWorld(const vk::raii::CommandBuffer& cmd, u
 }
 
 void RtxdiDirectLighting::recordDirectLighting(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot,
-                                               uint32_t /*frameNumber*/, vk::DeviceAddress frameRootAddress,
+                                               uint32_t frameNumber, vk::DeviceAddress frameRootAddress,
                                                vk::Image resolvedColorImage, [[maybe_unused]] VkTracyContext* tracyCtx)
 {
     if (!activeThisFrame || !isValid()) {
@@ -722,6 +749,7 @@ void RtxdiDirectLighting::recordDirectLighting(const vk::raii::CommandBuffer& cm
 #endif
 
     const vk::ImageSubresourceRange colorRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+    const uint32_t currIdx = frameNumber & 1u;
 
     // Collect every storage image touched this frame for one batched pre/post barrier
     std::array<vk::Image, 7> writeImages{};
@@ -736,9 +764,9 @@ void RtxdiDirectLighting::recordDirectLighting(const vk::raii::CommandBuffer& cm
     if (settings.outputMode == DirectOutputMode::DemodulatedNrd && diffuseHitDist.image != nullptr) {
         writeImages[writeCount++] = *diffuseHitDist.image;
         writeImages[writeCount++] = *specularHitDist.image;
-        if (settings.enableConfidenceOutputs && temporalSamplePos.image != nullptr && luminance.image != nullptr) {
+        if (confidenceWrittenThisFrame && temporalSamplePos.image != nullptr && luminance[currIdx].image != nullptr) {
             writeImages[writeCount++] = *temporalSamplePos.image;
-            writeImages[writeCount++] = *luminance.image;
+            writeImages[writeCount++] = *luminance[currIdx].image;
         }
     }
 
@@ -851,6 +879,9 @@ void RtxdiDirectLighting::recordDirectLighting(const vk::raii::CommandBuffer& cm
         .pImageMemoryBarriers = postBarriers.data(),
     });
 
+    if (confidenceWrittenThisFrame) {
+        luminanceInitialized[currIdx] = true;
+    }
     prevTotalLightCount = currTotalLightCount;
     historyValid = true;
 }

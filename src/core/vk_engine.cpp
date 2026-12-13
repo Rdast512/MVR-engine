@@ -312,11 +312,12 @@ int Engine::run()
 
         // skip ImGui overlay during automated checks so HUD pixels never contaminate readback captures
         if (ui->isEnabled() && !checkActive) {
-            const EngineUi::PendingAction action =
-                ui->drawFrame({.fps = fps, .frameMs = frameMs}, renderer->debugView, renderer->availableDebugFeatures(),
-                              renderer->cullingSettings(), renderer->cullingStats(), renderer->asyncComputeSettings(),
-                              renderer->asyncComputeStatus(), renderer->ptlasStats(),
-                              renderer->directLightingSettings(), renderer->directLightingStats());
+            const EngineUi::PendingAction action = ui->drawFrame(
+                {.fps = fps, .frameMs = frameMs}, renderer->debugView, renderer->availableDebugFeatures(),
+                renderer->cullingSettings(), renderer->cullingStats(), renderer->asyncComputeSettings(),
+                renderer->asyncComputeStatus(), renderer->ptlasStats(), renderer->directLightingSettings(),
+                renderer->directLightingStats(), renderer->denoiserSettings(), renderer->nrdSettings(),
+                renderer->denoiserStatus(), renderer->postProcessSettings(), renderer->postProcessStats());
             if (action.unload) {
                 unloadModel(*action.unload);
             }

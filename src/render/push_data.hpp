@@ -52,14 +52,6 @@ static_assert(offsetof(GpuDrawPhaseBuffer, indirectCommands) == 16);
 static_assert(offsetof(GpuDrawPhaseBuffer, dgcSequences) == 784);
 static_assert(sizeof(GpuDrawPhaseBuffer) == 3856);
 
-// Matches VisCompositePushData in shaders/passes/vis_composite.slang (8 bytes).
-struct VisCompositePushData
-{
-    vk::DeviceAddress frameRoot = 0;
-};
-static_assert(std::is_trivially_copyable_v<VisCompositePushData>);
-static_assert(sizeof(VisCompositePushData) == 8);
-
 // Matches RtDebugPushData in shaders/passes/rt_debug.slang (8 bytes).
 struct RtDebugPushData
 {

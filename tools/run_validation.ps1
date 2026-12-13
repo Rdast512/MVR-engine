@@ -1,4 +1,4 @@
-# Automated Vulkan validation runner & log gate (spec/v1/M0_testing_and_validation.md M0.2).
+﻿# Automated Vulkan validation runner & log gate (spec/v1/M0_testing_and_validation.md M0.2).
 # Modes:
 #   cpu   - Profile A: full CPU-centric validation (core, sync, best practices excl. ARM/IMG, legacy), GPU-AV off
 #   gpuav - Profile B: GPU-AV only (all CPU checks off, ENGINE_DGC=0 for SDK 1.4.363.1 C-E1-3)
@@ -58,10 +58,29 @@ $allowlist = @(
     @{ Pattern = '\[BestPractices-NVIDIA-CreateImage-Depth32Format\]'; Reason = "Reverse-Z D32_SFLOAT depth precision (M1+)" }
     @{ Pattern = '\[BestPractices-NVIDIA-AllocateMemory-ReuseAllocations\]'; Reason = "VMA releases transient load/staging/CLAS implicit-build blocks right after compaction or model unload" }
     @{ Pattern = 'VK_NVX_(binary_import|image_view_handle)'; Reason = "C-H1-2: NVIDIA DLSS/NGX required device extensions" }
+    @{ Pattern = '\[WARNING-legacy-extension-version\].*(VK_KHR_get_physical_device_properties2|VK_KHR_external_memory_capabilities|VK_KHR_push_descriptor)'; Reason = "M3 §4: NGX DLSS-RR explicitly checks for these promoted extensions" }
+    @{ Pattern = '\[BestPractices-SpirvDeprecated_WorkgroupSize\]'; Reason = "M3 §4: NGX DLSS-RR internal SPIR-V shaders use deprecated WorkgroupSize built-in" }
+    @{ Pattern = '\[BestPractices-AMD-ClearAttachment-ClearImage-color\]'; Reason = "M3 §4: NGX DLSS-RR internal vkCmdClearColorImage on nv.ngx.dlssd.resource" }
+    @{ Pattern = '\[WARNING-legacy-buffer-commands\].*vkCmdFillBuffer'; Reason = "M3 §4: NGX DLSS-RR internal vkCmdFillBuffer" }
+    @{ Pattern = '\[BestPractices-AMD-LocalWorkgroup-Multiple64\]'; Reason = "M3.3: NVIDIA NRD internal compute shaders use 8x4 (32-thread warp) workgroups" }
+)
+
+# Narrowly scoped allowlist for verified unfixable third-party binary errors (M3 §4).
+$externalErrorAllowlist = @(
+    @{ Pattern = '\[SYNC-HAZARD-WRITE-AFTER-WRITE\].*vkCmdClearColorImage.*\[nv\.ngx\.dlssd\.resource\].*\[nv\.ngx\.dlssd\.Evaluate\]'; Reason = "M3 §4: NGX clears internal nv.ngx.dlssd.resource without barrier on first eval after feature creation" }
 )
 
 function Test-Allowlisted([string]$Line, [bool]$IsCheckRun) {
     foreach ($entry in $allowlist) {
+        if ($Line -match $entry.Pattern) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Test-ExternalErrorAllowlisted([string]$Line) {
+    foreach ($entry in $externalErrorAllowlist) {
         if ($Line -match $entry.Pattern) {
             return $true
         }
@@ -192,7 +211,11 @@ function Invoke-ValidationMode([string]$RunMode) {
         }
 
         if ($line -match '\[error\] \[Validation\]' -or $line -match '^Validation Error:') {
-            $errors.Add($line)
+            if (Test-ExternalErrorAllowlisted $line) {
+                $allowlistedCount++
+            } else {
+                $errors.Add($line)
+            }
             continue
         }
 

@@ -154,9 +154,39 @@ public:
     [[nodiscard]] const DirectLightingStats& stats() const noexcept { return lastStats; }
 
     [[nodiscard]] vk::Image directRadianceImage() const noexcept { return *directRadiance.image; }
+    [[nodiscard]] vk::ImageView directRadianceView() const noexcept { return *directRadiance.view; }
     [[nodiscard]] uint32_t directRadianceSampledHeapIndex() const noexcept { return directRadiance.sampledHeapIndex; }
+    [[nodiscard]] vk::Image diffuseHitDistImage() const noexcept { return *diffuseHitDist.image; }
+    [[nodiscard]] vk::Image specularHitDistImage() const noexcept { return *specularHitDist.image; }
     [[nodiscard]] uint32_t diffuseHitDistSampledHeapIndex() const noexcept { return diffuseHitDist.sampledHeapIndex; }
     [[nodiscard]] uint32_t specularHitDistSampledHeapIndex() const noexcept { return specularHitDist.sampledHeapIndex; }
+    [[nodiscard]] uint32_t temporalSamplePosSampledHeapIndex() const noexcept
+    {
+        return temporalSamplePos.sampledHeapIndex;
+    }
+    [[nodiscard]] uint32_t luminanceSampledHeapIndex(uint32_t frameNumber) const noexcept
+    {
+        return luminance[frameNumber & 1u].sampledHeapIndex;
+    }
+    [[nodiscard]] uint32_t prevLuminanceSampledHeapIndex(uint32_t frameNumber) const noexcept
+    {
+        return luminance[(frameNumber & 1u) ^ 1u].sampledHeapIndex;
+    }
+    [[nodiscard]] vk::DeviceAddress constantsAddress(uint32_t frameSlot) const noexcept
+    {
+        return constantsBuffers[frameSlot].address;
+    }
+    [[nodiscard]] bool hasValidHistory() const noexcept { return historyValid; }
+    [[nodiscard]] bool hasConfidenceInputsThisFrame() const noexcept { return confidenceWrittenThisFrame; }
+    [[nodiscard]] bool hasConfidenceHistoryThisFrame() const noexcept { return confidenceHistoryValidThisFrame; }
+
+    [[nodiscard]] static constexpr bool usesTemporalResampling(DirectLightingMode mode) noexcept
+    {
+        return mode == DirectLightingMode::RestirDiTemporal || mode == DirectLightingMode::RestirDiTemporalSpatial;
+    }
+
+    // Applies the M3.3 NRD-recommended ReSTIR DI settings so stale shadowed reservoirs never leak into NRD
+    void applyNrdRecommendedRestirDefaults() noexcept;
 
     DirectLightingSettings settings{};
 
@@ -165,6 +195,7 @@ private:
     {
         vk::raii::Image image = nullptr;
         VmaAllocation memory = nullptr;
+        vk::raii::ImageView view = nullptr;
         uint32_t sampledHeapIndex = kNoneIndex;
         uint32_t storageHeapIndex = kNoneIndex;
     };
@@ -223,7 +254,7 @@ private:
     TargetImage diffuseHitDist; // RGBA16F (lazy, DemodulatedNrd)
     TargetImage specularHitDist; // RGBA16F (lazy, DemodulatedNrd)
     TargetImage temporalSamplePos; // RG16_SINT (lazy, NRD confidence)
-    TargetImage luminance; // RG16F (lazy, NRD confidence)
+    std::array<TargetImage, 2> luminance; // RG16F ping-ponged (lazy, NRD confidence)
 
     // Light layout & history tracking
     uint64_t cachedSceneVersion = ~0ull;
@@ -238,6 +269,9 @@ private:
     bool activeThisFrame = false;
     bool writeResolvedColorThisFrame = false;
     bool writeRayCountThisFrame = false;
+    bool confidenceWrittenThisFrame = false;
+    bool confidenceHistoryValidThisFrame = false;
+    std::array<bool, 2> luminanceInitialized{false, false};
     DirectLightingMode prevMode = DirectLightingMode::Off;
     DirectLightingStats lastStats{};
 };

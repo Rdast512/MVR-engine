@@ -334,12 +334,20 @@ struct alignas(16) GpuCameraData
     glm::vec2 renderTargetSize; // Width, Height in pixels
     glm::vec2 invRenderTargetSize; // 1.0 / Width, 1.0 / Height
 
-    glm::vec2 jitterOffset; // TAA subpixel jitter offset
+    glm::vec2 jitterOffset; // TAA/DLSS subpixel jitter offset in [-0.5, +0.5] px
     float farZ; // Far clipping plane
     float frameDeltaTime; // Delta time in seconds
     glm::vec4 cameraParams; // reserved
+
+    // Jittered projection matrices (raster + primary barycentrics + RT primary-hit reconstruction)
+    glm::mat4 jitteredProj;
+    glm::mat4 jitteredViewProj;
+    glm::mat4 jitteredInvProj;
+    glm::mat4 prevJitteredInvProj;
+    glm::vec2 prevJitterOffset;
+    glm::vec2 padJitter;
 };
-static_assert(sizeof(GpuCameraData) == 656);
+static_assert(sizeof(GpuCameraData) == 928);
 static_assert(offsetof(GpuCameraData, prevViewProj) == 384);
 static_assert(offsetof(GpuCameraData, prevInvView) == 448);
 static_assert(offsetof(GpuCameraData, prevInvProj) == 512);
@@ -347,6 +355,11 @@ static_assert(offsetof(GpuCameraData, cameraPos) == 576);
 static_assert(offsetof(GpuCameraData, prevCameraPos) == 592);
 static_assert(offsetof(GpuCameraData, renderTargetSize) == 608);
 static_assert(offsetof(GpuCameraData, cameraParams) == 640);
+static_assert(offsetof(GpuCameraData, jitteredProj) == 656);
+static_assert(offsetof(GpuCameraData, jitteredViewProj) == 720);
+static_assert(offsetof(GpuCameraData, jitteredInvProj) == 784);
+static_assert(offsetof(GpuCameraData, prevJitteredInvProj) == 848);
+static_assert(offsetof(GpuCameraData, prevJitterOffset) == 912);
 
 // one row per entity in the per-frame instance buffer
 struct alignas(16) GpuObjectUB
@@ -452,13 +465,38 @@ struct alignas(16) GpuTargets
     uint32_t displayWidth = 0;
     uint32_t displayHeight = 0;
     float mipLodBias = 0.0f;
+    uint32_t denoisedColorSampled = kNoneIndex;
+    uint32_t noisyColorSampled = kNoneIndex;
     uint32_t pad0 = 0;
+    uint32_t pad1 = 0;
+    uint32_t pad2 = 0;
 };
-static_assert(sizeof(GpuTargets) == 112);
+static_assert(sizeof(GpuTargets) == 128);
 static_assert(offsetof(GpuTargets, depthSampled) == 32);
 static_assert(offsetof(GpuTargets, prevNormalRoughnessSampled) == 64);
 static_assert(offsetof(GpuTargets, renderWidth) == 88);
 static_assert(offsetof(GpuTargets, mipLodBias) == 104);
+static_assert(offsetof(GpuTargets, denoisedColorSampled) == 108);
+static_assert(offsetof(GpuTargets, noisyColorSampled) == 112);
+
+// GPU auto-exposure state written by auto_exposure.slang and read by composite.slang (32 B).
+struct alignas(16) GpuExposure
+{
+    float exposure = 1.0f;
+    float avgLuminance = 0.18f;
+    float targetExposure = 1.0f;
+    float adaptedLogLum = -2.473931f; // log2(0.18)
+    uint32_t validPixelCount = 0;
+    uint32_t pad0 = 0;
+    uint32_t pad1 = 0;
+    uint32_t pad2 = 0;
+};
+static_assert(sizeof(GpuExposure) == 32);
+static_assert(offsetof(GpuExposure, exposure) == 0);
+static_assert(offsetof(GpuExposure, avgLuminance) == 4);
+static_assert(offsetof(GpuExposure, targetExposure) == 8);
+static_assert(offsetof(GpuExposure, adaptedLogLum) == 12);
+static_assert(offsetof(GpuExposure, validPixelCount) == 16);
 
 // per-frame entry point for every shader: the only address the push data carries
 struct GpuFrameRoot
@@ -485,21 +523,22 @@ struct GpuFrameRoot
     vk::DeviceAddress visibleMeshlets = 0;
     // GpuRayInstance[rayInstanceCount] written on GPU alongside PTLAS ops (0 when no RT instances)
     vk::DeviceAddress rayInstances = 0;
+    // GpuExposure in DeviceOnly memory written by auto_exposure.slang (0 when post-processing is inactive)
+    vk::DeviceAddress exposureBuffer = 0;
     uint32_t lightCount = 0;
     uint32_t instanceCount = 0;
     uint32_t primitiveCount = 0;
     uint32_t nodeInstanceCount = 0;
     uint32_t rayInstanceCount = 0;
     uint32_t frameIndex = 0;
-    uint32_t pad0 = 0;
-    uint32_t pad1 = 0;
     GpuDebugView debugView{};
 };
 static_assert(sizeof(GpuFrameRoot) == 144);
 static_assert(offsetof(GpuFrameRoot, targets) == 72);
 static_assert(offsetof(GpuFrameRoot, visibleMeshlets) == 80);
 static_assert(offsetof(GpuFrameRoot, rayInstances) == 88);
-static_assert(offsetof(GpuFrameRoot, lightCount) == 96);
-static_assert(offsetof(GpuFrameRoot, rayInstanceCount) == 112);
-static_assert(offsetof(GpuFrameRoot, frameIndex) == 116);
+static_assert(offsetof(GpuFrameRoot, exposureBuffer) == 96);
+static_assert(offsetof(GpuFrameRoot, lightCount) == 104);
+static_assert(offsetof(GpuFrameRoot, rayInstanceCount) == 120);
+static_assert(offsetof(GpuFrameRoot, frameIndex) == 124);
 static_assert(offsetof(GpuFrameRoot, debugView) == 128);

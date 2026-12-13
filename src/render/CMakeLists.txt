@@ -6,10 +6,14 @@ set(RENDER_SOURCES
     vk_renderer.cpp
     vk_shader_objects.cpp
     ../lighting/vk_rtxdi.cpp
+    ../post/vk_dlss_rr.cpp
+    ../post/vk_nrd.cpp
+    ../post/vk_post.cpp
     ../rt/vk_ptlas.cpp
 )
 
 add_library(engine_render SHARED ${RENDER_SOURCES})
 target_compile_definitions(engine_render PRIVATE ENGINE_LOG_DLL=\"render\")
 target_link_libraries(engine_render PUBLIC engine_build_config engine_core engine_util engine_scene ThirdParty::all)
+target_link_libraries(engine_render PRIVATE ThirdParty::dlss ThirdParty::nrd)
 target_precompile_headers(engine_render REUSE_FROM engine_pch)

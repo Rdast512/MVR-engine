@@ -1,5 +1,8 @@
 #pragma once
 #include "../lighting/vk_rtxdi.hpp"
+#include "../post/vk_dlss_rr.hpp"
+#include "../post/vk_nrd.hpp"
+#include "../post/vk_post.hpp"
 #include "../rt/vk_ptlas.hpp"
 #include "core/vk_allocator.hpp"
 #include "core/vk_asset_buffers.hpp"
@@ -14,6 +17,9 @@
 #include "vk_gbuffer.hpp"
 #include "vk_hiz.hpp"
 #include "vk_shader_objects.hpp"
+
+#include <chrono>
+#include <string_view>
 
 class VkTracyContext;
 
@@ -30,6 +36,60 @@ struct AsyncComputeStatus
     bool occupancyPrioritySupported = false;
     bool activeThisFrame = false;
     uint64_t timelineValue = 0;
+};
+
+enum class DenoiserMode : uint32_t
+{
+    DlssRR = 0,
+    NrdReblur = 1,
+    NrdRelax = 2,
+    NrdReference = 3,
+    OffNoAA = 4,
+    OffAccumulation = 5,
+};
+
+[[nodiscard]] constexpr std::string_view denoiserModeName(DenoiserMode mode) noexcept
+{
+    switch (mode) {
+    case DenoiserMode::DlssRR:
+        return "DLSS-RR";
+    case DenoiserMode::NrdReblur:
+        return "NRD ReBLUR";
+    case DenoiserMode::NrdRelax:
+        return "NRD ReLAX";
+    case DenoiserMode::NrdReference:
+        return "NRD Reference";
+    case DenoiserMode::OffNoAA:
+        return "Off - No AA";
+    case DenoiserMode::OffAccumulation:
+        return "Off - Accumulation";
+    }
+    return "Off - No AA";
+}
+
+[[nodiscard]] constexpr bool isNrdDenoiserMode(DenoiserMode mode) noexcept
+{
+    return mode == DenoiserMode::NrdReblur || mode == DenoiserMode::NrdRelax || mode == DenoiserMode::NrdReference;
+}
+
+struct DenoiserSettings
+{
+    DenoiserMode mode = DenoiserMode::DlssRR;
+    DlssQuality dlssQuality = DlssQuality::Quality;
+    bool autoApplyNrdRestirDefaults = true;
+    bool forceResetHistory = false;
+};
+
+struct DenoiserStatus
+{
+    DenoiserMode activeMode = DenoiserMode::OffNoAA;
+    bool dlssAvailable = false;
+    vk::Extent2D renderExtent{};
+    vk::Extent2D displayExtent{};
+    uint32_t jitterPhaseCount = 8u;
+    bool jitterActive = false;
+    uint32_t accumulationSamples = 0u;
+    bool nrdAllocated = false;
 };
 
 class Renderer
@@ -67,6 +127,12 @@ public:
     [[nodiscard]] DirectLightingSettings& directLightingSettings() noexcept { return rtxdi.settings; }
     [[nodiscard]] const DirectLightingStats& directLightingStats() const noexcept { return rtxdi.stats(); }
     [[nodiscard]] const RtxdiDirectLighting& getDirectLighting() const noexcept { return rtxdi; }
+    [[nodiscard]] DenoiserSettings& denoiserSettings() noexcept { return denoiseSettings; }
+    [[nodiscard]] NrdSettings& nrdSettings() noexcept { return nrd.settings; }
+    [[nodiscard]] DenoiserStatus denoiserStatus() const noexcept;
+    [[nodiscard]] PostProcessSettings& postProcessSettings() noexcept { return postProcessor.settings; }
+    [[nodiscard]] const PostProcessStats& postProcessStats() const noexcept { return postProcessor.stats(); }
+    [[nodiscard]] vk::Extent2D activeRenderExtent() const noexcept { return renderExtent; }
     // one-shot copy of the next frame's resolved swapchain image into dstBuffer before present
     void requestSwapchainCopy(vk::Buffer dstBuffer) noexcept { pendingSwapchainCopyBuffer = dstBuffer; }
     // live bitmask of DebugViewFeature::* subsystems currently active
@@ -88,6 +154,7 @@ private:
 
     struct AttachmentDesc
     {
+        vk::Extent2D extent;
         vk::Format format;
         vk::ImageUsageFlags usage;
         vk::ImageAspectFlags viewAspect;
@@ -97,15 +164,22 @@ private:
         const char* debugName;
     };
 
+    void updateDenoiserState();
+    void recreateRenderResolutionResources(vk::Extent2D newRenderExtent);
+    void createAccumResources(vk::Extent2D extent);
+    void destroyAccumResources() noexcept;
+    void recordAccumulate(const vk::raii::CommandBuffer& cmd);
     void recordPreRtPasses(const vk::raii::CommandBuffer& cmd);
     void recordAsyncComputePasses(const vk::raii::CommandBuffer& cmd, bool onAsyncQueue);
-    void recordPostRtPasses(vk::raii::CommandBuffer& cmd, uint32_t imageIndex);
+    void recordPostRtLightingAndDenoise(const vk::raii::CommandBuffer& cmd);
+    void recordCompositeAndPresent(vk::raii::CommandBuffer& cmd, uint32_t imageIndex);
     void createVisResources();
     void createDepthResources();
     void createAttachment(AttachmentImage& target, const AttachmentDesc& desc);
     void destroyAttachment(AttachmentImage& target);
     [[nodiscard]] vk::Format findDepthFormat() const;
     [[nodiscard]] static bool hasStencilComponent(vk::Format format) noexcept;
+    [[nodiscard]] uint64_t computeLightingStateHash() const noexcept;
 
     Device& device;
     SwapChain& swapChain;
@@ -123,7 +197,11 @@ private:
     GBuffer gbuffer;
     PtlasScene ptlas;
     RtxdiDirectLighting rtxdi;
+    DlssRayReconstruction dlssRR;
+    NrdDenoiser nrd;
+    PostProcessor postProcessor;
     vk::raii::ShaderEXT rtDebugShader = nullptr;
+    vk::raii::ShaderEXT accumulateShader = nullptr;
     VkTracyContext* tracyContext = nullptr;
     VkTracyContext* tracyComputeContext = nullptr;
     // unused when imgui is compiled out
@@ -132,6 +210,25 @@ private:
     AsyncComputeSettings asyncSettings;
     bool asyncActiveThisFrame = false;
     bool wasAsyncActive = false;
+
+    DenoiserSettings denoiseSettings;
+    DenoiserMode activeDenoiserMode = DenoiserMode::OffNoAA;
+    vk::Extent2D renderExtent{};
+    vk::Extent2D accumExtent{};
+    AttachmentImage accumBuffer; // RGBA32F running average (lazy, OffAccumulation)
+    AttachmentImage accumOutput; // RGBA16F display HDR output (lazy, OffAccumulation)
+    uint32_t accumSampleCount = 0u;
+    uint32_t jitterFrameCounter = 0u;
+    bool denoiserResetNextFrame = true;
+    bool runDlssThisFrame = false;
+    bool runNrdThisFrame = false;
+    bool runAccumThisFrame = false;
+    bool jitterActiveThisFrame = false;
+    uint32_t activeDenoisedSampledIdx = kNoneIndex;
+    float lastFrameDeltaSec = 1.0f / 60.0f;
+    bool hasLastFrameTime = false;
+    std::chrono::steady_clock::time_point lastFrameTime{};
+    uint64_t lastLightingHash = 0ull;
 
     uint32_t frameNumber = 0;
     uint32_t lastSwapchainImageIndex = 0;
