@@ -316,7 +316,8 @@ int Engine::run()
                 {.fps = fps, .frameMs = frameMs}, renderer->debugView, renderer->availableDebugFeatures(),
                 renderer->cullingSettings(), renderer->cullingStats(), renderer->asyncComputeSettings(),
                 renderer->asyncComputeStatus(), renderer->ptlasStats(), renderer->directLightingSettings(),
-                renderer->directLightingStats(), renderer->denoiserSettings(), renderer->nrdSettings(),
+                renderer->directLightingStats(), renderer->indirectLightingSettings(),
+                renderer->indirectLightingStats(), renderer->denoiserSettings(), renderer->nrdSettings(),
                 renderer->denoiserStatus(), renderer->postProcessSettings(), renderer->postProcessStats());
             if (action.unload) {
                 unloadModel(*action.unload);

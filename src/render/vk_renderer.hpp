@@ -1,4 +1,5 @@
 #pragma once
+#include "../lighting/vk_indirect_pt.hpp"
 #include "../lighting/vk_rtxdi.hpp"
 #include "../post/vk_dlss_rr.hpp"
 #include "../post/vk_nrd.hpp"
@@ -127,6 +128,9 @@ public:
     [[nodiscard]] DirectLightingSettings& directLightingSettings() noexcept { return rtxdi.settings; }
     [[nodiscard]] const DirectLightingStats& directLightingStats() const noexcept { return rtxdi.stats(); }
     [[nodiscard]] const RtxdiDirectLighting& getDirectLighting() const noexcept { return rtxdi; }
+    [[nodiscard]] IndirectLightingSettings& indirectLightingSettings() noexcept { return indirectPt.settings; }
+    [[nodiscard]] const IndirectLightingStats& indirectLightingStats() const noexcept { return indirectPt.stats(); }
+    [[nodiscard]] const IndirectPathTracer& getIndirectPathTracer() const noexcept { return indirectPt; }
     [[nodiscard]] DenoiserSettings& denoiserSettings() noexcept { return denoiseSettings; }
     [[nodiscard]] NrdSettings& nrdSettings() noexcept { return nrd.settings; }
     [[nodiscard]] DenoiserStatus denoiserStatus() const noexcept;
@@ -197,6 +201,7 @@ private:
     GBuffer gbuffer;
     PtlasScene ptlas;
     RtxdiDirectLighting rtxdi;
+    IndirectPathTracer indirectPt;
     DlssRayReconstruction dlssRR;
     NrdDenoiser nrd;
     PostProcessor postProcessor;
@@ -223,8 +228,11 @@ private:
     bool runDlssThisFrame = false;
     bool runNrdThisFrame = false;
     bool runAccumThisFrame = false;
+    bool directRunsThisFrame = false;
+    bool indirectRunsThisFrame = false;
     bool jitterActiveThisFrame = false;
     uint32_t activeDenoisedSampledIdx = kNoneIndex;
+    uint32_t activeNoisySampledIdx = kNoneIndex;
     float lastFrameDeltaSec = 1.0f / 60.0f;
     bool hasLastFrameTime = false;
     std::chrono::steady_clock::time_point lastFrameTime{};

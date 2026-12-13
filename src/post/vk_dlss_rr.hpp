@@ -67,6 +67,11 @@ struct DlssEvalInputs
     vk::ImageView motionView = nullptr;
     vk::Format motionFormat = vk::Format::eR16G16B16A16Sfloat;
 
+    // Optional full-render-res bounce-1 specular hit distance (R16_SFLOAT, eShaderReadOnlyOptimal)
+    vk::Image specHitDistImage = nullptr;
+    vk::ImageView specHitDistView = nullptr;
+    vk::Format specHitDistFormat = vk::Format::eR16Sfloat;
+
     glm::vec2 jitterOffset{0.0f, 0.0f};
     glm::mat4 worldToView{1.0f};
     glm::mat4 viewToClip{1.0f};

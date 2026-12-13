@@ -50,7 +50,11 @@ void nrdRemodulateMain(uint3 tid : SV_DispatchThreadID)
 
     if ((surfFlags & kSurfaceFlagValid) == 0u)
     {
-        rwTex2DFloat4(push.outColorStorage)[pix] = float4(0.0, 0.0, 0.0, 1.0);
+        const float3 sky = (targets.noisyColorSampled != kNoneIndex)
+                               ? tex2D(targets.noisyColorSampled).Load(int3(int2(pix), 0)).rgb
+                               : float3(0.0, 0.0, 0.0);
+        const float3 safeSky = all(isfinite(sky)) ? max(sky, float3(0.0, 0.0, 0.0)) : float3(0.0, 0.0, 0.0);
+        rwTex2DFloat4(push.outColorStorage)[pix] = float4(safeSky, 1.0);
         return;
     }
     if ((surfFlags & kSurfaceFlagUnlit) != 0u)

@@ -56,7 +56,8 @@ namespace
             }
             // Frame Sponza courtyard from inside so sunlit arches, shadowed colonnades, and specular floors are visible
             ctx.camera.lookAt(glm::vec3(-6.0f, 2.2f, 0.3f), glm::vec3(4.0f, 2.0f, -0.5f));
-            // Isolate raw RTXDI direct-lighting parity from temporal upscaling/denoising and auto-exposure drift
+            // Isolate raw RTXDI direct-lighting parity from indirect PT, temporal denoising, and auto-exposure drift
+            ctx.renderer.indirectLightingSettings().mode = IndirectLightingMode::Off;
             ctx.renderer.denoiserSettings().mode = DenoiserMode::OffNoAA;
             ctx.renderer.denoiserSettings().autoApplyNrdRestirDefaults = false;
             ctx.renderer.postProcessSettings().autoExposure = false;
@@ -156,7 +157,8 @@ namespace
         void applyStage(EngineCheckContext& ctx, size_t idx) const
         {
             const DirectCheckStage& st = kStages[idx];
-            // Isolate raw RTXDI direct-lighting parity from temporal upscaling/denoising and auto-exposure drift
+            // Isolate raw RTXDI direct-lighting parity from indirect PT, temporal denoising, and auto-exposure drift
+            ctx.renderer.indirectLightingSettings().mode = IndirectLightingMode::Off;
             ctx.renderer.denoiserSettings().mode = DenoiserMode::OffNoAA;
             ctx.renderer.denoiserSettings().autoApplyNrdRestirDefaults = false;
             ctx.renderer.postProcessSettings().autoExposure = false;

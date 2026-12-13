@@ -48,6 +48,9 @@ namespace
             }
             ctx.camera.lookAt(glm::vec3(-6.0f, 2.2f, 0.3f), glm::vec3(4.0f, 2.0f, -0.5f));
 
+            // Isolate sun-driven auto-exposure contrast from ambient sky floor
+            ctx.renderer.indirectLightingSettings().mode = IndirectLightingMode::Off;
+
             DirectLightingSettings& ds = ctx.renderer.directLightingSettings();
             ds.mode = DirectLightingMode::StreamingRis;
             ds.fallbackSun.autoWhenNoSceneLights = true;

@@ -361,9 +361,10 @@ EngineUi::PendingAction EngineUi::drawFrame(
     [[maybe_unused]] const CullingStats& cullingStats, [[maybe_unused]] AsyncComputeSettings& asyncSettings,
     [[maybe_unused]] const AsyncComputeStatus& asyncStatus, [[maybe_unused]] const PtlasStats& ptlasStats,
     [[maybe_unused]] DirectLightingSettings& directSettings, [[maybe_unused]] const DirectLightingStats& directStats,
-    [[maybe_unused]] DenoiserSettings& denoiserSettings, [[maybe_unused]] NrdSettings& nrdSettings,
-    [[maybe_unused]] const DenoiserStatus& denoiserStatus, [[maybe_unused]] PostProcessSettings& postSettings,
-    [[maybe_unused]] const PostProcessStats& postStats)
+    [[maybe_unused]] IndirectLightingSettings& indirectSettings,
+    [[maybe_unused]] const IndirectLightingStats& indirectStats, [[maybe_unused]] DenoiserSettings& denoiserSettings,
+    [[maybe_unused]] NrdSettings& nrdSettings, [[maybe_unused]] const DenoiserStatus& denoiserStatus,
+    [[maybe_unused]] PostProcessSettings& postSettings, [[maybe_unused]] const PostProcessStats& postStats)
 {
     PendingAction action{};
 #if ENGINE_ENABLE_IMGUI
@@ -390,6 +391,7 @@ EngineUi::PendingAction EngineUi::drawFrame(
             drawAssetsPanel();
             drawDebugViewPanel(debugView, availableDebugFeatures);
             drawDirectLightingPanel(directSettings, directStats);
+            drawIndirectLightingPanel(indirectSettings, indirectStats);
             drawDenoiserPanel(denoiserSettings, nrdSettings, denoiserStatus);
             drawPostProcessPanel(postSettings, postStats);
             drawCullingPanel(cullingSettings, cullingStats, asyncSettings, asyncStatus, ptlasStats);
@@ -820,6 +822,68 @@ void EngineUi::drawDirectLightingPanel([[maybe_unused]] DirectLightingSettings& 
             ImGui::Checkbox("Visibility shortcut", &directSettings.enableVisibilityShortcut);
             ImGui::SameLine();
             ImGui::Checkbox("Reuse final vis", &directSettings.reuseFinalVisibility);
+        }
+        ImGui::TreePop();
+    }
+#endif
+}
+
+void EngineUi::drawIndirectLightingPanel([[maybe_unused]] IndirectLightingSettings& indirectSettings,
+                                         [[maybe_unused]] const IndirectLightingStats& indirectStats) const
+{
+#if ENGINE_ENABLE_IMGUI
+    if (!ImGui::CollapsingHeader("Indirect Lighting (Path Tracing)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        return;
+    }
+
+    int modeIdx = static_cast<int>(indirectSettings.mode);
+    const std::string activeName(indirectLightingModeName(indirectSettings.mode));
+    if (ImGui::BeginCombo("Indirect mode", activeName.c_str())) {
+        for (int i = 0; i < static_cast<int>(IndirectLightingMode::Count); ++i) {
+            const auto candidate = static_cast<IndirectLightingMode>(i);
+            const std::string label(indirectLightingModeName(candidate));
+            const bool selected = (i == modeIdx);
+            if (ImGui::Selectable(label.c_str(), selected)) {
+                indirectSettings.mode = candidate;
+            }
+            if (selected) {
+                ImGui::SetItemDefaultFocus();
+            }
+        }
+        ImGui::EndCombo();
+    }
+
+    ImGui::TextDisabled("Active: %s | Bounces: %u | Targets: %s%s",
+                        std::string(indirectLightingModeName(indirectStats.activeMode)).c_str(),
+                        indirectStats.activeBounces, indirectStats.allocated ? "allocated" : "0 MB",
+                        indirectStats.nrdDemodAllocated ? " (+NRD demod)" : "");
+
+    if (indirectSettings.mode == IndirectLightingMode::Off) {
+        return;
+    }
+
+    int maxBounces = static_cast<int>(indirectSettings.maxBounces);
+    if (ImGui::SliderInt("Max bounces (1=RT, 2..8=Accum GT)", &maxBounces, 1, 8)) {
+        indirectSettings.maxBounces = static_cast<uint32_t>(maxBounces);
+    }
+    if (indirectSettings.maxBounces > 1u) {
+        int rrStart = static_cast<int>(indirectSettings.rrStartBounce);
+        if (ImGui::SliderInt("Russian roulette start", &rrStart, 1, 8)) {
+            indirectSettings.rrStartBounce = static_cast<uint32_t>(rrStart);
+        }
+    }
+
+    ImGui::Checkbox("Firefly clamp (off in Accumulation)", &indirectSettings.enableFireflyClamp);
+    if (indirectSettings.enableFireflyClamp) {
+        ImGui::DragFloat("Max bounce radiance", &indirectSettings.maxBounceRadiance, 0.5f, 1.0f, 500.0f, "%.1f");
+    }
+
+    if (ImGui::TreeNodeEx("Sky / Environment", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::Checkbox("Enable sky", &indirectSettings.sky.enabled);
+        if (indirectSettings.sky.enabled) {
+            ImGui::DragFloat("Sky intensity", &indirectSettings.sky.intensity, 0.05f, 0.0f, 20.0f, "%.2f");
+            ImGui::ColorEdit3("Zenith color", &indirectSettings.sky.zenithColor.x);
+            ImGui::ColorEdit3("Horizon color", &indirectSettings.sky.horizonColor.x);
         }
         ImGui::TreePop();
     }

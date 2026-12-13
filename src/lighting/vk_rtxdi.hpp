@@ -138,7 +138,7 @@ public:
     void invalidateHistory() noexcept;
 
     void beginFrame(uint32_t frameSlot, uint32_t frameNumber, vk::Extent2D renderExtent, const LightStore& lightStore,
-                    uint64_t sceneVersion, DebugView activeDebugView);
+                    uint64_t sceneVersion, DebugView activeDebugView, bool needWorldLights = false);
 
     // Async compute pass (overlaps graphics stages 1-9 before rtTimelineSemaphore signal).
     void recordLightWorld(const vk::raii::CommandBuffer& cmd, uint32_t frameNumber, vk::DeviceAddress frameRootAddress,
@@ -176,6 +176,13 @@ public:
     {
         return constantsBuffers[frameSlot].address;
     }
+    [[nodiscard]] vk::DeviceAddress worldLightsAddress(uint32_t frameNumber) const noexcept
+    {
+        return worldLightAddresses[frameNumber & 1u];
+    }
+    [[nodiscard]] uint32_t totalLightCount() const noexcept { return currTotalLightCount; }
+    [[nodiscard]] glm::vec3 activeSunToLightDir() const noexcept;
+    [[nodiscard]] glm::vec3 activeSunRadiance() const noexcept;
     [[nodiscard]] bool hasValidHistory() const noexcept { return historyValid; }
     [[nodiscard]] bool hasConfidenceInputsThisFrame() const noexcept { return confidenceWrittenThisFrame; }
     [[nodiscard]] bool hasConfidenceHistoryThisFrame() const noexcept { return confidenceHistoryValidThisFrame; }
@@ -267,6 +274,7 @@ private:
     bool prevFallbackSunActive = false;
     bool historyValid = false;
     bool activeThisFrame = false;
+    bool worldLightsActiveThisFrame = false;
     bool writeResolvedColorThisFrame = false;
     bool writeRayCountThisFrame = false;
     bool confidenceWrittenThisFrame = false;

@@ -14,6 +14,8 @@ struct NrdPackPushData
     uint64_t frameRoot;
     uint inRawDiffHitDistSampled;
     uint inRawSpecHitDistSampled;
+    uint inIndirectDiffSampled;
+    uint inIndirectSpecSampled;
     uint inNoisyColorSampled;
     uint outViewZStorage;
     uint outMvStorage;
@@ -21,6 +23,9 @@ struct NrdPackPushData
     uint outSpecStorage;
     uint variant;
     float denoisingRange;
+    uint pad0;
+    uint pad1;
+    uint pad2;
     float4 hitDistParams;
 };
 
@@ -61,8 +66,27 @@ void nrdPackMain(uint3 tid : SV_DispatchThreadID)
         return;
     }
 
-    const float4 rawDiff = tex2D(push.inRawDiffHitDistSampled).Load(int3(int2(pix), 0));
-    const float4 rawSpec = tex2D(push.inRawSpecHitDistSampled).Load(int3(int2(pix), 0));
+    float4 rawDiff = (push.inRawDiffHitDistSampled != kNoneIndex)
+                         ? tex2D(push.inRawDiffHitDistSampled).Load(int3(int2(pix), 0))
+                         : float4(0.0, 0.0, 0.0, 0.0);
+    float4 rawSpec = (push.inRawSpecHitDistSampled != kNoneIndex)
+                         ? tex2D(push.inRawSpecHitDistSampled).Load(int3(int2(pix), 0))
+                         : float4(0.0, 0.0, 0.0, 0.0);
+    if (push.inIndirectDiffSampled != kNoneIndex && push.inIndirectSpecSampled != kNoneIndex)
+    {
+        const float4 indDiff = tex2D(push.inIndirectDiffSampled).Load(int3(int2(pix), 0));
+        const float4 indSpec = tex2D(push.inIndirectSpecSampled).Load(int3(int2(pix), 0));
+        const float dLum0 = dot(max(rawDiff.rgb, float3(0.0, 0.0, 0.0)), float3(0.2126, 0.7152, 0.0722));
+        const float dLum1 = dot(max(indDiff.rgb, float3(0.0, 0.0, 0.0)), float3(0.2126, 0.7152, 0.0722));
+        const float sLum0 = dot(max(rawSpec.rgb, float3(0.0, 0.0, 0.0)), float3(0.2126, 0.7152, 0.0722));
+        const float sLum1 = dot(max(indSpec.rgb, float3(0.0, 0.0, 0.0)), float3(0.2126, 0.7152, 0.0722));
+        rawDiff.rgb += indDiff.rgb;
+        rawSpec.rgb += indSpec.rgb;
+        rawDiff.w = (dLum0 + dLum1 > 1e-5) ? ((rawDiff.w * dLum0 + indDiff.w * dLum1) / (dLum0 + dLum1))
+                                           : max(rawDiff.w, indDiff.w);
+        rawSpec.w = (sLum0 + sLum1 > 1e-5) ? ((rawSpec.w * sLum0 + indSpec.w * sLum1) / (sLum0 + sLum1))
+                                           : max(rawSpec.w, indSpec.w);
+    }
     const float roughness = tex2D(targets.normalRoughnessSampled).Load(int3(int2(pix), 0)).w;
 
     float4 packedDiff = float4(0.0, 0.0, 0.0, 0.0);

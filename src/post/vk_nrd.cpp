@@ -27,6 +27,8 @@ namespace
         vk::DeviceAddress frameRoot = 0;
         uint32_t inRawDiffHitDistSampled = kNoneIndex;
         uint32_t inRawSpecHitDistSampled = kNoneIndex;
+        uint32_t inIndirectDiffSampled = kNoneIndex;
+        uint32_t inIndirectSpecSampled = kNoneIndex;
         uint32_t inNoisyColorSampled = kNoneIndex;
         uint32_t outViewZStorage = kNoneIndex;
         uint32_t outMvStorage = kNoneIndex;
@@ -34,8 +36,13 @@ namespace
         uint32_t outSpecStorage = kNoneIndex;
         uint32_t variant = 0;
         float denoisingRange = kDefaultDenoisingRange;
+        uint32_t pad0 = 0;
+        uint32_t pad1 = 0;
+        uint32_t pad2 = 0;
         glm::vec4 hitDistParams{3.0f, 0.1f, 20.0f, -25.0f};
     };
+    static_assert(sizeof(NrdPackPushData) == 80);
+    static_assert(offsetof(NrdPackPushData, hitDistParams) == 64);
 
     struct NrdRemodulatePushData
     {
@@ -674,6 +681,8 @@ void NrdDenoiser::recordPack(const vk::raii::CommandBuffer& cmd, const NrdEvalIn
         .frameRoot = inputs.frameRootAddress,
         .inRawDiffHitDistSampled = inputs.rawDiffHitDistSampled,
         .inRawSpecHitDistSampled = inputs.rawSpecHitDistSampled,
+        .inIndirectDiffSampled = inputs.indirectDiffHitDistSampled,
+        .inIndirectSpecSampled = inputs.indirectSpecHitDistSampled,
         .inNoisyColorSampled = inputs.noisyColorSampled,
         .outViewZStorage = viewZTex.storageHeapIndex,
         .outMvStorage = inMvTex.storageHeapIndex,

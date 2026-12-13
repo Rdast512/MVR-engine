@@ -64,9 +64,10 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
     shaderObjects(shaderObjects), camera(camera), dgc(device, allocator, descriptorManager, shaderObjects),
     hizPyramid(device, allocator, descriptorManager), gpuCulling(device, allocator, descriptorManager),
     gbuffer(device, allocator, descriptorManager), ptlas(device, allocator),
-    rtxdi(device, allocator, descriptorManager), dlssRR(device, allocator, descriptorManager),
-    nrd(device, allocator, descriptorManager), postProcessor(device, allocator, descriptorManager),
-    tracyContext(tracyContext), tracyComputeContext(tracyComputeContext), imguiEnabled(imguiEnabled)
+    rtxdi(device, allocator, descriptorManager), indirectPt(device, allocator, descriptorManager),
+    dlssRR(device, allocator, descriptorManager), nrd(device, allocator, descriptorManager),
+    postProcessor(device, allocator, descriptorManager), tracyContext(tracyContext),
+    tracyComputeContext(tracyComputeContext), imguiEnabled(imguiEnabled)
 {
     dgc.init();
     hizPyramid.init(shaderObjects);
@@ -74,6 +75,7 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
     gbuffer.init(shaderObjects);
     ptlas.init(shaderObjects);
     rtxdi.init(shaderObjects);
+    indirectPt.init(shaderObjects);
     nrd.init(shaderObjects);
     postProcessor.init(shaderObjects, frameSync.commandBuffers[0]);
     rtDebugShader = shaderObjects.createComputeShader("rt_debug.spv", "rtDebugMain", "RtDebug");
@@ -165,6 +167,22 @@ Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allo
                 "Renderer");
     }
 
+    if (const char* envIndirect = std::getenv("ENGINE_INDIRECT_MODE"); envIndirect != nullptr && *envIndirect != '\0') {
+        const std::string_view v(envIndirect);
+        if (v == "off" || v == "0") {
+            indirectPt.settings.mode = IndirectLightingMode::Off;
+        } else if (v == "raw" || v == "1bounce" || v == "pt" || v == "1") {
+            indirectPt.settings.mode = IndirectLightingMode::RawOneBouncePt;
+        }
+        logInfo(std::format("Initial indirect lighting mode from ENGINE_INDIRECT_MODE='{}': {}", v,
+                            indirectLightingModeName(indirectPt.settings.mode)),
+                "Renderer");
+    }
+    if (const char* envBounces = std::getenv("ENGINE_MAX_BOUNCES"); envBounces != nullptr && *envBounces != '\0') {
+        indirectPt.settings.maxBounces =
+            std::clamp(static_cast<uint32_t>(std::strtoul(envBounces, nullptr, 10)), 1u, 8u);
+    }
+
     if (const char* envAsync = std::getenv("ENGINE_ASYNC_COMPUTE"); envAsync != nullptr && *envAsync != '\0') {
         const std::string_view value(envAsync);
         if (value == "0" || value == "false" || value == "off") {
@@ -217,6 +235,7 @@ Renderer::~Renderer()
     destroyAccumResources();
     nrd.release();
     dlssRR.releaseFeature();
+    indirectPt.release();
     destroyAttachment(visBuffer);
     destroyAttachment(depthAttachment);
 }
@@ -288,6 +307,20 @@ uint64_t Renderer::computeLightingStateHash() const noexcept
     hashCombine(h, std::bit_cast<uint32_t>(s.fallbackSun.color.r));
     hashCombine(h, std::bit_cast<uint32_t>(s.fallbackSun.color.g));
     hashCombine(h, std::bit_cast<uint32_t>(s.fallbackSun.color.b));
+    const IndirectLightingSettings& ind = indirectPt.settings;
+    hashCombine(h, static_cast<uint64_t>(ind.mode));
+    hashCombine(h, static_cast<uint64_t>(ind.maxBounces));
+    hashCombine(h, static_cast<uint64_t>(ind.rrStartBounce));
+    hashCombine(h, static_cast<uint64_t>(ind.enableFireflyClamp));
+    hashCombine(h, std::bit_cast<uint32_t>(ind.maxBounceRadiance));
+    hashCombine(h, static_cast<uint64_t>(ind.sky.enabled));
+    hashCombine(h, std::bit_cast<uint32_t>(ind.sky.intensity));
+    hashCombine(h, std::bit_cast<uint32_t>(ind.sky.zenithColor.r));
+    hashCombine(h, std::bit_cast<uint32_t>(ind.sky.zenithColor.g));
+    hashCombine(h, std::bit_cast<uint32_t>(ind.sky.zenithColor.b));
+    hashCombine(h, std::bit_cast<uint32_t>(ind.sky.horizonColor.r));
+    hashCombine(h, std::bit_cast<uint32_t>(ind.sky.horizonColor.g));
+    hashCombine(h, std::bit_cast<uint32_t>(ind.sky.horizonColor.b));
     return h;
 }
 
@@ -441,6 +474,7 @@ void Renderer::recreateRenderResolutionResources(vk::Extent2D newRenderExtent)
     hizPyramid.recreate(renderExtent);
     gbuffer.recreate(renderExtent);
     rtxdi.recreate(renderExtent);
+    indirectPt.recreate(renderExtent);
     gpuCulling.onResize();
 }
 
@@ -451,15 +485,16 @@ void Renderer::updateDenoiserState()
         return;
     }
 
-    const bool directEnabled = (rtxdi.settings.mode != DirectLightingMode::Off);
+    const bool lightingEnabled =
+        (rtxdi.settings.mode != DirectLightingMode::Off) || (indirectPt.settings.mode != IndirectLightingMode::Off);
     DenoiserMode targetMode = denoiseSettings.mode;
     if (targetMode == DenoiserMode::DlssRR && !dlssRR.isAvailable()) {
         targetMode = DenoiserMode::OffNoAA;
         denoiseSettings.mode = DenoiserMode::OffNoAA;
     }
 
-    // When Direct Lighting is Off, skip denoising and render natively at display resolution (0 ms denoiser cost)
-    const DenoiserMode effectiveMode = directEnabled ? targetMode : DenoiserMode::OffNoAA;
+    // When both Direct and Indirect Lighting are Off, skip denoising and render natively at display resolution
+    const DenoiserMode effectiveMode = lightingEnabled ? targetMode : DenoiserMode::OffNoAA;
 
     const vk::Extent2D desiredRenderExtent = (effectiveMode == DenoiserMode::DlssRR)
         ? dlssRR.queryOptimalRenderExtent(displayExtent, denoiseSettings.dlssQuality)
@@ -631,7 +666,7 @@ void Renderer::recordAccumulate(const vk::raii::CommandBuffer& cmd)
     cmd.bindShadersEXT(vk::ShaderStageFlagBits::eCompute, *accumulateShader);
 
     const AccumulatePushData push{
-        .noisyColorSampled = rtxdi.directRadianceSampledHeapIndex(),
+        .noisyColorSampled = activeNoisySampledIdx,
         .accumStorage = accumBuffer.storageHeapIndex,
         .outputStorage = accumOutput.storageHeapIndex,
         .sampleIndex = accumSampleCount,
@@ -752,18 +787,29 @@ void Renderer::drawFrame()
 
     gpuCulling.beginFrame(currentFrame, camera, frameData, hizPyramid, renderExtent);
     ptlas.beginFrame(currentFrame, frameData, scene, assetBuffers);
+    const bool needWorldLights = (indirectPt.settings.mode != IndirectLightingMode::Off);
     rtxdi.beginFrame(currentFrame, frameNumber, renderExtent, scene.lightStore, frameData.sceneVersion(),
-                     debugView.view);
+                     debugView.view, needWorldLights);
+    const bool needNrdDemod =
+        isNrdDenoiserMode(activeDenoiserMode) && (activeDenoiserMode != DenoiserMode::NrdReference);
+    indirectPt.beginFrame(renderExtent, needNrdDemod, debugView.view);
 
     const bool isRtDebugView = (debugView.view == DebugView::RtClusters || debugView.view == DebugView::RtHitDistance);
-    const bool directRuns = rtxdi.isActiveThisFrame() && !isRtDebugView && gbuffer.isValid();
-    runDlssThisFrame = directRuns && (activeDenoiserMode == DenoiserMode::DlssRR) && dlssRR.isReady();
-    runNrdThisFrame = directRuns && isNrdDenoiserMode(activeDenoiserMode) && nrd.isReady();
+    directRunsThisFrame = rtxdi.isActiveThisFrame() && !isRtDebugView && gbuffer.isValid();
+    indirectRunsThisFrame = indirectPt.isActiveThisFrame() && !isRtDebugView && gbuffer.isValid();
+    const bool lightingRuns = directRunsThisFrame || indirectRunsThisFrame;
+    runDlssThisFrame = lightingRuns && (activeDenoiserMode == DenoiserMode::DlssRR) && dlssRR.isReady();
+    runNrdThisFrame = lightingRuns && isNrdDenoiserMode(activeDenoiserMode) && nrd.isReady();
     runAccumThisFrame =
-        directRuns && (activeDenoiserMode == DenoiserMode::OffAccumulation) && (accumOutput.image != nullptr);
+        lightingRuns && (activeDenoiserMode == DenoiserMode::OffAccumulation) && (accumOutput.image != nullptr);
+
+    const uint32_t noisySampledIdx = indirectRunsThisFrame
+        ? indirectPt.combinedRadianceSampledHeapIndex()
+        : (directRunsThisFrame ? rtxdi.directRadianceSampledHeapIndex() : kNoneIndex);
+    activeNoisySampledIdx = noisySampledIdx;
 
     uint32_t denoisedSampledIdx = kNoneIndex;
-    if (directRuns) {
+    if (lightingRuns) {
         if (runDlssThisFrame) {
             denoisedSampledIdx = dlssRR.outputSampledHeapIndex();
         } else if (runNrdThisFrame) {
@@ -772,10 +818,9 @@ void Renderer::drawFrame()
             denoisedSampledIdx = accumOutput.sampledHeapIndex;
         } else {
             // Off - No AA: 0.00 ms direct linear HDR passthrough
-            denoisedSampledIdx = rtxdi.directRadianceSampledHeapIndex();
+            denoisedSampledIdx = noisySampledIdx;
         }
     }
-    const uint32_t noisySampledIdx = directRuns ? rtxdi.directRadianceSampledHeapIndex() : kNoneIndex;
     activeDenoisedSampledIdx = denoisedSampledIdx;
 
     gbuffer.updateTargets(currentFrame, frameNumber, visBuffer.sampledHeapIndex, depthAttachment.sampledHeapIndex,
@@ -810,8 +855,8 @@ void Renderer::drawFrame()
         const GBuffer::GuideView normG = gbuffer.normalRoughness(frameNumber);
         const GBuffer::GuideView motG = gbuffer.motion(frameNumber);
         const DlssEvalInputs dlssInputs{
-            .noisyColorImage = rtxdi.directRadianceImage(),
-            .noisyColorView = rtxdi.directRadianceView(),
+            .noisyColorImage = indirectRunsThisFrame ? indirectPt.combinedRadianceImage() : rtxdi.directRadianceImage(),
+            .noisyColorView = indirectRunsThisFrame ? indirectPt.combinedRadianceView() : rtxdi.directRadianceView(),
             .noisyColorFormat = vk::Format::eR16G16B16A16Sfloat,
             .depthImage = *depthAttachment.image,
             .depthView = *depthAttachment.view,
@@ -828,6 +873,9 @@ void Renderer::drawFrame()
             .motionImage = motG.image,
             .motionView = motG.view,
             .motionFormat = motG.format,
+            .specHitDistImage = indirectRunsThisFrame ? indirectPt.specHitDistImage() : vk::Image{},
+            .specHitDistView = indirectRunsThisFrame ? indirectPt.specHitDistView() : vk::ImageView{},
+            .specHitDistFormat = indirectPt.specHitDistFormat(),
             .jitterOffset = camera.cameraData.jitterOffset,
             .worldToView = camera.cameraData.view,
             .viewToClip = camera.cameraData.proj,
@@ -1356,21 +1404,46 @@ void Renderer::recordPostRtLightingAndDenoise(const vk::raii::CommandBuffer& cmd
             .subresourceRange = colorRange,
         };
         cmd.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &toRead});
-    } else if (rtxdi.isActiveThisFrame() && gbuffer.isValid()) {
+    } else if ((directRunsThisFrame || indirectRunsThisFrame) && gbuffer.isValid()) {
         // 8b. RTXDI direct lighting (Streaming RIS / ReSTIR DI / Reference) after PTLAS & LightWorld timeline join
-        rtxdi.recordDirectLighting(cmd, currentFrame, frameNumber, frameData.frameRootAddress(currentFrame),
-                                   gbuffer.resolvedColorImage(), tracyContext);
+        if (directRunsThisFrame) {
+            rtxdi.recordDirectLighting(cmd, currentFrame, frameNumber, frameData.frameRootAddress(currentFrame),
+                                       gbuffer.resolvedColorImage(), tracyContext);
+        }
+
+        // 8b2. M4.1 full-resolution raw uncorrelated 1-bounce (or multi-bounce reference) indirect path tracing
+        if (indirectRunsThisFrame) {
+            const IndirectTraceInputs ptInputs{
+                .frameRootAddress = frameData.frameRootAddress(currentFrame),
+                .worldLightsAddress = rtxdi.worldLightsAddress(frameNumber),
+                .totalLightCount = rtxdi.totalLightCount(),
+                .directRadianceSampled = directRunsThisFrame ? rtxdi.directRadianceSampledHeapIndex() : kNoneIndex,
+                .resolvedColorImage = gbuffer.resolvedColorImage(),
+                .sunToLight = rtxdi.activeSunToLightDir(),
+                .sunRadiance = rtxdi.activeSunRadiance(),
+                .demodExposure = rtxdi.settings.demodExposure,
+                .directActive = directRunsThisFrame,
+                .writeNrdDemod = runNrdThisFrame && (activeDenoiserMode != DenoiserMode::NrdReference),
+                .writeDebugView = (debugView.view == DebugView::RtIndirect),
+                .unbiasedAccumulation = runAccumThisFrame,
+            };
+            indirectPt.recordTrace(cmd, ptInputs, tracyContext);
+        }
 
         // 8c. Active denoiser (NRD or Accumulation runs inline; DLSS-RR runs in its own isolated primary cmdbuf)
         if (runNrdThisFrame) {
             const GBuffer::GuideView normG = gbuffer.normalRoughness(frameNumber);
             const GBuffer::GuideView motG = gbuffer.motion(frameNumber);
-            const bool hasConf = rtxdi.hasConfidenceInputsThisFrame();
+            const bool hasConf = directRunsThisFrame && rtxdi.hasConfidenceInputsThisFrame();
             const NrdEvalInputs nrdInputs{
                 .frameRootAddress = frameData.frameRootAddress(currentFrame),
-                .rawDiffHitDistSampled = rtxdi.diffuseHitDistSampledHeapIndex(),
-                .rawSpecHitDistSampled = rtxdi.specularHitDistSampledHeapIndex(),
-                .noisyColorSampled = rtxdi.directRadianceSampledHeapIndex(),
+                .rawDiffHitDistSampled = directRunsThisFrame ? rtxdi.diffuseHitDistSampledHeapIndex() : kNoneIndex,
+                .rawSpecHitDistSampled = directRunsThisFrame ? rtxdi.specularHitDistSampledHeapIndex() : kNoneIndex,
+                .indirectDiffHitDistSampled =
+                    indirectRunsThisFrame ? indirectPt.indirectDemodDiffSampledHeapIndex() : kNoneIndex,
+                .indirectSpecHitDistSampled =
+                    indirectRunsThisFrame ? indirectPt.indirectDemodSpecSampledHeapIndex() : kNoneIndex,
+                .noisyColorSampled = activeNoisySampledIdx,
                 .normalRoughnessImage = normG.image,
                 .normalRoughnessView = normG.view,
                 .motionImage = motG.image,
@@ -1386,7 +1459,7 @@ void Renderer::recordPostRtLightingAndDenoise(const vk::raii::CommandBuffer& cmd
                 .prevJitter = camera.cameraData.prevJitterOffset,
                 .demodExposure = rtxdi.settings.demodExposure,
                 .frameNumber = frameNumber,
-                .historyValid = rtxdi.hasConfidenceHistoryThisFrame(),
+                .historyValid = hasConf && rtxdi.hasConfidenceHistoryThisFrame(),
                 .reset = denoiserResetNextFrame,
             };
             nrd.recordDenoise(cmd, currentFrame, nrdInputs, tracyContext);

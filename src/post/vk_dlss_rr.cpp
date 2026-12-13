@@ -457,6 +457,12 @@ void DlssRayReconstruction::recordEvaluate(const vk::raii::CommandBuffer& isolat
                              activeRenderExtent, vk::ImageAspectFlagBits::eColor, false);
     NVSDK_NGX_Resource_VK motionIn = makeNgxImageResource(inputs.motionImage, inputs.motionView, inputs.motionFormat,
                                                           activeRenderExtent, vk::ImageAspectFlagBits::eColor, false);
+    NVSDK_NGX_Resource_VK specHitDistIn{};
+    const bool hasSpecHitDist = (inputs.specHitDistImage != vk::Image{} && inputs.specHitDistView != vk::ImageView{});
+    if (hasSpecHitDist) {
+        specHitDistIn = makeNgxImageResource(inputs.specHitDistImage, inputs.specHitDistView, inputs.specHitDistFormat,
+                                             activeRenderExtent, vk::ImageAspectFlagBits::eColor, false);
+    }
 
     NVSDK_NGX_VK_DLSSD_Eval_Params evalParams{};
     evalParams.pInColor = &colorIn;
@@ -467,6 +473,9 @@ void DlssRayReconstruction::recordEvaluate(const vk::raii::CommandBuffer& isolat
     evalParams.pInSpecularAlbedo = &specIn;
     evalParams.pInNormals = &normalRoughIn;
     evalParams.pInRoughness = &normalRoughIn;
+    if (hasSpecHitDist) {
+        evalParams.pInSpecularHitDistance = &specHitDistIn;
+    }
 
     // NGX expects the pixel shift applied to projection (-jitter when primary samples are at pixel + jitter)
     evalParams.InJitterOffsetX = -inputs.jitterOffset.x;

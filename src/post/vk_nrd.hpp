@@ -56,9 +56,11 @@ struct NrdEvalInputs
 {
     vk::DeviceAddress frameRootAddress = 0;
 
-    // Raw demodulated RTXDI diffuse/specular + hit distance (renderExtent, RGBA16F, eShaderReadOnlyOptimal)
+    // Raw demodulated RTXDI direct + optional indirect diffuse/specular + hit distance (renderExtent, RGBA16F)
     uint32_t rawDiffHitDistSampled = kNoneIndex;
     uint32_t rawSpecHitDistSampled = kNoneIndex;
+    uint32_t indirectDiffHitDistSampled = kNoneIndex;
+    uint32_t indirectSpecHitDistSampled = kNoneIndex;
     uint32_t noisyColorSampled = kNoneIndex;
 
     // §9.2 guide views (renderExtent, eShaderReadOnlyOptimal)

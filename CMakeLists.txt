@@ -300,6 +300,7 @@ engine_add_slang_pass(
     ENTRIES rtxdiStreamingRisMain rtxdiInitialSampleMain rtxdiTemporalMain rtxdiSpatialMain rtxdiShadeMain rtxdiReferenceMain
     FLAGS -I "${CMAKE_SOURCE_DIR}/ThirdParty/_deps/src/rtxdi/Include" -warnings-disable 30081
 )
+engine_add_slang_pass(passes/pathtrace.slang ENTRIES pathtraceMain)
 engine_add_slang_pass(passes/accumulate.slang ENTRIES accumulateMain)
 engine_add_slang_pass(
     passes/nrd_pack.slang

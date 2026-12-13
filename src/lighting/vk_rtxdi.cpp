@@ -454,8 +454,22 @@ void RtxdiDirectLighting::rebuildLightMapIfNeeded(const LightStore& lightStore, 
     invalidateHistory();
 }
 
+glm::vec3 RtxdiDirectLighting::activeSunToLightDir() const noexcept
+{
+    return -computeSunTravelDirection(settings.fallbackSun.elevationDeg, settings.fallbackSun.azimuthDeg);
+}
+
+glm::vec3 RtxdiDirectLighting::activeSunRadiance() const noexcept
+{
+    if (!fallbackSunActive || settings.fallbackSun.intensity <= 0.0f) {
+        return glm::vec3(0.0f);
+    }
+    return settings.fallbackSun.color * settings.fallbackSun.intensity;
+}
+
 void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, vk::Extent2D renderExtent,
-                                     const LightStore& lightStore, uint64_t sceneVersion, DebugView activeDebugView)
+                                     const LightStore& lightStore, uint64_t sceneVersion, DebugView activeDebugView,
+                                     bool needWorldLights)
 {
     ZoneScopedN("RtxdiDirectLighting::beginFrame");
 
@@ -465,14 +479,42 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
         confidenceWrittenThisFrame = false;
         confidenceHistoryValidThisFrame = false;
         prevMode = DirectLightingMode::Off;
-        lastStats = DirectLightingStats{
-            .activeMode = DirectLightingMode::Off,
-            .sceneLightCount = lightStore.uploadedCount(),
-        };
+
+        // Still prepare worldLights when indirect PT runs with direct lighting disabled
+        if (needWorldLights && renderExtent.width > 0 && renderExtent.height > 0) {
+            rebuildLightMapIfNeeded(lightStore, sceneVersion);
+            const uint32_t sceneCount = lightStore.uploadedCount();
+            fallbackSunActive =
+                settings.fallbackSun.forceEnabled || (settings.fallbackSun.autoWhenNoSceneLights && sceneCount == 0u);
+            const uint32_t localCount = sceneLocalCount;
+            const uint32_t infiniteCount = sceneInfiniteCount + (fallbackSunActive ? 1u : 0u);
+            currTotalLightCount = localCount + infiniteCount;
+            if (currTotalLightCount > worldLightCapacity) {
+                device.vkdevice.waitIdle();
+                ensureWorldLightCapacity(currTotalLightCount);
+            }
+            worldLightsActiveThisFrame = (currTotalLightCount > 0u);
+            lastStats = DirectLightingStats{
+                .activeMode = DirectLightingMode::Off,
+                .sceneLightCount = sceneCount,
+                .localLightCount = localCount,
+                .infiniteLightCount = infiniteCount,
+                .totalLightCount = currTotalLightCount,
+                .fallbackSunActive = fallbackSunActive,
+            };
+        } else {
+            worldLightsActiveThisFrame = false;
+            currTotalLightCount = 0u;
+            lastStats = DirectLightingStats{
+                .activeMode = DirectLightingMode::Off,
+                .sceneLightCount = lightStore.uploadedCount(),
+            };
+        }
         return;
     }
 
     activeThisFrame = true;
+    worldLightsActiveThisFrame = true;
     if (renderExtent != extent) {
         recreate(renderExtent);
     }
@@ -691,7 +733,7 @@ void RtxdiDirectLighting::recordLightWorld(const vk::raii::CommandBuffer& cmd, u
                                            vk::DeviceAddress frameRootAddress, bool onAsyncQueue,
                                            [[maybe_unused]] VkTracyContext* tracyCtx) const
 {
-    if (!activeThisFrame || currTotalLightCount == 0u || *lightWorldShader == nullptr) {
+    if (!worldLightsActiveThisFrame || currTotalLightCount == 0u || *lightWorldShader == nullptr) {
         return;
     }
 

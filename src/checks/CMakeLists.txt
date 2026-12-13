@@ -4,6 +4,7 @@ set(CHECKS_SOURCES
     check_suite_brdf.cpp
     check_suite_denoiser.cpp
     check_suite_direct.cpp
+    check_suite_indirect.cpp
     check_suite_pbr.cpp
     check_suite_post.cpp
     check_suite_ptlas.cpp
