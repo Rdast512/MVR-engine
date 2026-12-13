@@ -99,6 +99,7 @@ void FrameSync::createCommandBuffers()
     nrcTrainCommandBuffers.clear();
     nrcPostCommandBuffers.clear();
     dlssCommandBuffers.clear();
+    nrdCommandBuffers.clear();
     compositeCommandBuffers.clear();
     transferCommandBuffer.clear();
     computeCommandBuffers.clear();
@@ -112,6 +113,7 @@ void FrameSync::createCommandBuffers()
     nrcTrainCommandBuffers = vk::raii::CommandBuffers(vkDevice, allocInfo);
     nrcPostCommandBuffers = vk::raii::CommandBuffers(vkDevice, allocInfo);
     dlssCommandBuffers = vk::raii::CommandBuffers(vkDevice, allocInfo);
+    nrdCommandBuffers = vk::raii::CommandBuffers(vkDevice, allocInfo);
     compositeCommandBuffers = vk::raii::CommandBuffers(vkDevice, allocInfo);
     for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
         setDebugName(vkDevice, commandBuffers[i], std::format("GraphicsCommandBuffer_{}", i));
@@ -120,6 +122,7 @@ void FrameSync::createCommandBuffers()
         setDebugName(vkDevice, nrcTrainCommandBuffers[i], std::format("GraphicsNrcTrainCommandBuffer_{}", i));
         setDebugName(vkDevice, nrcPostCommandBuffers[i], std::format("GraphicsNrcPostCommandBuffer_{}", i));
         setDebugName(vkDevice, dlssCommandBuffers[i], std::format("GraphicsDlssCommandBuffer_{}", i));
+        setDebugName(vkDevice, nrdCommandBuffers[i], std::format("GraphicsNrdCommandBuffer_{}", i));
         setDebugName(vkDevice, compositeCommandBuffers[i], std::format("GraphicsCompositeCommandBuffer_{}", i));
     }
 

@@ -228,28 +228,49 @@ namespace
     struct MotionStage
     {
         const char* name;
+        DenoiserMode initialDenoiser;
         DenoiserMode denoiser;
         DirectLightingMode initialDirectMode;
         DirectLightingMode directMode;
         DirectBiasCorrection biasCorrection;
+        IndirectLightingMode indirectMode;
+        RadianceCacheMode cacheMode;
         bool enableConfidence;
         bool fastCuts;
         uint32_t totalFrames;
     };
 
-    constexpr std::array<MotionStage, 6> kMotionStages = {{
-        {"ts_relax_conf", DenoiserMode::NrdRelax, DirectLightingMode::RestirDiTemporalSpatial,
-         DirectLightingMode::RestirDiTemporalSpatial, DirectBiasCorrection::Pairwise, true, false, 20u},
-        {"ts_to_spatial_relax_conf", DenoiserMode::NrdRelax, DirectLightingMode::RestirDiTemporalSpatial,
-         DirectLightingMode::RestirDiSpatial, DirectBiasCorrection::Pairwise, true, false, 24u},
-        {"spatial_relax_raytraced", DenoiserMode::NrdRelax, DirectLightingMode::RestirDiSpatial,
-         DirectLightingMode::RestirDiSpatial, DirectBiasCorrection::Raytraced, true, false, 20u},
-        {"spatial_relax_fast_cuts", DenoiserMode::NrdRelax, DirectLightingMode::RestirDiSpatial,
-         DirectLightingMode::RestirDiSpatial, DirectBiasCorrection::Pairwise, true, true, 24u},
-        {"spatial_relax_noconf", DenoiserMode::NrdRelax, DirectLightingMode::RestirDiSpatial,
-         DirectLightingMode::RestirDiSpatial, DirectBiasCorrection::Pairwise, false, false, 20u},
-        {"spatial_reblur", DenoiserMode::NrdReblur, DirectLightingMode::RestirDiSpatial,
-         DirectLightingMode::RestirDiSpatial, DirectBiasCorrection::Pairwise, false, false, 20u},
+    constexpr std::array<MotionStage, 10> kMotionStages = {{
+        {"ts_relax_conf", DenoiserMode::NrdRelax, DenoiserMode::NrdRelax, DirectLightingMode::RestirDiTemporalSpatial,
+         DirectLightingMode::RestirDiTemporalSpatial, DirectBiasCorrection::Pairwise, IndirectLightingMode::Off,
+         RadianceCacheMode::Off, true, false, 20u},
+        {"ts_to_spatial_relax_conf", DenoiserMode::NrdRelax, DenoiserMode::NrdRelax,
+         DirectLightingMode::RestirDiTemporalSpatial, DirectLightingMode::RestirDiSpatial,
+         DirectBiasCorrection::Pairwise, IndirectLightingMode::Off, RadianceCacheMode::Off, true, false, 24u},
+        {"spatial_relax_raytraced", DenoiserMode::NrdRelax, DenoiserMode::NrdRelax, DirectLightingMode::RestirDiSpatial,
+         DirectLightingMode::RestirDiSpatial, DirectBiasCorrection::Raytraced, IndirectLightingMode::Off,
+         RadianceCacheMode::Off, true, false, 20u},
+        {"spatial_relax_fast_cuts", DenoiserMode::NrdRelax, DenoiserMode::NrdRelax, DirectLightingMode::RestirDiSpatial,
+         DirectLightingMode::RestirDiSpatial, DirectBiasCorrection::Pairwise, IndirectLightingMode::Off,
+         RadianceCacheMode::Off, true, true, 24u},
+        {"spatial_relax_noconf", DenoiserMode::NrdRelax, DenoiserMode::NrdRelax, DirectLightingMode::RestirDiSpatial,
+         DirectLightingMode::RestirDiSpatial, DirectBiasCorrection::Pairwise, IndirectLightingMode::Off,
+         RadianceCacheMode::Off, false, false, 20u},
+        {"spatial_reblur", DenoiserMode::NrdReblur, DenoiserMode::NrdReblur, DirectLightingMode::RestirDiSpatial,
+         DirectLightingMode::RestirDiSpatial, DirectBiasCorrection::Pairwise, IndirectLightingMode::Off,
+         RadianceCacheMode::Off, false, false, 20u},
+        {"dlss_to_relax_nrc_raw", DenoiserMode::DlssRR, DenoiserMode::NrdRelax, DirectLightingMode::StreamingRis,
+         DirectLightingMode::StreamingRis, DirectBiasCorrection::Basic, IndirectLightingMode::RawOneBouncePt,
+         RadianceCacheMode::Nrc, true, false, 24u},
+        {"dlss_to_relax_nrc_restirgi", DenoiserMode::DlssRR, DenoiserMode::NrdRelax,
+         DirectLightingMode::RestirDiTemporalSpatial, DirectLightingMode::RestirDiTemporalSpatial,
+         DirectBiasCorrection::Pairwise, IndirectLightingMode::RestirGi, RadianceCacheMode::Nrc, true, false, 24u},
+        {"dlss_to_reblur_nrc_restirgi", DenoiserMode::DlssRR, DenoiserMode::NrdReblur,
+         DirectLightingMode::RestirDiTemporalSpatial, DirectLightingMode::RestirDiTemporalSpatial,
+         DirectBiasCorrection::Pairwise, IndirectLightingMode::RestirGi, RadianceCacheMode::Nrc, false, false, 24u},
+        {"dlss_to_ref_nrc_raw", DenoiserMode::DlssRR, DenoiserMode::NrdReference, DirectLightingMode::StreamingRis,
+         DirectLightingMode::StreamingRis, DirectBiasCorrection::Basic, IndirectLightingMode::RawOneBouncePt,
+         RadianceCacheMode::Nrc, false, false, 24u},
     }};
 
     class DenoiserMotionCheckRunner final : public ICheckRunner
@@ -283,7 +304,10 @@ namespace
                 return;
             }
             const MotionStage& st = kMotionStages[stageIndex];
-            // Exercise mid-motion runtime switch (e.g. Temporal+Spatial -> Spatial with no denoiser reset)
+            // Exercise mid-motion runtime switch (e.g. DLSS-RR -> NRD or Temporal+Spatial -> Spatial)
+            if (stageFrame == 3u && st.initialDenoiser != st.denoiser) {
+                ctx.renderer.denoiserSettings().mode = st.denoiser;
+            }
             if (stageFrame == 6u && st.initialDirectMode != st.directMode) {
                 ctx.renderer.directLightingSettings().mode = st.directMode;
             }
@@ -392,12 +416,15 @@ namespace
             // Re-frame sunlit courtyard at each stage start so brightness/nonBlack assertions are comparable
             ctx.camera.lookAt(glm::vec3(-6.0f, 2.2f, 0.3f), glm::vec3(4.0f, 2.0f, -0.5f));
             DenoiserSettings& dn = ctx.renderer.denoiserSettings();
-            dn.mode = st.denoiser;
+            dn.mode = st.initialDenoiser;
             dn.autoApplyNrdRestirDefaults = true;
             dn.forceResetHistory = true;
             ctx.renderer.nrdSettings().enableGradientConfidence = st.enableConfidence;
             ctx.renderer.directLightingSettings().mode = st.initialDirectMode;
             ctx.renderer.directLightingSettings().biasCorrection = st.biasCorrection;
+            ctx.renderer.indirectLightingSettings().mode = st.indirectMode;
+            ctx.renderer.indirectLightingSettings().maxBounces = 1u;
+            ctx.renderer.nrcSettings().mode = st.cacheMode;
             ctx.renderer.debugView.select(DebugView::Lit);
 
             stageFrame = 0u;

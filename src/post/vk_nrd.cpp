@@ -366,6 +366,7 @@ void NrdDenoiser::release() noexcept
         instance = nullptr;
     }
     extent = vk::Extent2D{0u, 0u};
+    useConfidencePrepared = false;
     poolsCleared = false;
 }
 
@@ -804,6 +805,9 @@ void NrdDenoiser::recordConfidence(const vk::raii::CommandBuffer& cmd, const Nrd
 void NrdDenoiser::recordRemodulate(const vk::raii::CommandBuffer& cmd, const NrdEvalInputs& inputs,
                                    [[maybe_unused]] VkTracyContext* tracyCtx)
 {
+    if (!isReady()) {
+        return;
+    }
     ZoneScopedN("NrdRemodulate");
 #ifdef TRACY_ENABLE
     const bool gpuTrace = tracyCtx != nullptr && tracyCtx->isActive();
@@ -889,7 +893,7 @@ void NrdDenoiser::recordRemodulate(const vk::raii::CommandBuffer& cmd, const Nrd
     cmd.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &outToRead});
 }
 
-void NrdDenoiser::recordDenoise(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot, const NrdEvalInputs& inputs,
+void NrdDenoiser::recordPrepare(const vk::raii::CommandBuffer& cmd, const NrdEvalInputs& inputs,
                                 VkTracyContext* tracyCtx)
 {
     if (!isReady()) {
@@ -900,12 +904,20 @@ void NrdDenoiser::recordDenoise(const vk::raii::CommandBuffer& cmd, uint32_t fra
     recordPack(cmd, inputs, tracyCtx);
 
     // 2. Optional RTXDI 1/3-res gradient confidence (ReLAX + temporal resampling only)
-    const bool useConfidenceThisFrame = confidenceEnabled && (currentVariant == NrdVariant::Relax) &&
+    useConfidencePrepared = confidenceEnabled && (currentVariant == NrdVariant::Relax) &&
         inputs.currLuminanceSampled != kNoneIndex && inputs.temporalSamplePosSampled != kNoneIndex;
-    if (useConfidenceThisFrame) {
+    if (useConfidencePrepared) {
         recordConfidence(cmd, inputs, tracyCtx);
     } else {
         confidenceHistoryValid = false;
+    }
+}
+
+void NrdDenoiser::recordDispatchIsolated(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot,
+                                         const NrdEvalInputs& inputs, VkTracyContext* tracyCtx)
+{
+    if (!isReady()) {
+        return;
     }
 
     // 3. Configure NRD CommonSettings + per-variant denoiser settings
@@ -942,7 +954,7 @@ void NrdDenoiser::recordDenoise(const vk::raii::CommandBuffer& cmd, uint32_t fra
         ? nrd::AccumulationMode::CLEAR_AND_RESTART
         : (inputs.reset ? nrd::AccumulationMode::RESTART : nrd::AccumulationMode::CONTINUE);
     common.isMotionVectorInWorldSpace = false;
-    common.isHistoryConfidenceAvailable = useConfidenceThisFrame;
+    common.isHistoryConfidenceAvailable = useConfidencePrepared;
     nrd::SetCommonSettings(*instance, common);
 
     if (currentVariant == NrdVariant::Reblur) {
@@ -1147,7 +1159,4 @@ void NrdDenoiser::recordDenoise(const vk::raii::CommandBuffer& cmd, uint32_t fra
         }
         poolsCleared = true;
     }
-
-    // 5. Rebind engine descriptor heaps and remodulate denoised diffuse + specular + emissive -> denoisedOutput
-    recordRemodulate(cmd, inputs, tracyCtx);
 }

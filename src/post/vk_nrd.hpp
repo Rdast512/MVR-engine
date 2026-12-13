@@ -109,9 +109,15 @@ public:
     // Releases every NRD GPU allocation (0 MB VRAM, 0.00 ms when switched to DLSS-RR or Off).
     void release() noexcept;
 
-    // Runs nrd_pack -> optional rtxdi_confidence -> NRD compute dispatches -> rebind heaps -> nrd_remodulate.
-    void recordDenoise(const vk::raii::CommandBuffer& cmd, uint32_t frameSlot, const NrdEvalInputs& inputs,
-                       VkTracyContext* tracyCtx);
+    // Stage 1 (engine descriptor-heap cmdbuf): runs nrd_pack + optional rtxdi_confidence.
+    void recordPrepare(const vk::raii::CommandBuffer& cmd, const NrdEvalInputs& inputs, VkTracyContext* tracyCtx);
+
+    // Stage 2 (isolated legacy cmdbuf): runs NRD's Vulkan compute pipelines & descriptor sets with no heap commands.
+    void recordDispatchIsolated(const vk::raii::CommandBuffer& isolatedCmd, uint32_t frameSlot,
+                                const NrdEvalInputs& inputs, VkTracyContext* tracyCtx);
+
+    // Stage 3 (fresh post-NRD descriptor-heap cmdbuf): rebinds heaps and remodulates into denoisedOutput.
+    void recordRemodulate(const vk::raii::CommandBuffer& cmd, const NrdEvalInputs& inputs, VkTracyContext* tracyCtx);
 
     [[nodiscard]] bool isReady() const noexcept { return instance != nullptr && denoisedOutput.image != nullptr; }
     [[nodiscard]] vk::Extent2D activeExtent() const noexcept { return extent; }
@@ -150,7 +156,6 @@ private:
 
     void recordPack(const vk::raii::CommandBuffer& cmd, const NrdEvalInputs& inputs, VkTracyContext* tracyCtx);
     void recordConfidence(const vk::raii::CommandBuffer& cmd, const NrdEvalInputs& inputs, VkTracyContext* tracyCtx);
-    void recordRemodulate(const vk::raii::CommandBuffer& cmd, const NrdEvalInputs& inputs, VkTracyContext* tracyCtx);
 
     const Device& device;
     const VkAllocator& allocator;
@@ -169,6 +174,7 @@ private:
     NrdVariant currentVariant = NrdVariant::Reblur;
     bool confidenceEnabled = false;
     bool confidenceHistoryValid = false;
+    bool useConfidencePrepared = false;
     bool poolsCleared = false;
 
     uint32_t cbSamplersSpace = 0;

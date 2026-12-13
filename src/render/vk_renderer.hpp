@@ -218,6 +218,7 @@ private:
     void recordPostNrcResolveAndDenoise(const vk::raii::CommandBuffer& cmd);
     void recordCombineAndDenoise(const vk::raii::CommandBuffer& cmd);
     void recordCompositeAndPresent(vk::raii::CommandBuffer& cmd, uint32_t imageIndex);
+    [[nodiscard]] NrdEvalInputs buildNrdEvalInputs() const noexcept;
     void computeSceneBounds(glm::vec3& outMin, glm::vec3& outMax) const noexcept;
     void createVisResources();
     void createDepthResources();

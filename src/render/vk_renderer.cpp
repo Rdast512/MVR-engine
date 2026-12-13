@@ -977,6 +977,10 @@ void Renderer::drawFrame()
 
     if (camera.movedThisFrame() || lightingChanged) {
         accumSampleCount = 0u;
+        // NRD Reference is a static 1/N running average without motion vectors; reset immediately on camera motion
+        if (activeDenoiserMode == DenoiserMode::NrdReference) {
+            denoiserResetNextFrame = true;
+        }
     }
     if (lightingChanged) {
         denoiserResetNextFrame = true;
@@ -1128,7 +1132,9 @@ void Renderer::drawFrame()
     auto& nrcTrainCmd = frameSync.nrcTrainCommandBuffers[currentFrame];
     auto& nrcPostCmd = frameSync.nrcPostCommandBuffers[currentFrame];
     auto& dlssCmd = frameSync.dlssCommandBuffers[currentFrame];
+    auto& nrdCmd = frameSync.nrdCommandBuffers[currentFrame];
     auto& compositeCmd = frameSync.compositeCommandBuffers[currentFrame];
+    const bool isolatePostDenoise = runDlssThisFrame || runNrdThisFrame;
 
     const auto recordIsolatedDlss = [&]()
     {
@@ -1174,6 +1180,21 @@ void Renderer::drawFrame()
         compositeCmd.end();
     };
 
+    const auto recordIsolatedNrd = [&]()
+    {
+        const NrdEvalInputs nrdInputs = buildNrdEvalInputs();
+        nrdCmd.reset();
+        nrdCmd.begin({});
+        nrd.recordDispatchIsolated(nrdCmd, currentFrame, nrdInputs, tracyContext);
+        nrdCmd.end();
+
+        compositeCmd.reset();
+        compositeCmd.begin({});
+        nrd.recordRemodulate(compositeCmd, nrdInputs, tracyContext);
+        recordCompositeAndPresent(compositeCmd, imageIndex);
+        compositeCmd.end();
+    };
+
     if (asyncActiveThisFrame) {
         auto& computeCmd = frameSync.computeCommandBuffers[currentFrame];
         auto& postCmd = frameSync.postRtCommandBuffers[currentFrame];
@@ -1209,14 +1230,14 @@ void Renderer::drawFrame()
                 nrcPostCmd.reset();
                 nrcPostCmd.begin({});
                 recordPostNrcResolveAndDenoise(nrcPostCmd);
-                if (!runDlssThisFrame) {
+                if (!isolatePostDenoise) {
                     recordCompositeAndPresent(nrcPostCmd, imageIndex);
                 }
                 nrcPostCmd.end();
             } else {
                 postCmd.begin({});
                 recordPostRtLightingAndDenoise(postCmd);
-                if (!runDlssThisFrame) {
+                if (!isolatePostDenoise) {
                     recordCompositeAndPresent(postCmd, imageIndex);
                 }
                 postCmd.end();
@@ -1224,6 +1245,8 @@ void Renderer::drawFrame()
 
             if (runDlssThisFrame) {
                 recordIsolatedDlss();
+            } else if (runNrdThisFrame) {
+                recordIsolatedNrd();
             }
         }
 
@@ -1268,6 +1291,9 @@ void Renderer::drawFrame()
         }
         if (runDlssThisFrame) {
             postCmdInfos[postCmdCount++] = {.commandBuffer = *dlssCmd};
+            postCmdInfos[postCmdCount++] = {.commandBuffer = *compositeCmd};
+        } else if (runNrdThisFrame) {
+            postCmdInfos[postCmdCount++] = {.commandBuffer = *nrdCmd};
             postCmdInfos[postCmdCount++] = {.commandBuffer = *compositeCmd};
         }
 
@@ -1324,7 +1350,7 @@ void Renderer::drawFrame()
             recordAsyncComputePasses(preCmd, false);
             if (!runNrcThisFrame) {
                 recordPostRtLightingAndDenoise(preCmd);
-                if (!runDlssThisFrame) {
+                if (!isolatePostDenoise) {
                     recordCompositeAndPresent(preCmd, imageIndex);
                 }
             }
@@ -1349,7 +1375,7 @@ void Renderer::drawFrame()
                 nrcPostCmd.reset();
                 nrcPostCmd.begin({});
                 recordPostNrcResolveAndDenoise(nrcPostCmd);
-                if (!runDlssThisFrame) {
+                if (!isolatePostDenoise) {
                     recordCompositeAndPresent(nrcPostCmd, imageIndex);
                 }
                 nrcPostCmd.end();
@@ -1357,6 +1383,8 @@ void Renderer::drawFrame()
 
             if (runDlssThisFrame) {
                 recordIsolatedDlss();
+            } else if (runNrdThisFrame) {
+                recordIsolatedNrd();
             }
         }
         frameSync.slotAsyncDoneValue[currentFrame] = 0;
@@ -1376,6 +1404,9 @@ void Renderer::drawFrame()
         }
         if (runDlssThisFrame) {
             cmdInfos[cmdCount++] = {.commandBuffer = *dlssCmd};
+            cmdInfos[cmdCount++] = {.commandBuffer = *compositeCmd};
+        } else if (runNrdThisFrame) {
+            cmdInfos[cmdCount++] = {.commandBuffer = *nrdCmd};
             cmdInfos[cmdCount++] = {.commandBuffer = *compositeCmd};
         }
         // eAllCommands covers TransitionToPresent's dstStage=eNone layout transition before present
@@ -1963,6 +1994,39 @@ void Renderer::recordPostNrcResolveAndDenoise(const vk::raii::CommandBuffer& cmd
     recordCombineAndDenoise(cmd);
 }
 
+NrdEvalInputs Renderer::buildNrdEvalInputs() const noexcept
+{
+    const bool writeNrdDemod = runNrdThisFrame && (activeDenoiserMode != DenoiserMode::NrdReference);
+    const GBuffer::GuideView normG = gbuffer.normalRoughness(frameNumber);
+    const GBuffer::GuideView motG = gbuffer.motion(frameNumber);
+    const bool hasConf = directRunsThisFrame && rtxdi.hasConfidenceInputsThisFrame();
+    return NrdEvalInputs{
+        .frameRootAddress = frameData.frameRootAddress(currentFrame),
+        .rawDiffHitDistSampled = writeNrdDemod ? combinePass.combinedDemodDiffSampledHeapIndex() : kNoneIndex,
+        .rawSpecHitDistSampled = writeNrdDemod ? combinePass.combinedDemodSpecSampledHeapIndex() : kNoneIndex,
+        .indirectDiffHitDistSampled = kNoneIndex,
+        .indirectSpecHitDistSampled = kNoneIndex,
+        .noisyColorSampled = activeNoisySampledIdx,
+        .normalRoughnessImage = normG.image,
+        .normalRoughnessView = normG.view,
+        .motionImage = motG.image,
+        .motionView = motG.view,
+        .currLuminanceSampled = hasConf ? rtxdi.luminanceSampledHeapIndex(frameNumber) : kNoneIndex,
+        .prevLuminanceSampled = hasConf ? rtxdi.prevLuminanceSampledHeapIndex(frameNumber) : kNoneIndex,
+        .temporalSamplePosSampled = hasConf ? rtxdi.temporalSamplePosSampledHeapIndex() : kNoneIndex,
+        .view = camera.cameraData.view,
+        .prevView = camera.framePrevView,
+        .proj = camera.cameraData.proj,
+        .prevProj = camera.framePrevProj,
+        .jitter = camera.cameraData.jitterOffset,
+        .prevJitter = camera.cameraData.prevJitterOffset,
+        .demodExposure = rtxdi.settings.demodExposure,
+        .frameNumber = frameNumber,
+        .historyValid = hasConf && rtxdi.hasConfidenceHistoryThisFrame(),
+        .reset = denoiserResetNextFrame,
+    };
+}
+
 void Renderer::recordCombineAndDenoise(const vk::raii::CommandBuffer& cmd)
 {
     const bool writeNrdDemod = runNrdThisFrame && (activeDenoiserMode != DenoiserMode::NrdReference);
@@ -1994,35 +2058,7 @@ void Renderer::recordCombineAndDenoise(const vk::raii::CommandBuffer& cmd)
     combinePass.recordCombine(cmd, combineInputs, tracyContext);
 
     if (runNrdThisFrame) {
-        const GBuffer::GuideView normG = gbuffer.normalRoughness(frameNumber);
-        const GBuffer::GuideView motG = gbuffer.motion(frameNumber);
-        const bool hasConf = directRunsThisFrame && rtxdi.hasConfidenceInputsThisFrame();
-        const NrdEvalInputs nrdInputs{
-            .frameRootAddress = frameData.frameRootAddress(currentFrame),
-            .rawDiffHitDistSampled = writeNrdDemod ? combinePass.combinedDemodDiffSampledHeapIndex() : kNoneIndex,
-            .rawSpecHitDistSampled = writeNrdDemod ? combinePass.combinedDemodSpecSampledHeapIndex() : kNoneIndex,
-            .indirectDiffHitDistSampled = kNoneIndex,
-            .indirectSpecHitDistSampled = kNoneIndex,
-            .noisyColorSampled = activeNoisySampledIdx,
-            .normalRoughnessImage = normG.image,
-            .normalRoughnessView = normG.view,
-            .motionImage = motG.image,
-            .motionView = motG.view,
-            .currLuminanceSampled = hasConf ? rtxdi.luminanceSampledHeapIndex(frameNumber) : kNoneIndex,
-            .prevLuminanceSampled = hasConf ? rtxdi.prevLuminanceSampledHeapIndex(frameNumber) : kNoneIndex,
-            .temporalSamplePosSampled = hasConf ? rtxdi.temporalSamplePosSampledHeapIndex() : kNoneIndex,
-            .view = camera.cameraData.view,
-            .prevView = camera.framePrevView,
-            .proj = camera.cameraData.proj,
-            .prevProj = camera.framePrevProj,
-            .jitter = camera.cameraData.jitterOffset,
-            .prevJitter = camera.cameraData.prevJitterOffset,
-            .demodExposure = rtxdi.settings.demodExposure,
-            .frameNumber = frameNumber,
-            .historyValid = hasConf && rtxdi.hasConfidenceHistoryThisFrame(),
-            .reset = denoiserResetNextFrame,
-        };
-        nrd.recordDenoise(cmd, currentFrame, nrdInputs, tracyContext);
+        nrd.recordPrepare(cmd, buildNrdEvalInputs(), tracyContext);
     } else if (runAccumThisFrame) {
         recordAccumulate(cmd);
     }

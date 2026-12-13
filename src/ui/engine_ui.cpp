@@ -390,19 +390,33 @@ EngineUi::PendingAction EngineUi::drawFrame(
         ImGui::SetNextWindowPos(kWindowPos, ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowSize(kWindowSize, ImGuiCond_FirstUseEver);
         if (ImGui::Begin("Engine")) {
-            drawLoadPanel();
-            drawLoadedModelsPanel();
-            drawAssetsPanel();
-            drawDebugViewPanel(debugView, availableDebugFeatures);
-            drawLightingPresetsPanel(activePreset, cullingSettings, asyncSettings, asyncStatus, directSettings,
-                                     indirectSettings, nrcSettings, nrcStats, sharcStats, denoiserSettings,
-                                     denoiserStatus, postSettings);
-            drawDirectLightingPanel(directSettings, directStats);
-            drawIndirectLightingPanel(indirectSettings, indirectStats, restirGiSettings, restirGiStats);
-            drawRadianceCachePanel(nrcSettings, nrcStats, sharcSettings, sharcStats);
-            drawDenoiserPanel(denoiserSettings, nrdSettings, denoiserStatus);
-            drawPostProcessPanel(postSettings, postStats);
-            drawCullingPanel(cullingSettings, cullingStats, asyncSettings, asyncStatus, ptlasStats);
+            // scope each collapsing panel to its own ImGui ID so shared quick-toggle labels never collide
+            const auto runPanel = [](const char* id, auto&& drawFn)
+            {
+                ImGui::PushID(id);
+                drawFn();
+                ImGui::PopID();
+            };
+            runPanel("Load", [&]() { drawLoadPanel(); });
+            runPanel("LoadedModels", [&]() { drawLoadedModelsPanel(); });
+            runPanel("Assets", [&]() { drawAssetsPanel(); });
+            runPanel("DebugView", [&]() { drawDebugViewPanel(debugView, availableDebugFeatures); });
+            runPanel("Presets",
+                     [&]()
+                     {
+                         drawLightingPresetsPanel(activePreset, cullingSettings, asyncSettings, asyncStatus,
+                                                  directSettings, indirectSettings, nrcSettings, nrcStats, sharcStats,
+                                                  denoiserSettings, denoiserStatus, postSettings);
+                     });
+            runPanel("DirectLighting", [&]() { drawDirectLightingPanel(directSettings, directStats); });
+            runPanel("IndirectLighting", [&]()
+                     { drawIndirectLightingPanel(indirectSettings, indirectStats, restirGiSettings, restirGiStats); });
+            runPanel("RadianceCache",
+                     [&]() { drawRadianceCachePanel(nrcSettings, nrcStats, sharcSettings, sharcStats); });
+            runPanel("Denoiser", [&]() { drawDenoiserPanel(denoiserSettings, nrdSettings, denoiserStatus); });
+            runPanel("PostProcess", [&]() { drawPostProcessPanel(postSettings, postStats); });
+            runPanel("Culling", [&]()
+                     { drawCullingPanel(cullingSettings, cullingStats, asyncSettings, asyncStatus, ptlasStats); });
         }
         ImGui::End();
     }

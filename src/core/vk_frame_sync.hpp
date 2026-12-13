@@ -57,7 +57,9 @@ public:
     std::vector<vk::raii::CommandBuffer> nrcPostCommandBuffers;
     // isolated primary command buffer for NGX DLSS-RR driver-heap evaluation (M3 §4)
     std::vector<vk::raii::CommandBuffer> dlssCommandBuffers;
-    // graphics post-DLSS composite + ImGui + present transition (rebinds engine descriptor heaps immediately)
+    // isolated primary command buffer for NRD legacy compute pipelines & descriptor sets
+    std::vector<vk::raii::CommandBuffer> nrdCommandBuffers;
+    // graphics post-denoiser remodulate/composite + ImGui + present transition (rebinds engine descriptor heaps)
     std::vector<vk::raii::CommandBuffer> compositeCommandBuffers;
     std::vector<vk::raii::CommandBuffer> transferCommandBuffer;
     std::vector<vk::raii::CommandBuffer> computeCommandBuffers;
