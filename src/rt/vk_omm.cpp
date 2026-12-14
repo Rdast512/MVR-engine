@@ -202,25 +202,7 @@ namespace
         std::vector<glm::vec2> triangleUvs; // 3 * triangleCount in final cluster-then-triangle order
     };
 
-    struct BakedPrimitive
-    {
-        uint32_t primitiveIndex = 0;
-        uint32_t triangleCount = 0;
-        std::vector<uint32_t> clusterFirstTriangle;
-
-        std::vector<uint8_t> arrayData;
-        std::vector<ommCpuOpacityMicromapDesc> descArray;
-        std::vector<vk::MicromapUsageEXT> usages;
-        std::vector<uint8_t> indexBytes;
-        uint32_t indexStride = 0;
-        uint32_t format = 0;
-        uint32_t specialTransparent = 0;
-        uint32_t specialOpaque = 0;
-        uint32_t specialUnknownTransparent = 0;
-        uint32_t specialUnknownOpaque = 0;
-        std::array<uint32_t, 13> subdivHistogram{};
-        bool valid = false;
-    };
+    using BakedPrimitive = BakedPrimitiveOmm;
 
     void fillConstantSpecialIndices(BakedPrimitive& out, const AlphaPrimJob& job, ommSpecialIndex specialIndex,
                                     uint32_t ommFormatValue)
@@ -375,7 +357,9 @@ namespace
             desc->descArray != nullptr) {
             out.arrayData.resize(desc->arrayDataSize);
             std::memcpy(out.arrayData.data(), desc->arrayData, desc->arrayDataSize);
-            out.descArray.assign(desc->descArray, desc->descArray + desc->descArrayCount);
+            out.descArray.resize(desc->descArrayCount);
+            std::memcpy(out.descArray.data(), desc->descArray,
+                        static_cast<size_t>(desc->descArrayCount) * sizeof(vk::MicromapTriangleEXT));
 
             out.usages.reserve(desc->descArrayHistogramCount);
             for (uint32_t h = 0; h < desc->descArrayHistogramCount; ++h) {
@@ -427,6 +411,24 @@ OmmBakeConfig OmmBakeConfig::fromEnv()
         }
     }
     return cfg;
+}
+
+uint64_t OmmBakeConfig::configHash() const noexcept
+{
+    uint64_t h = 14695981039346656037ull;
+    const auto mix = [&h](uint64_t v) noexcept
+    {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    mix(enabled ? 1ull : 0ull);
+    mix(static_cast<uint64_t>(format));
+    mix(maxSubdivisionLevel);
+    uint32_t scaleBits = 0;
+    std::memcpy(&scaleBits, &dynamicSubdivisionScale, sizeof(scaleBits));
+    mix(scaleBits);
+    mix(static_cast<uint64_t>(maxArrayDataSizeBytes));
+    return h;
 }
 
 ModelOmmData::~ModelOmmData() { destroy(); }
@@ -503,16 +505,12 @@ void ModelOmmData::destroy() noexcept
     gpuBuildMs = 0.0;
 }
 
-ModelOmmData buildModelOmm(const Device& device, const VkAllocator& allocator, FrameSync& frameSync,
-                           const ModelOmmInput& input)
+BakedModelOmm bakeModelOmmCpu(const Device& device, const ModelOmmInput& input)
 {
-    ZoneScopedN("Omm::buildModel");
-    ModelOmmData result;
-    result.allocator = allocator.allocator;
-    result.primitives.resize(input.modelPrimitives.size());
-
+    ZoneScopedN("Omm::bakeModelCpu");
+    BakedModelOmm bakedModel{};
     if (!input.config.enabled || input.modelPrimitives.empty() || input.scratchMeshlets.empty()) {
-        return result;
+        return bakedModel;
     }
 
     const ommFormat ommFmt =
@@ -595,12 +593,13 @@ ModelOmmData buildModelOmm(const Device& device, const VkAllocator& allocator, F
     }
 
     if (jobs.empty()) {
-        return result;
+        return bakedModel;
     }
 
     // 2. Bake each alpha primitive in parallel (each worker owns its own ommBaker + ommCpuTexture, zero shared state).
     const auto cpuStart = std::chrono::steady_clock::now();
-    std::vector<BakedPrimitive> baked(jobs.size());
+    std::vector<BakedPrimitive>& baked = bakedModel.primitives;
+    baked.resize(jobs.size());
     std::vector<size_t> texturedJobs;
     texturedJobs.reserve(jobs.size());
 
@@ -684,7 +683,43 @@ ModelOmmData buildModelOmm(const Device& device, const VkAllocator& allocator, F
         }
     }
     const auto cpuEnd = std::chrono::steady_clock::now();
-    result.cpuBakeMs = std::chrono::duration<double, std::milli>(cpuEnd - cpuStart).count();
+    bakedModel.cpuBakeMs = std::chrono::duration<double, std::milli>(cpuEnd - cpuStart).count();
+
+    // CLAS disables OMM evaluation when opacityMicromapArray == 0; synthesize a minimal 1-entry level-0
+    // micromap for special-indices-only primitives that contain non-opaque triangles so -1 indices take effect.
+    for (BakedPrimitive& bp : baked) {
+        if (bp.valid && bp.descArray.empty() && bp.specialOpaque < bp.triangleCount) {
+            bp.arrayData = {0u};
+            bp.descArray = {vk::MicromapTriangleEXT{
+                .dataOffset = 0u,
+                .subdivisionLevel = 0u,
+                .format = static_cast<uint16_t>(bp.format),
+            }};
+            bp.usages = {vk::MicromapUsageEXT{
+                .count = 1u,
+                .subdivisionLevel = 0u,
+                .format = bp.format,
+            }};
+            bp.subdivHistogram[0] += 1u;
+        }
+    }
+    return bakedModel;
+}
+
+ModelOmmData buildModelOmmFromBaked(const Device& device, const VkAllocator& allocator, FrameSync& frameSync,
+                                    std::string_view modelName, uint32_t primitiveCount,
+                                    const BakedModelOmm& bakedModel)
+{
+    ZoneScopedN("Omm::buildModelFromBaked");
+    ModelOmmData result;
+    result.allocator = allocator.allocator;
+    result.primitives.resize(primitiveCount);
+    result.cpuBakeMs = bakedModel.cpuBakeMs;
+
+    const std::vector<BakedPrimitive>& baked = bakedModel.primitives;
+    if (baked.empty() || primitiveCount == 0u) {
+        return result;
+    }
 
     // 3. Query VkMicromapEXT build sizes and pack GPU upload, storage, scratch, and index buffer layouts.
     const auto gpuStart = std::chrono::steady_clock::now();
@@ -710,25 +745,9 @@ ModelOmmData buildModelOmm(const Device& device, const VkAllocator& allocator, F
     vk::DeviceSize totalIndexBytes = 0;
 
     for (size_t i = 0; i < baked.size(); ++i) {
-        BakedPrimitive& bp = baked[i];
-        if (!bp.valid) {
+        const BakedPrimitive& bp = baked[i];
+        if (!bp.valid || bp.primitiveIndex >= primitiveCount) {
             continue;
-        }
-        // CLAS disables OMM evaluation when opacityMicromapArray == 0; synthesize a minimal 1-entry level-0
-        // micromap for special-indices-only primitives that contain non-opaque triangles so -1 indices take effect.
-        if (bp.descArray.empty() && bp.specialOpaque < bp.triangleCount) {
-            bp.arrayData = {0u};
-            bp.descArray = {ommCpuOpacityMicromapDesc{
-                .offset = 0u,
-                .subdivisionLevel = 0u,
-                .format = static_cast<uint16_t>(bp.format),
-            }};
-            bp.usages = {vk::MicromapUsageEXT{
-                .count = 1u,
-                .subdivisionLevel = 0u,
-                .format = bp.format,
-            }};
-            bp.subdivHistogram[0] += 1u;
         }
 
         result.alphaPrimitiveCount += 1u;
@@ -791,7 +810,7 @@ ModelOmmData buildModelOmm(const Device& device, const VkAllocator& allocator, F
                          vk::BufferUsageFlagBits2::eShaderDeviceAddress | vk::BufferUsageFlagBits2::eTransferDst,
                      vk::MemoryPropertyFlagBits::eDeviceLocal, result.indexBuffer, result.indexBufferMemory,
                      allocator.allocator, device.vkdevice, device.queueFamilyIndices,
-                     std::format("OmmIndexBuf_{}", input.modelName), 0, 16u);
+                     std::format("OmmIndexBuf_{}", modelName), 0, 16u);
         result.indexBufferAddress = device.vkdevice.getBufferAddress({.buffer = *result.indexBuffer});
         result.indexBufferBytes = indexAllocBytes;
         tracyResourceAlloc(static_cast<VkBuffer>(*result.indexBuffer), static_cast<size_t>(indexAllocBytes),
@@ -804,7 +823,7 @@ ModelOmmData buildModelOmm(const Device& device, const VkAllocator& allocator, F
                      vk::BufferUsageFlagBits2::eMicromapStorageEXT | vk::BufferUsageFlagBits2::eShaderDeviceAddress,
                      vk::MemoryPropertyFlagBits::eDeviceLocal, result.micromapStorage, result.micromapStorageMemory,
                      allocator.allocator, device.vkdevice, device.queueFamilyIndices,
-                     std::format("OmmStorage_{}", input.modelName), 0, kMicromapAlignment);
+                     std::format("OmmStorage_{}", modelName), 0, kMicromapAlignment);
         result.micromapStorageAddress = device.vkdevice.getBufferAddress({.buffer = *result.micromapStorage});
         result.micromapStorageBytes = storageAllocBytes;
         tracyResourceAlloc(static_cast<VkBuffer>(*result.micromapStorage), static_cast<size_t>(storageAllocBytes),
@@ -821,7 +840,7 @@ ModelOmmData buildModelOmm(const Device& device, const VkAllocator& allocator, F
             };
             result.micromaps.emplace_back(device.vkdevice, createInfo);
             setDebugName(device.vkdevice, result.micromaps.back(),
-                         std::format("Omm_{}_prim{}", input.modelName, baked[plan.bakedIdx].primitiveIndex));
+                         std::format("Omm_{}_prim{}", modelName, baked[plan.bakedIdx].primitiveIndex));
         }
         result.bakedMicromapCount = static_cast<uint32_t>(result.micromaps.size());
     }
@@ -987,14 +1006,21 @@ ModelOmmData buildModelOmm(const Device& device, const VkAllocator& allocator, F
         histStr = "special-only";
     }
 
-    logInfo(std::format("OMM '{}': {} alpha prims, {} tris, {} micromaps ({} unique OMMs, {} maxL={}) "
+    logInfo(std::format("OMM '{}': {} alpha prims, {} tris, {} micromaps ({} unique OMMs) "
                         "subdiv=[{}] | storage {} + indices {} = {} | cpu {:.1f} ms, gpu {:.2f} ms",
-                        input.modelName, result.alphaPrimitiveCount, result.totalAlphaTriangles,
-                        result.bakedMicromapCount, result.totalUniqueOmms,
-                        input.config.format == OmmBakeFormat::FourState ? "4-state" : "2-state", clampedMaxSubdiv,
-                        histStr, formatBytes(result.micromapStorageBytes), formatBytes(result.indexBufferBytes),
-                        formatBytes(result.totalGpuBytes()), result.cpuBakeMs, result.gpuBuildMs),
+                        modelName, result.alphaPrimitiveCount, result.totalAlphaTriangles, result.bakedMicromapCount,
+                        result.totalUniqueOmms, histStr, formatBytes(result.micromapStorageBytes),
+                        formatBytes(result.indexBufferBytes), formatBytes(result.totalGpuBytes()), result.cpuBakeMs,
+                        result.gpuBuildMs),
             "OMM");
 
     return result;
+}
+
+ModelOmmData buildModelOmm(const Device& device, const VkAllocator& allocator, FrameSync& frameSync,
+                           const ModelOmmInput& input)
+{
+    const BakedModelOmm baked = bakeModelOmmCpu(device, input);
+    return buildModelOmmFromBaked(device, allocator, frameSync, input.modelName,
+                                  static_cast<uint32_t>(input.modelPrimitives.size()), baked);
 }

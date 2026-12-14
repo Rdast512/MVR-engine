@@ -325,6 +325,8 @@ namespace
         // color spaces the model's materials sample this image in (collectGltfImageUses)
         bool usedSrgb = false;
         bool usedLinear = false;
+        bool usedAsNormal = false;
+        bool usedAsNonNormalLinear = false;
         // referenced as baseColor/diffuse by an AlphaMask or AlphaBlend material
         bool usedForAlpha = false;
         int width = 0;
@@ -598,11 +600,29 @@ namespace
         if (heap != kNoneIndex) {
             ctx.textureRefs.push_back(heap);
             ensureAlphaPlaneForImage(ctx, image, heap);
+            if (!ctx.geometry.cacheTextureSources.contains(heap)) {
+                const bool pureNormal =
+                    (colorSpace == TextureColorSpace::Linear) && image.usedAsNormal && !image.usedAsNonNormalLinear;
+                ctx.geometry.cacheTextureSources.emplace(
+                    heap,
+                    CacheTextureSource{
+                        .cacheKey = image.cacheKey,
+                        .filePath = image.path,
+                        .encodedBytes = image.path.empty() ? image.encoded : std::vector<uint8_t>{},
+                        .decodedRgba =
+                            (image.path.empty() && image.encoded.empty()) ? image.decodedRgba : std::vector<uint8_t>{},
+                        .width = image.width > 0 ? static_cast<uint32_t>(image.width) : 0u,
+                        .height = image.height > 0 ? static_cast<uint32_t>(image.height) : 0u,
+                        .colorSpace = colorSpace,
+                        .isNormalMap = pureNormal,
+                    });
+            }
         }
         return heap;
     }
 
-    static uint32_t resolveTextureImage(GltfLoadCtx& ctx, int32_t textureIndex, TextureColorSpace colorSpace)
+    static uint32_t resolveTextureImage(GltfLoadCtx& ctx, int32_t textureIndex, TextureColorSpace colorSpace,
+                                        bool isNormalSlot = false)
     {
         if (textureIndex < 0 || static_cast<uint32_t>(textureIndex) >= ctx.gltfTextures.size()) {
             return kNoneIndex;
@@ -613,7 +633,12 @@ namespace
         }
         GltfImageSrc& image = ctx.images[static_cast<uint32_t>(imageIndex)];
         if (ctx.collectImageUses) {
-            (colorSpace == TextureColorSpace::Srgb ? image.usedSrgb : image.usedLinear) = true;
+            if (colorSpace == TextureColorSpace::Srgb) {
+                image.usedSrgb = true;
+            } else {
+                image.usedLinear = true;
+                (isNormalSlot ? image.usedAsNormal : image.usedAsNonNormalLinear) = true;
+            }
             return kNoneIndex;
         }
         return loadGltfImage(ctx, image, colorSpace);
@@ -828,7 +853,8 @@ namespace
         ref.normalScale = valueAsFloat(objectField(textureInfo, "scale"), 1.0f);
         parseTextureTransform(nestedExtension(textureInfo, "KHR_texture_transform"), ref.uv, ref.uvXform);
         if (index >= 0) {
-            ref.tex = resolveTextureImage(ctx, index, gltfTextureSlotColorSpace(slot));
+            const bool isNormalSlot = (slot == "normalTexture" || slot == "clearcoatNormalTexture");
+            ref.tex = resolveTextureImage(ctx, index, gltfTextureSlotColorSpace(slot), isNormalSlot);
             ref.samp = resolveTextureSampler(ctx, index);
         }
         logDebug(std::format("glTF {}.{} index={} texCoord={} heap={} sampler={}", owner, slot, index, ref.uv, ref.tex,
@@ -1031,8 +1057,8 @@ namespace
             gpu.metalRoughSamp = resolveTextureSampler(ctx, pbr.metallic_roughness_texture.index);
             gpu.metalRoughUv = static_cast<uint8_t>(std::max(pbr.metallic_roughness_texture.tex_coord, 0));
 
-            gpu.normalTex =
-                resolveTextureImage(ctx, material.normal_texture.index, gltfTextureSlotColorSpace("normalTexture"));
+            gpu.normalTex = resolveTextureImage(ctx, material.normal_texture.index,
+                                                gltfTextureSlotColorSpace("normalTexture"), true);
             gpu.normalSamp = resolveTextureSampler(ctx, material.normal_texture.index);
             gpu.normalUv = static_cast<uint8_t>(std::max(material.normal_texture.tex_coord, 0));
 
@@ -1289,7 +1315,8 @@ namespace
                     markAlphaTexture(valueAsInt(objectField(diffuseTex, "index"), -1));
                 }
             }
-            (void)resolveTextureImage(ctx, material.normal_texture.index, gltfTextureSlotColorSpace("normalTexture"));
+            (void)resolveTextureImage(ctx, material.normal_texture.index, gltfTextureSlotColorSpace("normalTexture"),
+                                      true);
             (void)resolveTextureImage(ctx, material.occlusion_texture.index,
                                       gltfTextureSlotColorSpace("occlusionTexture"));
             (void)resolveTextureImage(ctx, material.emissive_texture.index,

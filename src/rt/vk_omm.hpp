@@ -30,6 +30,34 @@ struct OmmBakeConfig
     bool enabled = true;
 
     [[nodiscard]] static OmmBakeConfig fromEnv();
+    [[nodiscard]] uint64_t configHash() const noexcept;
+};
+
+// CPU-baked opacity micromap payload for one alpha primitive (serializable to M7.2 .ecache GDeflate blobs).
+struct BakedPrimitiveOmm
+{
+    uint32_t primitiveIndex = 0;
+    uint32_t triangleCount = 0;
+    std::vector<uint32_t> clusterFirstTriangle;
+
+    std::vector<uint8_t> arrayData;
+    std::vector<vk::MicromapTriangleEXT> descArray;
+    std::vector<vk::MicromapUsageEXT> usages;
+    std::vector<uint8_t> indexBytes;
+    uint32_t indexStride = 0;
+    uint32_t format = 0;
+    uint32_t specialTransparent = 0;
+    uint32_t specialOpaque = 0;
+    uint32_t specialUnknownTransparent = 0;
+    uint32_t specialUnknownOpaque = 0;
+    std::array<uint32_t, 13> subdivHistogram{};
+    bool valid = false;
+};
+
+struct BakedModelOmm
+{
+    std::vector<BakedPrimitiveOmm> primitives;
+    double cpuBakeMs = 0.0;
 };
 
 // Baked opacity micromap metadata for a single model-local primitive (empty when primitive is opaque).
@@ -112,7 +140,14 @@ struct ModelOmmInput
     OmmBakeConfig config{};
 };
 
-// Bakes opacity micromaps on CPU via NVIDIA OMM SDK for all AlphaMask/AlphaBlend primitives in exact final
-// cluster-then-triangle order, uploads OMM index + descriptor data, and builds DeviceOnly VkMicromapEXT objects.
+// Pure CPU bake via NVIDIA OMM SDK for all AlphaMask/AlphaBlend primitives (serializable to .ecache).
+[[nodiscard]] BakedModelOmm bakeModelOmmCpu(const Device& device, const ModelOmmInput& input);
+
+// Uploads pre-baked OMM payloads (fresh or loaded from .ecache) and builds DeviceOnly VkMicromapEXT objects.
+[[nodiscard]] ModelOmmData buildModelOmmFromBaked(const Device& device, const VkAllocator& allocator,
+                                                  FrameSync& frameSync, std::string_view modelName,
+                                                  uint32_t primitiveCount, const BakedModelOmm& bakedModel);
+
+// Convenience wrapper: bakeModelOmmCpu + buildModelOmmFromBaked.
 [[nodiscard]] ModelOmmData buildModelOmm(const Device& device, const VkAllocator& allocator, FrameSync& frameSync,
                                          const ModelOmmInput& input);

@@ -4,6 +4,7 @@
 #include "../render/vk_shader_objects.hpp"
 #include "../ui/engine_ui.hpp"
 #include "../util/vk_tracy.hpp"
+#include "asset_cache.hpp"
 #include "assets_loader.hpp"
 #include "scene/vk_camera.hpp"
 #include "scene/vk_scene.hpp"
@@ -33,6 +34,7 @@ class Engine
     std::unique_ptr<SwapChain> swapChain;
     std::unique_ptr<FrameSync> frameSync;
     std::unique_ptr<RetireQueue> retireQueue;
+    std::unique_ptr<AssetCache> assetCache;
     std::unique_ptr<Scene> scene;
     std::unique_ptr<AssetsLoader> assetsLoader;
     std::unique_ptr<AssetBuffers> assetBuffers;

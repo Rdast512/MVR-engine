@@ -123,6 +123,7 @@ void Engine::initialize()
 
     frameSync = std::make_unique<FrameSync>(*device);
     retireQueue = std::make_unique<RetireQueue>(*allocator, *frameSync);
+    assetCache = std::make_unique<AssetCache>();
 
     camera = std::make_unique<Camera>(*swapChain);
     camera->createBuffers(*device, *allocator);
@@ -134,23 +135,23 @@ void Engine::initialize()
     assetsLoader = std::make_unique<AssetsLoader>(scene->objectStorage, *textureManager, scene->geometryStore,
                                                   scene->materialStore, scene->lightStore);
 
-    const glm::vec3 initialAssetPos{0.0f, 0.0f, 0.0f};
-    const char* envModel = std::getenv("ENGINE_MODEL");
-    const std::string startupModel = (envModel != nullptr && *envModel != '\0') ? envModel : MODEL_PATH.string();
-    if (!assetsLoader->loadModel(startupModel, initialAssetPos)) {
-        logError(std::format("Startup model failed to load: {}", startupModel), "Engine");
-    }
-    // scene is visible immediately
-    camera->focusOn(initialAssetPos);
-
-    assetBuffers =
-        std::make_unique<AssetBuffers>(*device, *allocator, *frameSync, scene->geometryStore, scene->materialStore,
-                                       scene->lightStore, scene->objectStorage, *retireQueue);
+    assetBuffers = std::make_unique<AssetBuffers>(*device, *allocator, *frameSync, scene->geometryStore,
+                                                  scene->materialStore, scene->lightStore, scene->objectStorage,
+                                                  *textureManager, *retireQueue, *assetCache);
     assetBuffers->init();
 
     frameData = std::make_unique<FrameData>(*device, *allocator, *assetBuffers, scene->objectStorage, scene->lightStore,
                                             *camera, *retireQueue);
     frameData->init();
+
+    const glm::vec3 initialAssetPos{0.0f, 0.0f, 0.0f};
+    const char* envModel = std::getenv("ENGINE_MODEL");
+    const std::string startupModel = (envModel != nullptr && *envModel != '\0') ? envModel : MODEL_PATH.string();
+    if (!loadModelAsset(startupModel, initialAssetPos)) {
+        logError(std::format("Startup model failed to load: {}", startupModel), "Engine");
+    }
+    // scene is visible immediately
+    camera->focusOn(initialAssetPos);
 
     tracyContext = std::make_unique<VkTracyContext>();
     {
@@ -428,12 +429,30 @@ bool Engine::loadModelAsset(const std::filesystem::path& assetPath, glm::vec3 po
     ZoneScopedN("Engine::loadModelAsset");
     const std::string name = assetPath.filename().string();
     // same file already on the GPU: a new entity shares its geometry, materials and textures (zero waitIdle)
-    if (const std::optional<std::filesystem::path> modelFile = AssetsLoader::resolveModelPath(assetPath)) {
+    const std::optional<std::filesystem::path> modelFile = AssetsLoader::resolveModelPath(assetPath);
+    if (modelFile) {
         if (const std::optional<ModelId> model = assetBuffers->findModel(modelFile->string())) {
             assetBuffers->instantiateModel(*model, Transform{.position = position});
             frameData->rebuildNodeInstanceLayout();
             frameData->ensureInstanceCapacity(scene->objectStorage.size());
             return true;
+        }
+        // M7.2: warm .ecache hit skips glTF parse, meshoptimizer, OMM CPU bake, and BC7/BC5 encode
+        if (assetCache && assetCache->isEnabled()) {
+            const uint64_t ommHash = OmmBakeConfig::fromEnv().configHash();
+            if (std::optional<CachedModelData> cached = assetCache->tryLoad(*modelFile, ommHash)) {
+                try {
+                    if (assetBuffers->commitCachedModel(std::move(*cached), position)) {
+                        frameData->rebuildNodeInstanceLayout();
+                        frameData->ensureInstanceCapacity(scene->objectStorage.size());
+                        return true;
+                    }
+                } catch (const std::exception& error) {
+                    logWarn(std::format("AssetCache commit failed for '{}': {}; falling back to cold glTF load", name,
+                                        error.what()),
+                            "Engine");
+                }
+            }
         }
     }
     std::optional<EntityId> id;
@@ -560,6 +579,7 @@ void Engine::cleanup()
     frameData.reset();
     assetBuffers.reset(); // before assetsLoader: holds refs to its vertex/index vectors
     assetsLoader.reset();
+    assetCache.reset();
     scene.reset();
     camera.reset();
     retireQueue.reset();

@@ -462,9 +462,15 @@ void TextureManager::init()
 {
     logInfo("init() started", "TextureManager");
     // descriptor manager's default sampler serves the glTF default (trilinear, repeat)
+    const uint32_t defaultSamplerIdx = descriptorManager.getSamplerDescriptorIndex();
     samplerKeyToIndex[packSamplerKey(TG3_TEXTURE_FILTER_LINEAR_MIPMAP_LINEAR, TG3_TEXTURE_FILTER_LINEAR,
-                                     TG3_TEXTURE_WRAP_REPEAT, TG3_TEXTURE_WRAP_REPEAT)] =
-        descriptorManager.getSamplerDescriptorIndex();
+                                     TG3_TEXTURE_WRAP_REPEAT, TG3_TEXTURE_WRAP_REPEAT)] = defaultSamplerIdx;
+    samplerIndexToParams[defaultSamplerIdx] = SamplerOmmParams{
+        .minFilter = TG3_TEXTURE_FILTER_LINEAR_MIPMAP_LINEAR,
+        .magFilter = TG3_TEXTURE_FILTER_LINEAR,
+        .wrapS = TG3_TEXTURE_WRAP_REPEAT,
+        .wrapT = TG3_TEXTURE_WRAP_REPEAT,
+    };
 
     // checks both formats; one layout member serves both color spaces, so they must agree
     for (const TextureColorSpace colorSpace : {TextureColorSpace::Srgb, TextureColorSpace::Linear}) {
@@ -764,7 +770,99 @@ uint32_t TextureManager::getOrCreateSampler(int32_t minFilter, int32_t magFilter
     const vk::SamplerCreateInfo samplerInfo = samplerInfoFromGltf(minFilter, magFilter, wrapS, wrapT, maxAniso);
     const uint32_t heapIndex = descriptorManager.writeSamplerDescriptor(samplerInfo);
     samplerKeyToIndex[key] = heapIndex;
+    samplerIndexToParams[heapIndex] = SamplerOmmParams{
+        .minFilter = minFilter,
+        .magFilter = magFilter,
+        .wrapS = wrapS,
+        .wrapT = wrapT,
+    };
     return heapIndex;
+}
+
+std::optional<SamplerOmmParams> TextureManager::samplerParams(uint32_t heapIndex) const
+{
+    if (const auto it = samplerIndexToParams.find(heapIndex); it != samplerIndexToParams.end()) {
+        return it->second;
+    }
+    return std::nullopt;
+}
+
+uint32_t TextureManager::loadTextureFromCompressedBc(std::string cacheKey, vk::Format format, uint32_t width,
+                                                     uint32_t height, std::span<const Ktx2MipSlice> mips,
+                                                     std::span<const uint8_t> data, TextureColorSpace colorSpace)
+{
+    ZoneScopedN("TextureManager::loadTextureFromCompressedBc");
+    std::string key = std::move(cacheKey);
+    key += colorSpaceSuffix(colorSpace);
+    if (const std::optional<uint32_t> cached = cachedHeapIndex(key)) {
+        return *cached;
+    }
+    if (width == 0u || height == 0u || mips.empty() || data.empty()) {
+        return defaultTextureIndex;
+    }
+
+    const auto formatChain = physicalDevice.getFormatProperties2<vk::FormatProperties2, vk::FormatProperties3>(format);
+    if (!(formatChain.get<vk::FormatProperties3>().optimalTilingFeatures &
+          vk::FormatFeatureFlagBits2::eHostImageTransfer)) {
+        throw std::runtime_error(
+            std::format("Cached BC format {} lacks HOST_IMAGE_TRANSFER: {}", vk::to_string(format), cacheKey));
+    }
+
+    const uint32_t mipLevels = static_cast<uint32_t>(mips.size());
+    TextureAsset asset{};
+    asset.width = width;
+    asset.height = height;
+    allocator.createImage2D(width, height, mipLevels, vk::SampleCountFlagBits::e1, format,
+                            vk::ImageUsageFlagBits::eHostTransfer | vk::ImageUsageFlagBits::eSampled,
+                            asset.textureImage, asset.textureImageMemory, "CachedBcTextureMemory");
+    setDebugName(device, asset.textureImage, "CachedBcTexture");
+    tracyResourceAlloc(static_cast<VkImage>(*asset.textureImage), data.size(), "GPU/Textures");
+
+    const vk::ImageSubresourceRange allLevels{vk::ImageAspectFlagBits::eColor, 0, mipLevels, 0, 1};
+    {
+        ZoneScopedN("TextureManager::copyMemoryToImage");
+        const vk::HostImageLayoutTransitionInfo hostTransition{
+            .image = *asset.textureImage,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = kKtxSampledLayout,
+            .subresourceRange = allLevels,
+        };
+        device.transitionImageLayout({hostTransition});
+
+        std::vector<vk::MemoryToImageCopy> regions;
+        regions.reserve(mipLevels);
+        for (uint32_t level = 0; level < mipLevels; ++level) {
+            const Ktx2MipSlice& mip = mips[level];
+            if (mip.offset + mip.size > data.size()) {
+                throw std::out_of_range(std::format("Cached BC mip {} out of bounds for '{}'", level, cacheKey));
+            }
+            regions.push_back({
+                .pHostPointer = data.data() + mip.offset,
+                .imageSubresource = {vk::ImageAspectFlagBits::eColor, level, 0, 1},
+                .imageExtent = {std::max(1u, mip.width), std::max(1u, mip.height), 1},
+            });
+        }
+        device.copyMemoryToImage({
+            .dstImage = *asset.textureImage,
+            .dstImageLayout = kKtxSampledLayout,
+            .regionCount = static_cast<uint32_t>(regions.size()),
+            .pRegions = regions.data(),
+        });
+    }
+
+    const vk::ImageViewCreateInfo viewInfo{
+        .image = asset.textureImage,
+        .viewType = vk::ImageViewType::e2D,
+        .format = format,
+        .subresourceRange = allLevels,
+    };
+    asset.textureImageView = vk::raii::ImageView(device, viewInfo);
+    descriptorManager.writeImageDescriptor(asset, viewInfo);
+
+    logDebug(std::format("Cached BC texture uploaded: {}x{}, {} mips, format={} key={}", width, height, mipLevels,
+                         vk::to_string(format), key),
+             "TextureManager");
+    return registerTexture(key, std::move(asset));
 }
 
 uint32_t TextureManager::uploadKtx(const std::string& path)

@@ -12,10 +12,12 @@
 #include "../rt/vk_mega_geometry.hpp"
 #include "../rt/vk_omm.hpp"
 #include "../util/vk_utils.hpp"
+#include "asset_cache.hpp"
 #include "geometry_store.hpp"
 #include "light_store.hpp"
 #include "material_store.hpp"
 #include "object_storage.hpp"
+#include "texture_manager.hpp"
 #include "vk_allocator.hpp"
 #include "vk_device.hpp"
 #include "vk_frame_sync.hpp"
@@ -101,7 +103,8 @@ class AssetBuffers
 public:
     AssetBuffers(const Device& deviceWrapper, const VkAllocator& allocator, FrameSync& frameSync,
                  GeometryStore& geometryStore, MaterialStore& materialStore, LightStore& lightStore,
-                 ObjectStorage& objectStorage, RetireQueue& retireQueue);
+                 ObjectStorage& objectStorage, TextureManager& textureManager, RetireQueue& retireQueue,
+                 AssetCache& assetCache);
     ~AssetBuffers();
 
     AssetBuffers(const AssetBuffers&) = delete;
@@ -114,6 +117,8 @@ public:
     // append load scratch to device-local SSBOs as one model, then drop CPU bulk arrays.
     // scratch without a new entity (failed load) is discarded
     void flushGpuAssets();
+    // commits a finalized model loaded from .ecache (skips glTF parse, meshoptimizer, OMM bake, and BC encode)
+    [[nodiscard]] std::optional<EntityId> commitCachedModel(CachedModelData&& cached, glm::vec3 position);
     [[nodiscard]] std::optional<ModelId> findModel(std::string_view key) const;
     // new entity drawing an uploaded model; nothing is loaded or uploaded except its light rows
     EntityId instantiateModel(ModelId modelId, const Transform& transform);
@@ -201,7 +206,9 @@ private:
     GeometryStore& geometryStore;
     MaterialStore& materialStore;
     LightStore& lightStore;
+    TextureManager& textureManager;
     RetireQueue& retireQueue;
+    AssetCache& assetCache;
 
     // GpuModel[modelTableCapacity], rows rewritten in place after every flush and erase (GPU idle)
     HostBuffer modelTable;

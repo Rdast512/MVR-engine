@@ -1,4 +1,5 @@
 set(CORE_SOURCES
+    asset_cache.cpp
     assets_loader.cpp
     geometry_store.cpp
     pbr.cpp
@@ -19,5 +20,8 @@ find_package(Threads REQUIRED)
 
 add_library(engine_core SHARED ${CORE_SOURCES})
 target_compile_definitions(engine_core PRIVATE ENGINE_LOG_DLL=\"core\")
-target_link_libraries(engine_core PUBLIC engine_build_config engine_util ThirdParty::all Threads::Threads PRIVATE ThirdParty::omm)
+target_link_libraries(engine_core
+    PUBLIC engine_build_config engine_util ThirdParty::all engine::ktx2_encoder Threads::Threads
+    PRIVATE ThirdParty::omm ThirdParty::gdeflate
+)
 target_precompile_headers(engine_core REUSE_FROM engine_pch)

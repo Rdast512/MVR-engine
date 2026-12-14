@@ -575,6 +575,43 @@ endif ()
 set_target_properties(omm_sdk PROPERTIES POSITION_INDEPENDENT_CODE ON SKIP_PRECOMPILE_HEADERS ON)
 add_library(ThirdParty::omm ALIAS omm_sdk)
 
+# ------------------------------------------------------------------------------
+# GDeflate 1.0 (NVIDIA fork of libdeflate in reference/vk_memory_decompression)
+# ------------------------------------------------------------------------------
+set(GDEFLATE_DIR "${CMAKE_SOURCE_DIR}/reference/vk_memory_decompression/libdeflate")
+if (NOT EXISTS "${GDEFLATE_DIR}/lib/gdeflate_compress.c")
+        message(FATAL_ERROR "GDeflate libdeflate not found at ${GDEFLATE_DIR}")
+endif ()
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _gdeflateArchProc)
+if (_gdeflateArchProc MATCHES "^(arm|aarch64)")
+        set(_gdeflateArchDir "arm")
+else ()
+        set(_gdeflateArchDir "x86")
+endif ()
+set(GDEFLATE_SOURCES
+        "${GDEFLATE_DIR}/lib/adler32.c"
+        "${GDEFLATE_DIR}/lib/crc32.c"
+        "${GDEFLATE_DIR}/lib/deflate_compress.c"
+        "${GDEFLATE_DIR}/lib/deflate_decompress.c"
+        "${GDEFLATE_DIR}/lib/gdeflate_compress.c"
+        "${GDEFLATE_DIR}/lib/gdeflate_decompress.c"
+        "${GDEFLATE_DIR}/lib/zlib_compress.c"
+        "${GDEFLATE_DIR}/lib/zlib_decompress.c"
+        "${GDEFLATE_DIR}/lib/utils.c"
+        "${GDEFLATE_DIR}/lib/${_gdeflateArchDir}/cpu_features.c"
+)
+add_library(gdeflate_libdeflate STATIC ${GDEFLATE_SOURCES})
+target_include_directories(gdeflate_libdeflate PUBLIC "${GDEFLATE_DIR}")
+if (CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(gdeflate_libdeflate PRIVATE -Wno-everything)
+        if (WIN32)
+                # Pre-include stdlib.h before libdeflate's compiler_gcc.h defines _rotr64 macro (MinGW declaration clash)
+                target_compile_options(gdeflate_libdeflate PRIVATE -include stdlib.h)
+        endif ()
+endif ()
+set_target_properties(gdeflate_libdeflate PROPERTIES POSITION_INDEPENDENT_CODE ON SKIP_PRECOMPILE_HEADERS ON)
+add_library(ThirdParty::gdeflate ALIAS gdeflate_libdeflate)
+
 
 # ------------------------------------------------------------------------------
 # Targets Definition

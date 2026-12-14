@@ -14,6 +14,8 @@
 #include "../util/debug.hpp"
 #include "../util/vk_tracy.hpp"
 #include "../util/vk_utils.hpp"
+#include "geometry_store.hpp"
+#include "ktx2_encoder.hpp"
 #include "ktxvulkan.h"
 #include "object_storage.hpp"
 #include "texture_color_space.hpp"
@@ -61,7 +63,12 @@ public:
                                                  std::string_view mime, TextureColorSpace colorSpace);
     [[nodiscard]] uint32_t loadTextureFromPixels(std::string cacheKey, std::span<const uint8_t> rgba, uint32_t width,
                                                  uint32_t height, TextureColorSpace colorSpace);
+    // Uploads a pre-encoded BC7/BC5/BCn mip chain (from .ecache) via Vulkan 1.4 hostImageCopy (zero staging/submit).
+    [[nodiscard]] uint32_t loadTextureFromCompressedBc(std::string cacheKey, vk::Format format, uint32_t width,
+                                                       uint32_t height, std::span<const Ktx2MipSlice> mips,
+                                                       std::span<const uint8_t> data, TextureColorSpace colorSpace);
     [[nodiscard]] uint32_t getOrCreateSampler(int32_t minFilter, int32_t magFilter, int32_t wrapS, int32_t wrapT);
+    [[nodiscard]] std::optional<SamplerOmmParams> samplerParams(uint32_t heapIndex) const;
     [[nodiscard]] bool isCached(std::string cacheKey, TextureColorSpace colorSpace) const;
 
     // 1x1 white, never released; freed heap slots are rewritten to it
@@ -138,6 +145,7 @@ private:
         uint32_t refCount = 0;
     };
     std::unordered_map<uint64_t, uint32_t> samplerKeyToIndex;
+    std::unordered_map<uint32_t, SamplerOmmParams> samplerIndexToParams;
     // validated once in init() for both RGBA8 formats
     vk::ImageLayout hostCopyDstLayout = vk::ImageLayout::eUndefined;
     std::optional<vk::raii::CommandBuffer> uploadBatch;

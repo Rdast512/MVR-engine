@@ -4,10 +4,12 @@
 #include <cmath>
 #include <concepts>
 #include <cstddef>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <span>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include "Constants.h"
 #include "static_headers/logger.hpp"
@@ -128,11 +130,14 @@ namespace
 
 AssetBuffers::AssetBuffers(const Device& deviceWrapperIn, const VkAllocator& allocator, FrameSync& frameSync,
                            GeometryStore& geometryStoreIn, MaterialStore& materialStoreIn, LightStore& lightStoreIn,
-                           ObjectStorage& objectStorageIn, RetireQueue& retireQueueIn) :
+                           ObjectStorage& objectStorageIn, TextureManager& textureManagerIn, RetireQueue& retireQueueIn,
+                           AssetCache& assetCacheIn) :
     deviceWrapper(deviceWrapperIn), allocator(allocator), device(deviceWrapperIn.vkdevice),
     queueFamilyIndices(deviceWrapperIn.queueFamilyIndices), frameSync(frameSync), objectStorage(objectStorageIn),
-    geometryStore(geometryStoreIn), materialStore(materialStoreIn), lightStore(lightStoreIn), retireQueue(retireQueueIn)
+    geometryStore(geometryStoreIn), materialStore(materialStoreIn), lightStore(lightStoreIn),
+    textureManager(textureManagerIn), retireQueue(retireQueueIn), assetCache(assetCacheIn)
 {
+    static_assert(kCachedGeometryStreamCount == kAssetBufferCount);
     logInfo("Initialized", "AssetBuffers");
 }
 
@@ -758,6 +763,23 @@ void AssetBuffers::flushGpuAssets()
                             packed.primitives.size()),
                 "AssetBuffers");
     }
+
+    // Snapshot model-relative catalog draws before remapScratchOffsets() rebases them to GPU-absolute
+    const bool captureCache = assetCache.isEnabled();
+    std::vector<PrimitiveDraw> cachePrimitiveDraws;
+    std::vector<NodeDraw> cacheNodeDraws;
+    MeshletDraw cacheUnionDraw{};
+    if (captureCache) {
+        cachePrimitiveDraws.assign(geometryStore.primitiveDraws.begin() + geometryStore.flushedPrimitiveCount,
+                                   geometryStore.primitiveDraws.end());
+        cacheNodeDraws.assign(geometryStore.nodeDraws.begin() + geometryStore.flushedNodeCount,
+                              geometryStore.nodeDraws.end());
+        for (NodeDraw& node : cacheNodeDraws) {
+            node.firstPrimitive -= geometryStore.flushedPrimitiveCount;
+        }
+        cacheUnionDraw = objectStorage.meshletDraws[entity];
+    }
+
     remapScratchOffsets();
 
     // Tag each meshlet's bounds with DoubleSided / AlphaTested bits so GPU culling partitions bins with zero
@@ -801,20 +823,136 @@ void AssetBuffers::flushGpuAssets()
 
     // Bake & build opacity micromaps for alpha-tested primitives before CLAS build consumes them
     const std::string modelLabel = std::filesystem::path(allocation.key).filename().string();
-    allocation.ommData = buildModelOmm(deviceWrapper, allocator, frameSync,
-                                       ModelOmmInput{
-                                           .modelName = modelLabel,
-                                           .scratchUv0 = geometryStore.uv0,
-                                           .scratchUv1 = geometryStore.uv1,
-                                           .scratchMeshlets = geometryStore.meshlets,
-                                           .scratchMeshletVertices = geometryStore.meshletVertices,
-                                           .scratchMeshletTriangles = geometryStore.meshletTriangles,
-                                           .modelPrimitives = packed.primitives,
-                                           .materialStore = materialStore,
-                                           .alphaPlanes = geometryStore.alphaPlanes,
-                                           .samplerOmmParams = geometryStore.samplerOmmParams,
-                                           .config = OmmBakeConfig::fromEnv(),
-                                       });
+    const OmmBakeConfig ommConfig = OmmBakeConfig::fromEnv();
+    BakedModelOmm bakedOmm = bakeModelOmmCpu(deviceWrapper,
+                                             ModelOmmInput{
+                                                 .modelName = modelLabel,
+                                                 .scratchUv0 = geometryStore.uv0,
+                                                 .scratchUv1 = geometryStore.uv1,
+                                                 .scratchMeshlets = geometryStore.meshlets,
+                                                 .scratchMeshletVertices = geometryStore.meshletVertices,
+                                                 .scratchMeshletTriangles = geometryStore.meshletTriangles,
+                                                 .modelPrimitives = packed.primitives,
+                                                 .materialStore = materialStore,
+                                                 .alphaPlanes = geometryStore.alphaPlanes,
+                                                 .samplerOmmParams = geometryStore.samplerOmmParams,
+                                                 .config = ommConfig,
+                                             });
+    allocation.ommData = buildModelOmmFromBaked(deviceWrapper, allocator, frameSync, modelLabel,
+                                                static_cast<uint32_t>(packed.primitives.size()), bakedOmm);
+
+    // Enqueue async background BC7/BC5 + GDeflate .ecache write using finalized quantized streams & baked OMMs
+    if (captureCache) {
+        AssetCacheWriteJob cacheJob{};
+        cacheJob.sourcePath = allocation.key;
+        cacheJob.ommConfigHash = ommConfig.configHash();
+        cacheJob.presentStreams = geometryStore.presentStreams;
+        cacheJob.extraAttributeMask = allocation.extraAttributeMask;
+        cacheJob.localBounds = allocation.localBounds;
+        cacheJob.unionMeshletDraw = cacheUnionDraw;
+        cacheJob.nodeDraws = std::move(cacheNodeDraws);
+        cacheJob.lights = allocation.lights;
+        cacheJob.emissivePrimRanges.reserve(allocation.emissivePrimRanges.size());
+        for (const ElementRange& r : allocation.emissivePrimRanges) {
+            cacheJob.emissivePrimRanges.push_back(CachedRange{.first = r.first, .count = r.count});
+        }
+
+        // Remap runtime texture/sampler/material indices into self-contained model-local indices
+        std::unordered_map<uint32_t, uint32_t> texHeapToLocal;
+        std::unordered_map<uint32_t, uint32_t> sampHeapToLocal;
+        std::unordered_map<uint32_t, uint32_t> matRowToLocal;
+        bool allTexturesCapturable = true;
+
+        const auto mapTexToLocal = [&](uint32_t heapIdx) -> uint32_t
+        {
+            if (heapIdx == kNoneIndex || heapIdx == textureManager.getDefaultTextureIndex()) {
+                return kNoneIndex;
+            }
+            if (const auto it = texHeapToLocal.find(heapIdx); it != texHeapToLocal.end()) {
+                return it->second;
+            }
+            const auto srcIt = geometryStore.cacheTextureSources.find(heapIdx);
+            if (srcIt == geometryStore.cacheTextureSources.end()) {
+                allTexturesCapturable = false;
+                return kNoneIndex;
+            }
+            const auto localIdx = static_cast<uint32_t>(cacheJob.textureSources.size());
+            cacheJob.textureSources.push_back(srcIt->second);
+            texHeapToLocal.emplace(heapIdx, localIdx);
+            return localIdx;
+        };
+
+        const auto mapSampToLocal = [&](uint32_t heapIdx) -> uint32_t
+        {
+            if (heapIdx == kNoneIndex) {
+                return kNoneIndex;
+            }
+            if (const auto it = sampHeapToLocal.find(heapIdx); it != sampHeapToLocal.end()) {
+                return it->second;
+            }
+            const auto localIdx = static_cast<uint32_t>(cacheJob.samplers.size());
+            cacheJob.samplers.push_back(textureManager.samplerParams(heapIdx).value_or(SamplerOmmParams{}));
+            sampHeapToLocal.emplace(heapIdx, localIdx);
+            return localIdx;
+        };
+
+        const auto mapMatToLocal = [&](uint32_t matRow) -> uint32_t
+        {
+            if (matRow == kNoneIndex || matRow == defaultMatId || matRow >= materialStore.size()) {
+                return kNoneIndex;
+            }
+            if (const auto it = matRowToLocal.find(matRow); it != matRowToLocal.end()) {
+                return it->second;
+            }
+            const auto localIdx = static_cast<uint32_t>(cacheJob.materials.size());
+            const MaterialStore::MaterialInfo& info = materialStore.infos[matRow];
+            CachedMaterialRecord rec{
+                .name = info.name,
+                .material = info.material,
+                .extension = info.extension,
+            };
+            remapMaterialSlots(rec.material, rec.extension, mapTexToLocal, mapSampToLocal);
+            cacheJob.materials.push_back(std::move(rec));
+            matRowToLocal.emplace(matRow, localIdx);
+            return localIdx;
+        };
+
+        cacheJob.primitiveDraws = std::move(cachePrimitiveDraws);
+        for (PrimitiveDraw& draw : cacheJob.primitiveDraws) {
+            draw.materialId = mapMatToLocal(draw.materialId);
+        }
+
+        std::vector<GpuPrimitive> localPrims = packed.primitives;
+        for (GpuPrimitive& prim : localPrims) {
+            prim.materialId = mapMatToLocal(prim.materialId);
+            prim.blasFlags = 0u;
+            prim.blasDeviceAddress = 0u;
+        }
+        std::vector<GpuEmissiveTriangle> localEmissive = packed.emissiveTriangles;
+        for (GpuEmissiveTriangle& tri : localEmissive) {
+            tri.materialId = mapMatToLocal(tri.materialId);
+        }
+
+        if (allTexturesCapturable) {
+            const auto copyStream = [&](AssetBuffer id, std::span<const std::byte> bytes)
+            {
+                if (!bytes.empty()) {
+                    cacheJob.geometryStreams[std::to_underlying(id)].assign(bytes.begin(), bytes.end());
+                }
+            };
+            for (size_t i = 0; i < kAssetBufferCount; ++i) {
+                const auto id = static_cast<AssetBuffer>(i);
+                if (!isModelSliced(id) || id == AssetBuffer::Primitives || id == AssetBuffer::EmissiveTriangles) {
+                    continue;
+                }
+                copyStream(id, scratchBytes(id, packed));
+            }
+            copyStream(AssetBuffer::Primitives, std::as_bytes(std::span(localPrims)));
+            copyStream(AssetBuffer::EmissiveTriangles, std::as_bytes(std::span(localEmissive)));
+            cacheJob.bakedOmm = std::move(bakedOmm);
+            assetCache.enqueueWrite(std::move(cacheJob));
+        }
+    }
 
     // Build static compacted CLAS + per-primitive cluster BLAS reading uploaded MeshletTriangles + scratch positions
     const vk::DeviceAddress meshletTriBase =
@@ -895,6 +1033,229 @@ void AssetBuffers::discardScratch()
 #if ENGINE_USE_MIMALLOC
     mi_collect(true);
 #endif
+}
+
+std::optional<EntityId> AssetBuffers::commitCachedModel(CachedModelData&& cached, glm::vec3 position)
+{
+    ZoneScopedN("AssetBuffers::commitCachedModel");
+    materialStore.beginModel();
+
+    std::vector<uint32_t> uploadedTexHeaps;
+    uploadedTexHeaps.reserve(cached.textures.size());
+    bool texturesCommitted = false;
+    const ScopeExit rollback(
+        [&]
+        {
+            if (!texturesCommitted) {
+                textureManager.releaseUnreferenced(uploadedTexHeaps);
+                materialStore.discardModel();
+            }
+        });
+
+    // 1. Upload pre-encoded BC7/BC5 mip chains via hostImageCopy (zero staging / mipgen blits) and recreate samplers
+    std::vector<uint32_t> localTexToHeap(cached.textures.size(), kNoneIndex);
+    for (size_t i = 0; i < cached.textures.size(); ++i) {
+        const CachedTextureRecord& rec = cached.textures[i];
+        const uint32_t heap = textureManager.loadTextureFromCompressedBc(
+            rec.cacheKey, static_cast<vk::Format>(rec.texture.format), rec.texture.width, rec.texture.height,
+            rec.texture.mips, rec.texture.data, rec.colorSpace);
+        localTexToHeap[i] = heap;
+        if (heap != kNoneIndex && heap != textureManager.getDefaultTextureIndex()) {
+            uploadedTexHeaps.push_back(heap);
+        }
+    }
+
+    std::vector<uint32_t> localSampToHeap(cached.samplers.size(), kNoneIndex);
+    for (size_t i = 0; i < cached.samplers.size(); ++i) {
+        const SamplerOmmParams& s = cached.samplers[i];
+        localSampToHeap[i] = textureManager.getOrCreateSampler(s.minFilter, s.magFilter, s.wrapS, s.wrapT);
+    }
+
+    // 2. Remap cached materials into live MaterialStore rows
+    const uint32_t defaultMatId = materialStore.defaultMaterialId();
+    std::vector<uint32_t> localMatToRow(cached.materials.size(), defaultMatId);
+    const auto mapTex = [&](uint32_t localIdx) -> uint32_t
+    { return localIdx < localTexToHeap.size() ? localTexToHeap[localIdx] : kNoneIndex; };
+    const auto mapSamp = [&](uint32_t localIdx) -> uint32_t
+    { return localIdx < localSampToHeap.size() ? localSampToHeap[localIdx] : kNoneIndex; };
+    for (size_t i = 0; i < cached.materials.size(); ++i) {
+        GpuMaterial gpu = cached.materials[i].material;
+        MaterialPbrExtension ext = cached.materials[i].extension;
+        remapMaterialSlots(gpu, ext, mapTex, mapSamp);
+        localMatToRow[i] = materialStore.add(gpu, ext, cached.materials[i].name);
+    }
+
+    const auto mapMatRow = [&](uint32_t localIdx) -> uint32_t
+    { return localIdx < localMatToRow.size() ? localMatToRow[localIdx] : defaultMatId; };
+    const auto mapPrimMatRow = [&](uint32_t localIdx) -> uint32_t
+    {
+        const uint32_t row = mapMatRow(localIdx);
+        return (row == defaultMatId) ? kNoneIndex : row;
+    };
+
+    // 3. Reconstruct typed Primitives and EmissiveTriangles slices with live MaterialStore rows
+    const auto& primStream = cached.geometryStreams[std::to_underlying(AssetBuffer::Primitives)];
+    if ((primStream.size() % sizeof(GpuPrimitive)) != 0u) {
+        throw std::runtime_error("commitCachedModel: corrupted Primitives stream size");
+    }
+    std::vector<GpuPrimitive> primitives(primStream.size() / sizeof(GpuPrimitive));
+    if (!primitives.empty()) {
+        std::memcpy(primitives.data(), primStream.data(), primStream.size());
+        for (GpuPrimitive& prim : primitives) {
+            prim.materialId = mapPrimMatRow(prim.materialId);
+        }
+    }
+
+    const auto& emissiveStream = cached.geometryStreams[std::to_underlying(AssetBuffer::EmissiveTriangles)];
+    if ((emissiveStream.size() % sizeof(GpuEmissiveTriangle)) != 0u) {
+        throw std::runtime_error("commitCachedModel: corrupted EmissiveTriangles stream size");
+    }
+    std::vector<GpuEmissiveTriangle> emissiveTriangles(emissiveStream.size() / sizeof(GpuEmissiveTriangle));
+    if (!emissiveTriangles.empty()) {
+        std::memcpy(emissiveTriangles.data(), emissiveStream.data(), emissiveStream.size());
+        for (GpuEmissiveTriangle& tri : emissiveTriangles) {
+            tri.materialId = mapMatRow(tri.materialId);
+        }
+    }
+
+    // 4. Upload all finalized quantized geometry streams + materials in one batch
+    std::array<uint32_t, kAssetBufferCount> firsts{};
+    std::vector<AssetUpload> uploads;
+    uploads.reserve(kAssetBufferCount);
+    for (size_t i = 0; i < kAssetBufferCount; ++i) {
+        const auto id = static_cast<AssetBuffer>(i);
+        if (!isModelSliced(id) || id == AssetBuffer::Primitives) {
+            continue;
+        }
+        firsts[i] = uploadedCount(id);
+        const std::span<const std::byte> bytes = (id == AssetBuffer::EmissiveTriangles)
+            ? std::as_bytes(std::span(emissiveTriangles))
+            : std::span<const std::byte>(cached.geometryStreams[i]);
+        uploads.push_back({.id = id, .bytes = bytes, .dstOffset = asset(id).usedBytes});
+    }
+    PackedScratch packedMat{};
+    appendMaterialUploads(packedMat, uploads);
+    uploadAssetBuffers(uploads);
+    materialStore.dirtyRows.clear();
+
+    // 5. Build GPU OMMs directly from cached BakedModelOmm (zero CPU OMM baking!)
+    const std::string modelLabel = std::filesystem::path(cached.sourceKey).filename().string();
+    ModelOmmData ommData = buildModelOmmFromBaked(deviceWrapper, allocator, frameSync, modelLabel,
+                                                  static_cast<uint32_t>(primitives.size()), cached.bakedOmm);
+
+    // 6. Build static compacted CLAS + BLAS from decompressed Positions/Meshlets/MeshletVertices
+    const auto& posBytes = cached.geometryStreams[std::to_underlying(AssetBuffer::Positions)];
+    const auto& mlBytes = cached.geometryStreams[std::to_underlying(AssetBuffer::Meshlets)];
+    const auto& mlvBytes = cached.geometryStreams[std::to_underlying(AssetBuffer::MeshletVertices)];
+    const std::span<const glm::vec3> scratchPositions(reinterpret_cast<const glm::vec3*>(posBytes.data()),
+                                                      posBytes.size() / sizeof(glm::vec3));
+    const std::span<const GpuMeshletDesc> scratchMeshlets(reinterpret_cast<const GpuMeshletDesc*>(mlBytes.data()),
+                                                          mlBytes.size() / sizeof(GpuMeshletDesc));
+    const std::span<const uint32_t> scratchMeshletVertices(reinterpret_cast<const uint32_t*>(mlvBytes.data()),
+                                                           mlvBytes.size() / sizeof(uint32_t));
+    const vk::DeviceAddress meshletTriBase =
+        asset(AssetBuffer::MeshletTriangles).address + firsts[std::to_underlying(AssetBuffer::MeshletTriangles)];
+    ModelMegaGeometry megaGeometry = buildModelMegaGeometry(deviceWrapper, allocator, frameSync,
+                                                            ModelMegaGeometryInput{
+                                                                .modelName = modelLabel,
+                                                                .scratchPositions = scratchPositions,
+                                                                .scratchMeshlets = scratchMeshlets,
+                                                                .scratchMeshletVertices = scratchMeshletVertices,
+                                                                .meshletTrianglesBaseAddress = meshletTriBase,
+                                                                .modelPrimitives = primitives,
+                                                                .materialStore = materialStore,
+                                                                .ommData = &ommData,
+                                                            });
+    for (size_t p = 0; p < primitives.size(); ++p) {
+        primitives[p].blasFlags = megaGeometry.primitiveBlasFlags[p];
+        primitives[p].blasDeviceAddress = megaGeometry.primitiveBlasAddresses[p];
+    }
+
+    // 7. Upload Primitives slice with populated blasFlags & blasDeviceAddress
+    firsts[std::to_underlying(AssetBuffer::Primitives)] = uploadedCount(AssetBuffer::Primitives);
+    if (!primitives.empty()) {
+        const std::array primUploads{AssetUpload{
+            .id = AssetBuffer::Primitives,
+            .bytes = std::as_bytes(std::span(primitives)),
+            .dstOffset = asset(AssetBuffer::Primitives).usedBytes,
+        }};
+        uploadAssetBuffers(primUploads);
+    }
+
+    // 8. Append rebased CPU catalog entries, create entity, retain textures & materials, and publish ModelTable
+    const uint32_t primBase = static_cast<uint32_t>(geometryStore.primitiveDraws.size());
+    const uint32_t nodeBase = static_cast<uint32_t>(geometryStore.nodeDraws.size());
+    const uint32_t vertexBase = firsts[std::to_underlying(AssetBuffer::Positions)];
+    const uint32_t meshletBase = firsts[std::to_underlying(AssetBuffer::Meshlets)];
+    const uint32_t groupBase = firsts[std::to_underlying(AssetBuffer::MeshletGroups)];
+    const uint32_t indexBase = firsts[std::to_underlying(AssetBuffer::Indices)];
+
+    for (PrimitiveDraw draw : cached.primitiveDraws) {
+        draw.firstVertex += vertexBase;
+        draw.firstIndex += indexBase;
+        draw.meshlets.firstMeshlet += meshletBase;
+        draw.firstGroup += groupBase;
+        draw.materialId = mapMatRow(draw.materialId);
+        geometryStore.primitiveDraws.push_back(draw);
+    }
+    for (NodeDraw node : cached.nodeDraws) {
+        node.firstPrimitive += primBase;
+        geometryStore.nodeDraws.push_back(node);
+    }
+    geometryStore.flushedPrimitiveCount = static_cast<uint32_t>(geometryStore.primitiveDraws.size());
+    geometryStore.flushedNodeCount = static_cast<uint32_t>(geometryStore.nodeDraws.size());
+
+    MeshletDraw unionDraw = cached.unionMeshletDraw;
+    unionDraw.firstMeshlet += meshletBase;
+
+    const auto primCount = static_cast<uint32_t>(cached.primitiveDraws.size());
+    const EntityId entity =
+        objectStorage.create(Transform{.position = position}, unionDraw, primBase, primCount, cached.sourceKey);
+
+    std::ranges::sort(uploadedTexHeaps);
+    const auto [uFirst, uLast] = std::ranges::unique(uploadedTexHeaps);
+    uploadedTexHeaps.erase(uFirst, uLast);
+    textureManager.retain(uploadedTexHeaps);
+    texturesCommitted = true;
+
+    const auto modelId = static_cast<ModelId>(modelAllocations.size());
+    ModelAllocation allocation{
+        .gpu = {},
+        .primitives = {primBase, primCount},
+        .auxBlobs = {geometryStore.flushedAuxBlobCount, 0u},
+        .nodes = {nodeBase, static_cast<uint32_t>(cached.nodeDraws.size())},
+        .key = std::move(cached.sourceKey),
+        .meshletDraw = unionDraw,
+        .localBounds = cached.localBounds,
+        .lights = std::move(cached.lights),
+        .emissivePrimRanges = {},
+        .emissiveTriangleCount = static_cast<uint32_t>(emissiveTriangles.size()),
+        .materialRefs = materialStore.commitModel(),
+        .textureRefs = std::move(uploadedTexHeaps),
+        .extraAttributeMask = cached.extraAttributeMask,
+        .refCount = 0u,
+        .ommData = std::move(ommData),
+        .megaGeometry = std::move(megaGeometry),
+    };
+    allocation.emissivePrimRanges.reserve(cached.emissivePrimRanges.size());
+    for (const CachedRange& r : cached.emissivePrimRanges) {
+        allocation.emissivePrimRanges.push_back(ElementRange{.first = r.first, .count = r.count});
+    }
+    for (size_t i = 0; i < kAssetBufferCount; ++i) {
+        if (isModelSliced(static_cast<AssetBuffer>(i))) {
+            allocation.gpu[i] = {firsts[i], uploadedCount(static_cast<AssetBuffer>(i)) - firsts[i]};
+        }
+    }
+
+    modelAllocations.push_back(std::move(allocation));
+    attachEntity(entity, modelId);
+    uploadLights();
+    rebuildModelTable();
+#if ENGINE_USE_MIMALLOC
+    mi_collect(true);
+#endif
+    tracyPlotResources();
+    return entity;
 }
 
 void AssetBuffers::appendMaterialUploads(PackedScratch& packed, std::vector<AssetUpload>& uploads) const

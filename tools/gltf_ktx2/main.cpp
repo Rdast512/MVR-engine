@@ -26,6 +26,7 @@
 #include "json.hpp"
 
 #include "core/texture_color_space.hpp"
+#include "ktx2_encoder.hpp"
 
 #include <ktx.h>
 #include <vulkan/vulkan_core.h>
@@ -196,6 +197,7 @@ namespace
         bool usedSrgb = false;
         bool usedLinear = false;
         bool usedAsNormal = false;
+        bool usedAsNonNormalLinear = false;
         bool isDds = false; // repacked, not decoded
         std::string label; // for logs
         std::string stem; // output base name
@@ -302,8 +304,8 @@ namespace
             return std::nullopt;
         }
         const uint32_t dxgi = readU32(header, 128);
-        const auto format =
-            std::ranges::find_if(kBcFormats, [&](const BcFormat& f) { return f.dxgiUnorm == dxgi || f.dxgiSrgb == dxgi; });
+        const auto format = std::ranges::find_if(kBcFormats, [&](const BcFormat& f)
+                                                 { return f.dxgiUnorm == dxgi || f.dxgiSrgb == dxgi; });
         DdsImage image{.format = format == kBcFormats.end() ? nullptr : &*format,
                        .labelledSrgb = format != kBcFormats.end() && format->dxgiSrgb == dxgi,
                        .width = readU32(header, 16),
@@ -335,85 +337,7 @@ namespace
         return ec ? std::nullopt : parseDds(header, fileBytes);
     }
 
-    // ── mip chain ────────────────────────────────────────────────
-
-    struct Level
-    {
-        uint32_t width = 0;
-        uint32_t height = 0;
-        std::vector<uint8_t> rgba;
-    };
-
-    float srgbToLinear(float c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); }
-
-    uint8_t linearToSrgb8(float c)
-    {
-        c = std::clamp(c, 0.0f, 1.0f);
-        const float s = c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
-        return static_cast<uint8_t>(std::lround(s * 255.0f));
-    }
-
-    uint8_t toUnorm8(float c) { return static_cast<uint8_t>(std::lround(std::clamp(c, 0.0f, 1.0f) * 255.0f)); }
-
-    // 2x2 box filter; sRGB color is averaged in linear light, normals are renormalized
-    Level downsample(const Level& src, Space space, bool normalMap)
-    {
-        static const std::array<float, 256> kSrgbLut = []
-        {
-            std::array<float, 256> lut{};
-            for (int i = 0; i < 256; ++i) {
-                lut[i] = srgbToLinear(static_cast<float>(i) / 255.0f);
-            }
-            return lut;
-        }();
-
-        Level dst{.width = std::max(1u, src.width / 2), .height = std::max(1u, src.height / 2), .rgba = {}};
-        dst.rgba.resize(static_cast<size_t>(dst.width) * dst.height * 4);
-        for (uint32_t y = 0; y < dst.height; ++y) {
-            for (uint32_t x = 0; x < dst.width; ++x) {
-                const uint32_t x0 = std::min(2 * x, src.width - 1);
-                const uint32_t x1 = std::min(2 * x + 1, src.width - 1);
-                const uint32_t y0 = std::min(2 * y, src.height - 1);
-                const uint32_t y1 = std::min(2 * y + 1, src.height - 1);
-                const std::array<const uint8_t*, 4> taps = {
-                    &src.rgba[(static_cast<size_t>(y0) * src.width + x0) * 4],
-                    &src.rgba[(static_cast<size_t>(y0) * src.width + x1) * 4],
-                    &src.rgba[(static_cast<size_t>(y1) * src.width + x0) * 4],
-                    &src.rgba[(static_cast<size_t>(y1) * src.width + x1) * 4],
-                };
-                std::array<float, 4> sum{};
-                for (const uint8_t* tap : taps) {
-                    for (int c = 0; c < 4; ++c) {
-                        const bool srgbChannel = space == Space::Srgb && c < 3;
-                        const float unorm = static_cast<float>(tap[c]) / 255.0f;
-                        sum[c] += srgbChannel ? kSrgbLut[tap[c]] : (normalMap && c < 3 ? unorm * 2.0f - 1.0f : unorm);
-                    }
-                }
-                uint8_t* out = &dst.rgba[(static_cast<size_t>(y) * dst.width + x) * 4];
-                if (normalMap) {
-                    const float len = std::sqrt(sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]);
-                    const float inv = len > 0.0f ? 1.0f / len : 0.0f;
-                    for (int c = 0; c < 3; ++c) {
-                        out[c] = toUnorm8(sum[c] * inv * 0.5f + 0.5f);
-                    }
-                } else {
-                    for (int c = 0; c < 3; ++c) {
-                        out[c] = space == Space::Srgb ? linearToSrgb8(sum[c] * 0.25f) : toUnorm8(sum[c] * 0.25f);
-                    }
-                }
-                out[3] = toUnorm8(sum[3] * 0.25f);
-            }
-        }
-        return dst;
-    }
-
-    // ── KTX2 encode ──────────────────────────────────────────────
-
-    struct KtxDeleter
-    {
-        void operator()(ktxTexture2* texture) const { ktxTexture_Destroy(ktxTexture(texture)); }
-    };
-    using KtxPtr = std::unique_ptr<ktxTexture2, KtxDeleter>;
+    // ── KTX2 helpers ─────────────────────────────────────────────
 
     void check(KTX_error_code code, std::string_view what)
     {
@@ -422,7 +346,7 @@ namespace
         }
     }
 
-    KtxPtr createKtx(VkFormat format, uint32_t width, uint32_t height, uint32_t levels)
+    Ktx2Ptr createKtx(VkFormat format, uint32_t width, uint32_t height, uint32_t levels)
     {
         ktxTextureCreateInfo createInfo{};
         createInfo.vkFormat = format;
@@ -438,44 +362,7 @@ namespace
 
         ktxTexture2* raw = nullptr;
         check(ktxTexture2_Create(&createInfo, KTX_TEXTURE_CREATE_ALLOC_STORAGE, &raw), "ktxTexture2_Create");
-        return KtxPtr(raw);
-    }
-
-    // mip chain -> UASTC -> BC7 (sRGB or UNORM from the DFD) -> zstd
-    KtxPtr encodeBc7(const std::vector<Level>& levels, Space space, const Options& options)
-    {
-        KtxPtr texture = createKtx(space == Space::Srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM,
-                                   levels[0].width, levels[0].height, static_cast<uint32_t>(levels.size()));
-        for (uint32_t level = 0; level < levels.size(); ++level) {
-            check(ktxTexture_SetImageFromMemory(ktxTexture(texture.get()), level, 0, 0, levels[level].rgba.data(),
-                                                levels[level].rgba.size()),
-                  "ktxTexture_SetImageFromMemory");
-        }
-
-        ktxBasisParams params{};
-        params.structSize = sizeof(params);
-        params.uastc = KTX_TRUE;
-        params.threadCount = 1; // parallelism is across images
-        params.uastcFlags = options.uastcLevel;
-        check(ktxTexture2_CompressBasisEx(texture.get(), &params), "ktxTexture2_CompressBasisEx");
-        check(ktxTexture2_TranscodeBasis(texture.get(), KTX_TTF_BC7_RGBA, KTX_TF_HIGH_QUALITY),
-              "ktxTexture2_TranscodeBasis");
-        if (options.zstdLevel > 0) {
-            check(ktxTexture2_DeflateZstd(texture.get(), options.zstdLevel), "ktxTexture2_DeflateZstd");
-        }
-
-        const VkFormat expected = space == Space::Srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
-        if (texture->vkFormat != static_cast<uint32_t>(expected)) {
-            throw std::runtime_error(std::format("unexpected output vkFormat {}", texture->vkFormat));
-        }
-        return texture;
-    }
-
-    // Basis encoder/transcoder init is guarded by a plain static bool in libktx: run once before workers
-    void warmUpBasis(const Options& options)
-    {
-        Level tiny{.width = 4, .height = 4, .rgba = std::vector<uint8_t>(4 * 4 * 4, 128)};
-        (void)encodeBc7({tiny}, Space::Linear, options);
+        return Ktx2Ptr(raw);
     }
 
     struct Result
@@ -484,12 +371,12 @@ namespace
         bool failed = false;
         std::string message;
         uint64_t sourceBytes = 0; // RGBA8 incl. mips, what the engine uploads today
-        uint64_t gpuBytes = 0; // BC7 incl. mips
+        uint64_t gpuBytes = 0; // BC7/BC5 incl. mips
         uint64_t fileBytes = 0;
     };
 
     // BCn blocks copied unchanged; the sRGB/UNORM variant follows the material usage, not the DDS label
-    KtxPtr repackDds(const fs::path& path, Space space, const Options& options, Result& result)
+    Ktx2Ptr repackDds(const fs::path& path, Space space, const Options& options, Result& result)
     {
         const std::vector<uint8_t> bytes = readFile(path);
         const std::optional<DdsImage> dds = parseDds(bytes, bytes.size());
@@ -501,7 +388,7 @@ namespace
             throw std::runtime_error("sampled as sRGB, but its BC format has no sRGB variant");
         }
 
-        KtxPtr texture = createKtx(format, dds->width, dds->height, dds->levels);
+        Ktx2Ptr texture = createKtx(format, dds->width, dds->height, dds->levels);
         size_t offset = kDdsHeaderBytes;
         for (uint32_t level = 0; level < dds->levels; ++level) {
             const uint64_t levelBytes = bcLevelBytes(*dds->format, dds->width, dds->height, level);
@@ -509,8 +396,7 @@ namespace
                                                 levelBytes),
                   "ktxTexture_SetImageFromMemory");
             offset += levelBytes;
-            result.sourceBytes +=
-                uint64_t{std::max(1u, dds->width >> level)} * std::max(1u, dds->height >> level) * 4u;
+            result.sourceBytes += uint64_t{std::max(1u, dds->width >> level)} * std::max(1u, dds->height >> level) * 4u;
             result.gpuBytes += levelBytes;
         }
         if (options.zstdLevel > 0) {
@@ -522,8 +408,8 @@ namespace
         return texture;
     }
 
-    // decode -> CPU mip chain -> BC7
-    KtxPtr encodeDecoded(const ImageInfo& image, const Job& job, const Options& options, Result& result)
+    // decode -> CPU mip chain -> BC7 (color/data) or BC5 (pure normal maps)
+    Ktx2Ptr encodeDecoded(const ImageInfo& image, const Job& job, const Options& options, Result& result)
     {
         int width = 0;
         int height = 0;
@@ -535,23 +421,23 @@ namespace
         if (pixels == nullptr) {
             throw std::runtime_error(std::format("decode failed: {}", stbi_failure_reason()));
         }
-        std::vector<Level> levels;
-        levels.push_back({.width = static_cast<uint32_t>(width),
-                          .height = static_cast<uint32_t>(height),
-                          .rgba = std::vector<uint8_t>(pixels, pixels + static_cast<size_t>(width) * height * 4)});
+        const std::span<const uint8_t> rgba0(pixels, static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+        const bool pureNormal = (job.space == Space::Linear) && image.usedAsNormal && !image.usedAsNonNormalLinear;
+        const std::vector<RgbaMipLevel> levels = buildRgba8MipChain(
+            rgba0, static_cast<uint32_t>(width), static_cast<uint32_t>(height), job.space, pureNormal);
         stbi_image_free(pixels);
 
-        const bool normalMap = image.usedAsNormal && job.space == Space::Linear;
-        while (levels.back().width > 1 || levels.back().height > 1) {
-            levels.push_back(downsample(levels.back(), job.space, normalMap));
-        }
-        for (const Level& level : levels) {
+        for (const RgbaMipLevel& level : levels) {
             result.sourceBytes += level.rgba.size();
-            // BC7: 16 B per 4x4 block
-            result.gpuBytes += static_cast<uint64_t>((level.width + 3) / 4) * ((level.height + 3) / 4) * 16u;
+            // BC7 and BC5 are both 16 B per 4x4 block
+            result.gpuBytes += static_cast<uint64_t>((level.width + 3u) / 4u) * ((level.height + 3u) / 4u) * 16u;
         }
-        result.message = std::format("{}x{} {} mips", width, height, levels.size());
-        return encodeBc7(levels, job.space, options);
+        const Ktx2EncodeTarget target = (job.space == Space::Srgb)
+            ? Ktx2EncodeTarget::Bc7Srgb
+            : (pureNormal ? Ktx2EncodeTarget::Bc5Normal : Ktx2EncodeTarget::Bc7Unorm);
+        result.message = std::format("{}x{} {} mips ({})", width, height, levels.size(), pureNormal ? "BC5" : "BC7");
+        return encodeKtx2FromMipChain(
+            levels, target, Ktx2EncodeOptions{.uastcLevel = options.uastcLevel, .zstdLevel = options.zstdLevel});
     }
 
     Result convert(const ImageInfo& image, const Job& job, const Options& options)
@@ -564,8 +450,8 @@ namespace
             return result;
         }
 
-        const KtxPtr texture = image.isDds ? repackDds(*image.file, job.space, options, result)
-                                           : encodeDecoded(image, job, options, result);
+        const Ktx2Ptr texture = image.isDds ? repackDds(*image.file, job.space, options, result)
+                                            : encodeDecoded(image, job, options, result);
         const fs::path temp = fs::path(job.output).concat(".tmp");
         check(ktxTexture_WriteToNamedFile(ktxTexture(texture.get()), temp.string().c_str()),
               "ktxTexture_WriteToNamedFile");
@@ -656,9 +542,9 @@ namespace
             }
             Json& extensions = texture["extensions"];
             const Json& dds = extensions[kDdsExtension];
-            const int64_t source =
-                dds.is_object() && dds.contains("source") && dds["source"].is_number_integer() ? dds["source"].get<int64_t>()
-                                                                                                : -1;
+            const int64_t source = dds.is_object() && dds.contains("source") && dds["source"].is_number_integer()
+                ? dds["source"].get<int64_t>()
+                : -1;
             const std::string uri = source >= 0 && static_cast<size_t>(source) < images.size()
                 ? images[static_cast<size_t>(source)].value("uri", "")
                 : std::string();
@@ -767,7 +653,9 @@ namespace
             if (const auto image = imageOfTexture((*use.info)["index"].get<int64_t>())) {
                 ImageInfo& info = infos[*image];
                 (use.srgb ? info.usedSrgb : info.usedLinear) = true;
-                info.usedAsNormal |= use.normal;
+                if (!use.srgb) {
+                    (use.normal ? info.usedAsNormal : info.usedAsNonNormalLinear) = true;
+                }
             }
         }
 
@@ -837,7 +725,8 @@ namespace
                     continue;
                 }
                 const Json& view = gltf.at("bufferViews").at(image["bufferView"].get<size_t>());
-                const std::vector<uint8_t>& buffer = bufferBytes(gltf, view.at("buffer").get<uint32_t>(), modelDir, buffers);
+                const std::vector<uint8_t>& buffer =
+                    bufferBytes(gltf, view.at("buffer").get<uint32_t>(), modelDir, buffers);
                 const size_t offset = view.value("byteOffset", size_t{0});
                 const auto length = view.at("byteLength").get<size_t>();
                 if (offset + length > buffer.size()) {
@@ -873,7 +762,7 @@ namespace
         }
 
         // convert in parallel
-        warmUpBasis(options);
+        warmUpKtx2BasisEncoder();
         const uint32_t threadCount =
             std::max<uint32_t>(1,
                                std::min<uint32_t>(options.jobs > 0 ? options.jobs : std::thread::hardware_concurrency(),
@@ -990,8 +879,8 @@ namespace
             std::cout << std::format("GPU memory for converted textures: RGBA8 {:.1f} MiB -> BC {:.1f} MiB\n",
                                      sourceBytes / kMiB, gpuBytes / kMiB);
         }
-        std::cout << std::format("KTX2 files: {:.1f} MiB\n{} {}\n", fileBytes / kMiB,
-                                 changed ? "updated" : "unchanged", modelPath.string());
+        std::cout << std::format("KTX2 files: {:.1f} MiB\n{} {}\n", fileBytes / kMiB, changed ? "updated" : "unchanged",
+                                 modelPath.string());
         return failed > 0 ? 1 : 0;
     }
 

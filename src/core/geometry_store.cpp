@@ -593,6 +593,7 @@ void GeometryStore::clearScratch()
     textureRefs = {};
     alphaPlanes.clear();
     samplerOmmParams.clear();
+    cacheTextureSources.clear();
     flushedPrimitiveCount = static_cast<uint32_t>(primitiveDraws.size());
     flushedAuxBlobCount = static_cast<uint32_t>(auxBlobs.size());
     flushedNodeCount = static_cast<uint32_t>(nodeDraws.size());

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "texture_color_space.hpp"
 #include "types.hpp"
 
 #include <cstdint>
@@ -42,6 +43,19 @@ struct SamplerOmmParams
     int32_t wrapT = 10497;
 };
 
+// Scratch texture source retained during cold load for M7.2 background BC7/BC5 + GDeflate .ecache writing.
+struct CacheTextureSource
+{
+    std::string cacheKey;
+    std::string filePath; // non-empty for disk PNG/JPG/KTX2
+    std::vector<uint8_t> encodedBytes; // non-empty for embedded PNG/JPG (data URI / GLB bufferView)
+    std::vector<uint8_t> decodedRgba; // non-empty only when tinygltf provided raw pixels
+    uint32_t width = 0;
+    uint32_t height = 0;
+    TextureColorSpace colorSpace = TextureColorSpace::Srgb;
+    bool isNormalMap = false; // true only when used exclusively as a normal map (encodes to BC5)
+};
+
 // streams one primitive lacks and must get generated
 struct ShadingAttributeRequest
 {
@@ -80,6 +94,8 @@ public:
     std::unordered_map<uint32_t, AlphaTexturePlane> alphaPlanes;
     // load-scratch glTF sampler wrap/filter params keyed by sampler heap index
     std::unordered_map<uint32_t, SamplerOmmParams> samplerOmmParams;
+    // load-scratch texture source records keyed by texture heap index (M7.2 .ecache background write)
+    std::unordered_map<uint32_t, CacheTextureSource> cacheTextureSources;
 
     // GpuModelAttribute bits of the optional streams any primitive of this load provided;
     // absent streams stay zero-filled in scratch and are not uploaded
