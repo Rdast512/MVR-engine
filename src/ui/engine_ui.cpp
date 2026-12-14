@@ -181,10 +181,10 @@ namespace
 #endif
 
 EngineUi::EngineUi(SDL_Window* window, const Device& device, const SwapChain& swapChain, const Scene& scene,
-                   const AssetBuffers& assetBuffers, const TextureManager& textureManager,
-                   RebarUploadRing& uploadRing) :
+                   const AssetBuffers& assetBuffers, const TextureManager& textureManager, RebarUploadRing& uploadRing,
+                   const AssetStreamer& assetStreamer) :
     window(window), device(device), swapChain(swapChain), scene(scene), assetBuffers(assetBuffers),
-    textureManager(textureManager), uploadRing(uploadRing)
+    textureManager(textureManager), uploadRing(uploadRing), assetStreamer(assetStreamer)
 {
 }
 
@@ -535,14 +535,30 @@ void EngineUi::drawLoadPanel()
 
     ImGui::Separator();
     const UploadRingStats ringStats = uploadRing.stats();
+    bool gpuDecompressEnabled = uploadRing.getGpuDecompressionEnabled();
     ImGui::BeginDisabled(!ringStats.gpuDecompressSupported);
-    ImGui::Checkbox("GPU GDeflate decompression", &uploadRing.gpuDecompressionEnabledRef());
+    if (ImGui::Checkbox("GPU GDeflate decompression", &gpuDecompressEnabled)) {
+        uploadRing.setGpuDecompressionEnabled(gpuDecompressEnabled);
+    }
     ImGui::EndDisabled();
     ImGui::SetItemTooltip("M7.3 A/B toggle: VK_EXT_memory_decompression on async compute vs CPU libdeflate");
     ImGui::TextDisabled("ReBAR ring %.0f MiB (%s) | decompressed %.1f -> %.1f MiB (%.0f MB/s)",
                         toMiB(ringStats.capacityBytes), ringStats.onAsyncComputeQueue ? "async-compute" : "graphics",
                         toMiB(ringStats.totalCompressedBytes), toMiB(ringStats.totalDecompressedBytes),
                         ringStats.lastBatchThroughputMBps);
+
+    const std::vector<ActiveLoadJobSnapshot> activeJobs = assetStreamer.activeJobs();
+    if (!activeJobs.empty()) {
+        ImGui::Separator();
+        ImGui::Text("Background loads (%zu active, %zu workers)", activeJobs.size(), assetStreamer.workerCount());
+        for (const ActiveLoadJobSnapshot& job : activeJobs) {
+            const std::string overlay = job.detail.empty()
+                ? std::format("{} ({:.1f}s)", assetLoadStageName(job.stage), job.elapsedSeconds)
+                : std::format("{}: {} ({:.1f}s)", assetLoadStageName(job.stage), job.detail, job.elapsedSeconds);
+            ImGui::Text("%s [%s]", job.name.c_str(), job.isCacheHit ? ".ecache" : "glTF");
+            ImGui::ProgressBar(job.progress, ImVec2(-FLT_MIN, 0.0f), overlay.c_str());
+        }
+    }
 #endif
 }
 

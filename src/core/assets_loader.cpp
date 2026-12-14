@@ -11,6 +11,8 @@
 #include <glm/gtc/quaternion.hpp>
 #include <meshoptimizer.h>
 #include <optional>
+#include <taskflow/algorithm/for_each.hpp>
+#include <taskflow/taskflow.hpp>
 #include <thread>
 #include "tiny_gltf_v3.h"
 
@@ -289,13 +291,27 @@ namespace
         }
     }
 
-    // Runs body(i) for every i in [0, count) on the calling thread plus up to hardware_concurrency-1 workers.
-    // body must not throw. Returns the number of threads used.
+    // Runs body(i) for every i in [0, count) using a Taskflow executor (corun when called on a worker) or local
+    // threads. body must not throw. Returns the number of threads used.
     template <typename Body>
-    static size_t parallelFor(size_t count, const Body& body)
+    static size_t parallelFor(size_t count, const Body& body, tf::Executor* executor = nullptr)
     {
         if (count == 0) {
             return 0;
+        }
+        if (count == 1) {
+            body(size_t{0});
+            return 1;
+        }
+        if (executor != nullptr) {
+            tf::Taskflow taskflow;
+            taskflow.for_each_index(size_t{0}, count, size_t{1}, body);
+            if (executor->this_worker_id() >= 0) {
+                executor->corun(taskflow);
+            } else {
+                executor->run(taskflow).wait();
+            }
+            return executor->num_workers();
         }
         std::atomic<size_t> next{0};
         const auto loop = [&]
@@ -348,7 +364,10 @@ namespace
         GeometryStore& geometry;
         MaterialStore& materials;
         LightStore& lights;
-        TextureManager& textures;
+        TextureManager* textures = nullptr; // null in thread-safe CPU-only mode (M7.4)
+        tf::Executor* executor = nullptr;
+        std::vector<SamplerOmmParams>* localSamplers = nullptr;
+        std::vector<CacheTextureSource>* localTextureSources = nullptr;
         std::vector<GltfImageSrc> images{};
         std::vector<GltfResolvedTexture> gltfTextures{};
         std::vector<uint32_t> materialIds{};
@@ -555,7 +574,7 @@ namespace
         }
         if (!image.path.empty() && TextureManager::isKtxPath(image.path)) {
             AlphaTexturePlane plane{};
-            if (ctx.textures.decodeAlphaPlaneFromKtx(image.path, plane.width, plane.height, plane.alpha)) {
+            if (TextureManager::decodeAlphaPlaneFromKtx(image.path, plane.width, plane.height, plane.alpha)) {
                 ctx.geometry.alphaPlanes.emplace(heapIndex, std::move(plane));
             }
             return;
@@ -578,20 +597,42 @@ namespace
             }
             return heap;
         }
+        if (ctx.textures == nullptr) {
+            if (image.encoded.empty() && image.decodedRgba.empty() && image.path.empty()) {
+                return kNoneIndex;
+            }
+            const auto localIdx = static_cast<uint32_t>(ctx.localTextureSources->size());
+            const bool pureNormal =
+                (colorSpace == TextureColorSpace::Linear) && image.usedAsNormal && !image.usedAsNonNormalLinear;
+            ctx.localTextureSources->push_back(CacheTextureSource{
+                .cacheKey = image.cacheKey,
+                .filePath = image.path,
+                .encodedBytes = image.path.empty() ? image.encoded : std::vector<uint8_t>{},
+                .decodedRgba =
+                    (image.path.empty() && image.encoded.empty()) ? image.decodedRgba : std::vector<uint8_t>{},
+                .width = image.width > 0 ? static_cast<uint32_t>(image.width) : 0u,
+                .height = image.height > 0 ? static_cast<uint32_t>(image.height) : 0u,
+                .colorSpace = colorSpace,
+                .isNormalMap = pureNormal,
+            });
+            heap = localIdx;
+            ensureAlphaPlaneForImage(ctx, image, localIdx);
+            return localIdx;
+        }
         // one undecodable image must not abort the model; material falls back to no texture
         try {
             if (image.predecoded.pixels) {
-                heap = ctx.textures.loadTextureFromPixels(image.cacheKey, image.predecoded.rgba(),
-                                                          static_cast<uint32_t>(image.predecoded.width),
-                                                          static_cast<uint32_t>(image.predecoded.height), colorSpace);
+                heap = ctx.textures->loadTextureFromPixels(image.cacheKey, image.predecoded.rgba(),
+                                                           static_cast<uint32_t>(image.predecoded.width),
+                                                           static_cast<uint32_t>(image.predecoded.height), colorSpace);
             } else if (!image.decodedRgba.empty() && image.width > 0 && image.height > 0) {
-                heap = ctx.textures.loadTextureFromPixels(image.cacheKey, image.decodedRgba,
-                                                          static_cast<uint32_t>(image.width),
-                                                          static_cast<uint32_t>(image.height), colorSpace);
+                heap = ctx.textures->loadTextureFromPixels(image.cacheKey, image.decodedRgba,
+                                                           static_cast<uint32_t>(image.width),
+                                                           static_cast<uint32_t>(image.height), colorSpace);
             } else if (!image.encoded.empty()) {
-                heap = ctx.textures.loadTextureFromMemory(image.cacheKey, image.encoded, image.mime, colorSpace);
+                heap = ctx.textures->loadTextureFromMemory(image.cacheKey, image.encoded, image.mime, colorSpace);
             } else if (!image.path.empty()) {
-                heap = ctx.textures.loadTexture(image.path, colorSpace);
+                heap = ctx.textures->loadTexture(image.path, colorSpace);
             }
         } catch (const std::runtime_error& error) {
             image.isBroken = true;
@@ -695,8 +736,19 @@ namespace
                                  strView(sampler.name), sampler.min_filter, sampler.mag_filter, sampler.wrap_s,
                                  sampler.wrap_t),
                      "AssetLoader");
-            heapIndices[i] =
-                ctx.textures.getOrCreateSampler(sampler.min_filter, sampler.mag_filter, sampler.wrap_s, sampler.wrap_t);
+            if (ctx.textures != nullptr) {
+                heapIndices[i] = ctx.textures->getOrCreateSampler(sampler.min_filter, sampler.mag_filter,
+                                                                  sampler.wrap_s, sampler.wrap_t);
+            } else {
+                const auto localIdx = static_cast<uint32_t>(ctx.localSamplers->size());
+                ctx.localSamplers->push_back(SamplerOmmParams{
+                    .minFilter = sampler.min_filter,
+                    .magFilter = sampler.mag_filter,
+                    .wrapS = sampler.wrap_s,
+                    .wrapT = sampler.wrap_t,
+                });
+                heapIndices[i] = localIdx;
+            }
             ctx.geometry.samplerOmmParams[heapIndices[i]] = SamplerOmmParams{
                 .minFilter = sampler.min_filter,
                 .magFilter = sampler.mag_filter,
@@ -1347,8 +1399,8 @@ namespace
             const bool used = image.usedSrgb || image.usedLinear;
             const bool decodable =
                 !image.encoded.empty() || (!image.path.empty() && !TextureManager::isKtxPath(image.path));
-            const bool cached = (!image.usedSrgb || ctx.textures.isCached(image.cacheKey, TextureColorSpace::Srgb)) &&
-                (!image.usedLinear || ctx.textures.isCached(image.cacheKey, TextureColorSpace::Linear));
+            const bool cached = (!image.usedSrgb || ctx.textures->isCached(image.cacheKey, TextureColorSpace::Srgb)) &&
+                (!image.usedLinear || ctx.textures->isCached(image.cacheKey, TextureColorSpace::Linear));
             if (used && decodable && image.decodedRgba.empty() && !cached) {
                 const size_t bytes = image.encoded.empty() ? TextureManager::decodedRgba8FileBytes(image.path)
                                                            : TextureManager::decodedRgba8Bytes(image.encoded);
@@ -1870,21 +1922,22 @@ namespace
 
     // Primitives are independent: build each on a worker, then append in primitive order so offsets
     // match a serial build exactly.
-    static void buildGltfMeshlets(GeometryStore& geometry, uint32_t firstPrimitive)
+    static void buildGltfMeshlets(GeometryStore& geometry, uint32_t firstPrimitive, tf::Executor* executor = nullptr)
     {
-        ZoneScopedN("AssetLoader::buildGltfMeshlets");
+        ZoneScopedN("Job_Meshlets");
         const size_t count = geometry.primitiveDraws.size() - firstPrimitive;
         const size_t firstMeshlet = geometry.meshlets.size();
         const size_t firstGroup = geometry.meshletGroups.size();
         std::vector<MeshletBuild> builds(count);
-        const size_t threads =
-            parallelFor(count,
-                        [&](size_t i)
-                        {
-                            const PrimitiveDraw& draw = geometry.primitiveDraws[firstPrimitive + i];
-                            builds[i] = geometry.buildMeshlets(draw.firstIndex, draw.indexCount, draw.firstVertex,
-                                                               draw.vertexCount, static_cast<uint32_t>(i));
-                        });
+        const size_t threads = parallelFor(
+            count,
+            [&](size_t i)
+            {
+                const PrimitiveDraw& draw = geometry.primitiveDraws[firstPrimitive + i];
+                builds[i] = geometry.buildMeshlets(draw.firstIndex, draw.indexCount, draw.firstVertex, draw.vertexCount,
+                                                   static_cast<uint32_t>(i));
+            },
+            executor);
         for (size_t i = 0; i < count; ++i) {
             const MeshletGroupRange range = geometry.appendMeshlets(std::move(builds[i]));
             PrimitiveDraw& draw = geometry.primitiveDraws[firstPrimitive + i];
@@ -1939,7 +1992,7 @@ namespace
         logInfo(std::format("glTF generated normals for {} and tangents for {} of {} primitives",
                             ctx.generatedNormalPrimitives, ctx.generatedTangentPrimitives, storedPrimitives),
                 "AssetLoader");
-        buildGltfMeshlets(geometry, firstPrimitive);
+        buildGltfMeshlets(geometry, firstPrimitive, ctx.executor);
         geometry.optimizeVertexFetch(firstPrimitive);
 
         // a mesh's primitives append their vertices back to back
@@ -2135,7 +2188,7 @@ std::optional<EntityId> AssetsLoader::loadGltfModel(const std::string& modelPath
         .geometry = geometryStore,
         .materials = materialStore,
         .lights = lightStore,
-        .textures = textureManager,
+        .textures = &textureManager,
         .defaultSamplerHeap =
             textureManager.getOrCreateSampler(-1, -1, TG3_TEXTURE_WRAP_REPEAT, TG3_TEXTURE_WRAP_REPEAT),
     };
@@ -2176,4 +2229,73 @@ std::optional<EntityId> AssetsLoader::loadGltfModel(const std::string& modelPath
                         geometryStore.positions.size(), geometryStore.indices.size(), geometryStore.meshlets.size()),
             "AssetLoader");
     return id;
+}
+
+std::optional<CpuLoadedGltfModel> AssetsLoader::loadGltfCpuOnly(const std::filesystem::path& resolvedPath,
+                                                                tf::Executor* executor)
+{
+    ZoneScopedN("AssetsLoader::loadGltfCpuOnly");
+    const std::string pathString = resolvedPath.string();
+    if (!pathString.ends_with(".gltf") && !pathString.ends_with(".glb")) {
+        logError(std::format("Unsupported model format: {}", pathString), "AssetLoader");
+        return std::nullopt;
+    }
+
+    const std::string normalizedPath = resolvedPath.generic_string();
+    tg3_model model{};
+    tg3_error_stack errors;
+    tg3_error_stack_init(&errors);
+    const Tg3ParseGuard parseGuard{.model = model, .errors = errors};
+
+    tg3_parse_options opts;
+    tg3_parse_options_init(&opts);
+    opts.parse_float32 = 1;
+    opts.store_original_json = 1;
+
+    const tg3_error_code rc =
+        tg3_parse_file(&model, &errors, normalizedPath.c_str(), static_cast<uint32_t>(normalizedPath.size()), &opts);
+    if (rc != TG3_OK || model.meshes_count == 0) {
+        logError(std::format("Failed to parse glTF '{}': rc={}", pathString, static_cast<int>(rc)), "AssetLoader");
+        return std::nullopt;
+    }
+
+    CpuLoadedGltfModel out{};
+    out.resolvedPath = resolvedPath;
+    out.materialStore.beginModel();
+    // index 0 is the default glTF sampler (repeat/auto filter)
+    out.samplers.push_back(SamplerOmmParams{});
+
+    GltfLoadCtx ctx{
+        .geometry = out.geometryStore,
+        .materials = out.materialStore,
+        .lights = out.lightStore,
+        .textures = nullptr,
+        .executor = executor,
+        .localSamplers = &out.samplers,
+        .localTextureSources = &out.textureSources,
+        .defaultSamplerHeap = 0u,
+    };
+
+    parseGltfRootExtensions(ctx, model);
+    const std::vector<uint32_t> samplerHeaps = parseGltfSamplers(ctx, model);
+    parseGltfImages(ctx, model, resolvedPath);
+    parseGltfTextures(ctx, model, samplerHeaps);
+    collectGltfImageUses(ctx, model);
+    parseGltfMaterials(ctx, model);
+    parseGltfLights(ctx, model);
+    appendGltfGeometry(ctx, model);
+
+    if (!out.geometryStore.primitiveDraws.empty()) {
+        const PrimitiveDraw& first = out.geometryStore.primitiveDraws.front();
+        const PrimitiveDraw& last = out.geometryStore.primitiveDraws.back();
+        out.unionMeshletDraw.firstMeshlet = first.meshlets.firstMeshlet;
+        out.unionMeshletDraw.meshletCount =
+            (last.meshlets.firstMeshlet + last.meshlets.meshletCount) - out.unionMeshletDraw.firstMeshlet;
+    }
+
+    logInfo(std::format("CPU-parsed glTF '{}': verts={} indices={} meshlets={} textures={}",
+                        resolvedPath.filename().string(), out.geometryStore.positions.size(),
+                        out.geometryStore.indices.size(), out.geometryStore.meshlets.size(), out.textureSources.size()),
+            "AssetLoader");
+    return out;
 }

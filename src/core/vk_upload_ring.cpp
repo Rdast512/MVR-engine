@@ -34,22 +34,21 @@ namespace
 } // namespace
 
 RebarUploadRing::RebarUploadRing(const Device& deviceIn, const VkAllocator& allocatorIn, vk::DeviceSize capacityBytes) :
-    device(deviceIn), allocator(allocatorIn),
-    uploadQueue(deviceIn.hasDedicatedComputeQueue() ? deviceIn.computeQueue : deviceIn.graphicsQueue),
-    queueFamilyIndex(deviceIn.hasDedicatedComputeQueue() ? deviceIn.computeIndex : deviceIn.graphicsIndex),
-    onAsyncCompute(deviceIn.hasDedicatedComputeQueue())
+    device(deviceIn), allocator(allocatorIn), uploadQueue(deviceIn.assetUploadQueue()),
+    queueFamilyIndex(deviceIn.assetUploadQueueFamilyIndex()), onAsyncCompute(deviceIn.hasDedicatedComputeQueue()),
+    onDedicatedAssetQueue(deviceIn.hasDedicatedAssetComputeQueue())
 {
     const auto methods = device.capabilities.memoryDecompression.decompressionMethods;
     gpuDecompressSupported =
         (methods & vk::MemoryDecompressionMethodFlagBitsEXT::eGdeflate10) != vk::MemoryDecompressionMethodFlagsEXT{};
-    gpuDecompressEnabled = gpuDecompressSupported;
+    gpuDecompressEnabled.store(gpuDecompressSupported, std::memory_order_relaxed);
 
     if (const char* envGpu = std::getenv("ENGINE_GPU_DECOMPRESS"); envGpu != nullptr && envGpu[0] != '\0') {
         const std::string_view sv(envGpu);
         if (sv == "0" || sv == "false" || sv == "off") {
-            gpuDecompressEnabled = false;
+            gpuDecompressEnabled.store(false, std::memory_order_relaxed);
         } else if (sv == "1" || sv == "true" || sv == "on") {
-            gpuDecompressEnabled = gpuDecompressSupported;
+            gpuDecompressEnabled.store(gpuDecompressSupported, std::memory_order_relaxed);
         }
     }
 
@@ -83,11 +82,11 @@ RebarUploadRing::RebarUploadRing(const Device& deviceIn, const VkAllocator& allo
         setDebugName(device.vkdevice, commandBuffers[i], std::format("UploadRingCmd_{}", i));
     }
 
-    logInfo(std::format("RebarUploadRing ready: {:.1f} MiB ReBAR WC | queue={} (family={}) | "
+    logInfo(std::format("RebarUploadRing ready: {:.1f} MiB ReBAR WC | queue={} (family={}, dedicated={}) | "
                         "GDeflate1.0 supported={} enabled={}",
                         static_cast<double>(ring.capacityBytes) / (1024.0 * 1024.0),
-                        onAsyncCompute ? "async-compute" : "graphics", queueFamilyIndex, gpuDecompressSupported,
-                        gpuDecompressEnabled),
+                        onAsyncCompute ? "async-compute" : "graphics", queueFamilyIndex, onDedicatedAssetQueue,
+                        gpuDecompressSupported, gpuDecompressEnabled.load(std::memory_order_relaxed)),
             "UploadRing");
 }
 
@@ -102,24 +101,24 @@ RebarUploadRing::~RebarUploadRing()
     destroyGpuBuffer(allocator.allocator, ring, kUploadRingTracyName);
 }
 
-vk::DeviceSize RebarUploadRing::usedBytes() const noexcept
+uint64_t RebarUploadRing::completedTimeline() const noexcept
 {
-    if (pendingRanges.empty() && head == tail) {
+    if (*uploadTimeline == nullptr) {
         return 0u;
     }
-    if (head >= tail) {
-        return head - tail;
-    }
-    return (ring.capacityBytes - tail) + head;
+    return uploadTimeline.getCounterValue();
 }
+
+vk::DeviceSize RebarUploadRing::usedBytes() const noexcept { return trackedUsedBytes.load(std::memory_order_relaxed); }
 
 UploadRingStats RebarUploadRing::stats() const noexcept
 {
+    const std::lock_guard lock(statsMutex);
     return UploadRingStats{
         .capacityBytes = ring.capacityBytes,
-        .usedBytes = usedBytes(),
+        .usedBytes = trackedUsedBytes.load(std::memory_order_relaxed),
         .gpuDecompressSupported = gpuDecompressSupported,
-        .gpuDecompressEnabled = gpuDecompressEnabled,
+        .gpuDecompressEnabled = gpuDecompressEnabled.load(std::memory_order_relaxed),
         .queueFamilyIndex = queueFamilyIndex,
         .onAsyncComputeQueue = onAsyncCompute,
         .totalCompressedBytes = totalCompressedBytes,
@@ -140,12 +139,16 @@ void RebarUploadRing::reclaimCompleted()
         tail = pendingRanges.front().tailAfter;
         pendingRanges.pop_front();
     }
-    if (pendingRanges.empty()) {
+    if (pendingRanges.empty() && head == tail) {
         head = 0u;
         tail = 0u;
     }
+    const vk::DeviceSize currentUsed = (pendingRanges.empty() && head == tail)
+        ? 0u
+        : (head >= tail ? (head - tail) : ((ring.capacityBytes - tail) + head));
+    trackedUsedBytes.store(currentUsed, std::memory_order_relaxed);
 #ifdef TRACY_ENABLE
-    TracyPlot("Upload/RingUsedBytes", static_cast<int64_t>(usedBytes()));
+    TracyPlot("Upload/RingUsedBytes", static_cast<int64_t>(currentUsed));
 #endif
 }
 
@@ -177,7 +180,7 @@ RebarUploadRing::Slice RebarUploadRing::allocate(vk::DeviceSize bytes, vk::Devic
     reclaimCompleted();
     while (true) {
         const vk::DeviceSize alignedHead = alignUp(head, align);
-        if (pendingRanges.empty()) {
+        if (pendingRanges.empty() && head == tail) {
             head = 0u;
             tail = 0u;
             const Slice slice{
@@ -225,6 +228,10 @@ RebarUploadRing::Slice RebarUploadRing::allocate(vk::DeviceSize bytes, vk::Devic
             }
         }
 
+        if (pendingRanges.empty()) {
+            throw std::runtime_error(
+                std::format("RebarUploadRing::allocate ({} B) exhausted uncommitted ring space", req));
+        }
         // Wait for the oldest in-flight submission to free ring tail space
         waitTimeline(pendingRanges.front().timelineValue);
     }
@@ -243,17 +250,26 @@ vk::raii::CommandBuffer& RebarUploadRing::beginCommandBuffer()
     return cmd;
 }
 
-uint64_t RebarUploadRing::submitCommandBuffer(vk::raii::CommandBuffer& cmd)
+uint64_t RebarUploadRing::submitCommandBuffer(vk::raii::CommandBuffer& cmd, vk::Semaphore waitSemaphore,
+                                              uint64_t waitValue, vk::PipelineStageFlags2 waitStage)
 {
     cmd.end();
     const uint64_t signalValue = ++nextTimelineValue;
     const vk::CommandBufferSubmitInfo cmdInfo{.commandBuffer = *cmd};
+    const vk::SemaphoreSubmitInfo waitInfo{
+        .semaphore = waitSemaphore,
+        .value = waitValue,
+        .stageMask = waitStage,
+    };
     const vk::SemaphoreSubmitInfo signalInfo{
         .semaphore = *uploadTimeline,
         .value = signalValue,
         .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
     };
+    const bool hasWait = (waitSemaphore != nullptr && waitValue > 0u);
     const vk::SubmitInfo2 submitInfo{
+        .waitSemaphoreInfoCount = hasWait ? 1u : 0u,
+        .pWaitSemaphoreInfos = hasWait ? &waitInfo : nullptr,
         .commandBufferInfoCount = 1u,
         .pCommandBufferInfos = &cmdInfo,
         .signalSemaphoreInfoCount = 1u,
@@ -265,8 +281,10 @@ uint64_t RebarUploadRing::submitCommandBuffer(vk::raii::CommandBuffer& cmd)
     const uint32_t submittedSlot = (nextSlot + kCommandBufferSlots - 1u) % kCommandBufferSlots;
     slotTimelineValues[submittedSlot] = signalValue;
     pendingRanges.push_back(PendingRange{.timelineValue = signalValue, .tailAfter = head});
+    const vk::DeviceSize currentUsed = head >= tail ? (head - tail) : ((ring.capacityBytes - tail) + head);
+    trackedUsedBytes.store(currentUsed, std::memory_order_relaxed);
 #ifdef TRACY_ENABLE
-    TracyPlot("Upload/RingUsedBytes", static_cast<int64_t>(usedBytes()));
+    TracyPlot("Upload/RingUsedBytes", static_cast<int64_t>(currentUsed));
 #endif
     return signalValue;
 }
@@ -274,6 +292,7 @@ uint64_t RebarUploadRing::submitCommandBuffer(vk::raii::CommandBuffer& cmd)
 void RebarUploadRing::recordDecompressStats(uint64_t compressedBytes, uint64_t decompressedBytes, uint64_t pageCount,
                                             double elapsedMs)
 {
+    const std::lock_guard lock(statsMutex);
     totalCompressedBytes += compressedBytes;
     totalDecompressedBytes += decompressedBytes;
     totalPagesDecompressed += pageCount;
@@ -284,6 +303,39 @@ void RebarUploadRing::recordDecompressStats(uint64_t compressedBytes, uint64_t d
         TracyPlot("Upload/DecompressMBps", lastBatchThroughputMBps);
 #endif
     }
+}
+
+uint64_t RebarUploadRing::copyHostBytesToDevice(vk::Buffer dstBuffer, vk::DeviceSize dstOffset,
+                                                std::span<const std::byte> bytes, bool waitForCompletion)
+{
+    ZoneScopedN("UploadRing::copyHostBytesToDevice");
+    if (bytes.empty()) {
+        return 0u;
+    }
+    const vk::DeviceSize maxChunk = std::max<vk::DeviceSize>(ring.capacityBytes / 2u, vk::DeviceSize{4u} << 20);
+    uint64_t lastTimeline = 0u;
+    vk::DeviceSize cursor = 0u;
+    while (cursor < bytes.size()) {
+        const vk::DeviceSize chunk = std::min<vk::DeviceSize>(maxChunk, bytes.size() - cursor);
+        const Slice slice = allocate(chunk, 16u);
+        std::memcpy(slice.mapped, bytes.data() + cursor, static_cast<size_t>(chunk));
+
+        vk::raii::CommandBuffer& cmd = beginCommandBuffer();
+        recordCopyBuffer(cmd, *ring.buffer, dstBuffer, chunk, slice.offset, dstOffset + cursor);
+        const vk::MemoryBarrier2 barrier{
+            .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+        };
+        cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1u, .pMemoryBarriers = &barrier});
+        lastTimeline = submitCommandBuffer(cmd);
+        cursor += chunk;
+    }
+    if (waitForCompletion && lastTimeline > 0u) {
+        waitTimeline(lastTimeline);
+    }
+    return lastTimeline;
 }
 
 uint64_t RebarUploadRing::decompressPagesToDevice(std::span<const GDeflatePageUpload> pages, bool waitForCompletion)

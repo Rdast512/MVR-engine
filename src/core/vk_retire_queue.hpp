@@ -62,6 +62,7 @@ public:
     }
 
     void retire(GpuBuffer&& buffer, const char* tracyName = nullptr);
+    void retireAfter(uint64_t timelineValue, GpuBuffer&& buffer, const char* tracyName = nullptr);
     void retire(HostBuffer&& buffer, const char* tracyName = nullptr);
     void retire(vk::raii::Buffer&& buffer, VmaAllocation memory, const char* tracyName = nullptr);
     void retire(vk::raii::ImageView&& view, vk::raii::Image&& image, VmaAllocation memory,

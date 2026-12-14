@@ -112,6 +112,8 @@ public:
     vk::raii::Queue presentQueue = nullptr; ///< Queue supporting presentation; may alias graphicsQueue.
     vk::raii::Queue transferQueue = nullptr; ///< Transfer queue; aliases another family's queue when not dedicated.
     vk::raii::Queue computeQueue = nullptr; ///< Compute queue; aliases another family's queue when not dedicated.
+    vk::raii::Queue assetComputeQueue =
+        nullptr; ///< Second compute queue (index 1) dedicated to background asset streaming.
 
     /// Unique queue family indices used by this device (passed to resource sharing mode setup).
     std::vector<uint32_t> queueFamilyIndices;
@@ -123,12 +125,33 @@ public:
     uint32_t computeIndex = 0; ///< Queue family index of the compute queue (always valid; may equal graphicsIndex).
     uint32_t graphicsIndex = 0; ///< Queue family index of the graphics queue.
     uint32_t presentIndex = 0; ///< Queue family index of the present queue.
+    uint32_t computeFamilyQueueCount = 0; ///< Queue count exposed by computeIndex family.
 
     /// True when transfer work has its own queue family (separate pool / command buffers).
     [[nodiscard]] bool hasDedicatedTransferQueue() const noexcept { return transferIndex != graphicsIndex; }
 
     /// True when async compute work has its own queue family (separate pool / command buffers).
     [[nodiscard]] bool hasDedicatedComputeQueue() const noexcept { return computeIndex != graphicsIndex; }
+
+    /// True when background asset streaming has a dedicated second compute queue (never contends with frame compute).
+    [[nodiscard]] bool hasDedicatedAssetComputeQueue() const noexcept
+    {
+        return hasDedicatedComputeQueue() && computeFamilyQueueCount >= 2u && *assetComputeQueue != nullptr;
+    }
+
+    /// Queue used by RebarUploadRing & background asset uploads (dedicated compute queue 1 when available).
+    [[nodiscard]] const vk::raii::Queue& assetUploadQueue() const noexcept
+    {
+        if (hasDedicatedAssetComputeQueue()) {
+            return assetComputeQueue;
+        }
+        return hasDedicatedComputeQueue() ? computeQueue : graphicsQueue;
+    }
+
+    [[nodiscard]] uint32_t assetUploadQueueFamilyIndex() const noexcept
+    {
+        return hasDedicatedComputeQueue() ? computeIndex : graphicsIndex;
+    }
 
     HardwareCapabilities capabilities =
         HardwareCapabilities{}; ///< Cached hardware capability support flags (e.g., ray-tracing, mesh shaders).

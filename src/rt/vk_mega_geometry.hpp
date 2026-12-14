@@ -5,6 +5,7 @@
 #include "../core/vk_allocator.hpp"
 #include "../core/vk_device.hpp"
 #include "../core/vk_frame_sync.hpp"
+#include "../core/vk_upload_ring.hpp"
 #include "vk_omm.hpp"
 
 #include <cstdint>
@@ -60,7 +61,9 @@ struct ModelMegaGeometryInput
     // BDA of the model's uploaded AssetBuffer::MeshletTriangles slice
     vk::DeviceAddress meshletTrianglesBaseAddress = 0;
     std::span<const GpuPrimitive> modelPrimitives;
-    const MaterialStore& materialStore;
+    const MaterialStore* materialStore = nullptr;
+    // Optional per-primitive GpuMaterial::flags (used by worker-thread async builds without touching MaterialStore)
+    std::span<const uint32_t> primitiveMaterialFlags{};
     // Optional per-model baked OMM data; non-null attaches per-cluster OMM subranges to alpha-tested CLASes
     const ModelOmmData* ommData = nullptr;
 };
@@ -69,3 +72,8 @@ struct ModelMegaGeometryInput
 // DeviceOnly clasPool, and builds 1 compact cluster BLAS per non-empty primitive into blasPool.
 [[nodiscard]] ModelMegaGeometry buildModelMegaGeometry(const Device& device, const VkAllocator& allocator,
                                                        FrameSync& frameSync, const ModelMegaGeometryInput& input);
+
+// M7.4: Thread-safe overload submitting CLAS/BLAS builds on RebarUploadRing's dedicated asset compute queue.
+[[nodiscard]] ModelMegaGeometry buildModelMegaGeometry(const Device& device, const VkAllocator& allocator,
+                                                       RebarUploadRing& uploadRing,
+                                                       const ModelMegaGeometryInput& input);

@@ -6,8 +6,11 @@
 #include "vk_device.hpp"
 
 #include <array>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <mutex>
 #include <span>
 #include <vulkan/vulkan_raii.hpp>
 
@@ -61,15 +64,28 @@ public:
     [[nodiscard]] bool isGpuDecompressionSupported() const noexcept { return gpuDecompressSupported; }
     [[nodiscard]] bool isGpuDecompressionActive() const noexcept
     {
-        return gpuDecompressSupported && gpuDecompressEnabled;
+        return gpuDecompressSupported && gpuDecompressEnabled.load(std::memory_order_relaxed);
     }
-    [[nodiscard]] bool& gpuDecompressionEnabledRef() noexcept { return gpuDecompressEnabled; }
+    [[nodiscard]] bool getGpuDecompressionEnabled() const noexcept
+    {
+        return gpuDecompressEnabled.load(std::memory_order_relaxed);
+    }
+    void setGpuDecompressionEnabled(bool enabled) noexcept
+    {
+        gpuDecompressEnabled.store(enabled && gpuDecompressSupported, std::memory_order_relaxed);
+    }
     [[nodiscard]] bool usesAsyncComputeQueue() const noexcept { return onAsyncCompute; }
+    [[nodiscard]] bool usesDedicatedAssetQueue() const noexcept { return onDedicatedAssetQueue; }
     [[nodiscard]] uint32_t uploadQueueFamilyIndex() const noexcept { return queueFamilyIndex; }
     [[nodiscard]] vk::Semaphore timelineSemaphore() const noexcept { return *uploadTimeline; }
+    [[nodiscard]] vk::Buffer ringBuffer() const noexcept { return *ring.buffer; }
+    [[nodiscard]] uint64_t completedTimeline() const noexcept;
     [[nodiscard]] vk::DeviceSize capacityBytes() const noexcept { return ring.capacityBytes; }
     [[nodiscard]] vk::DeviceSize usedBytes() const noexcept;
     [[nodiscard]] UploadRingStats stats() const noexcept;
+
+    // Serializes command-pool / ring / queue access across background asset workers and main-thread commit (M7.4).
+    [[nodiscard]] std::unique_lock<std::mutex> lockUpload() { return std::unique_lock<std::mutex>(uploadMutex); }
 
     // Non-blocking reclamation of completed ring allocations and command slots; plots Upload/RingUsedBytes.
     void reclaimCompleted();
@@ -84,12 +100,19 @@ public:
     [[nodiscard]] vk::raii::CommandBuffer& beginCommandBuffer();
 
     // Ends and submits the command buffer on the decompression queue, signaling uploadTimeline and tracking ring tail.
-    [[nodiscard]] uint64_t submitCommandBuffer(vk::raii::CommandBuffer& cmd);
+    // Optional waitSemaphore/waitValue orders GPU copies after an in-flight frame without blocking the CPU.
+    [[nodiscard]] uint64_t
+    submitCommandBuffer(vk::raii::CommandBuffer& cmd, vk::Semaphore waitSemaphore = nullptr, uint64_t waitValue = 0u,
+                        vk::PipelineStageFlags2 waitStage = vk::PipelineStageFlagBits2::eAllCommands);
 
     // Streams compressed GDeflate 1.0 pages through the ReBAR ring and executes vkCmdDecompressMemoryEXT in batches
     // that fit the ring, emitting a post-decompression barrier and updating throughput stats & Tracy plots.
     // Returns the final timeline value covering all submitted decompression batches (0 if pages is empty).
     [[nodiscard]] uint64_t decompressPagesToDevice(std::span<const GDeflatePageUpload> pages, bool waitForCompletion);
+
+    // Streams uncompressed host bytes through the ReBAR ring via vkCmdCopyBuffer2 into a DeviceOnly buffer.
+    [[nodiscard]] uint64_t copyHostBytesToDevice(vk::Buffer dstBuffer, vk::DeviceSize dstOffset,
+                                                 std::span<const std::byte> bytes, bool waitForCompletion);
 
     void recordDecompressStats(uint64_t compressedBytes, uint64_t decompressedBytes, uint64_t pageCount,
                                double elapsedMs);
@@ -106,8 +129,13 @@ private:
     const vk::raii::Queue& uploadQueue;
     uint32_t queueFamilyIndex = 0;
     bool onAsyncCompute = false;
+    bool onDedicatedAssetQueue = false;
     bool gpuDecompressSupported = false;
-    bool gpuDecompressEnabled = false;
+    std::atomic<bool> gpuDecompressEnabled{false};
+
+    mutable std::mutex uploadMutex;
+    mutable std::mutex statsMutex;
+    std::atomic<vk::DeviceSize> trackedUsedBytes{0u};
 
     GpuBuffer ring;
     vk::DeviceSize head = 0;

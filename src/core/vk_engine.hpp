@@ -5,6 +5,7 @@
 #include "../ui/engine_ui.hpp"
 #include "../util/vk_tracy.hpp"
 #include "asset_cache.hpp"
+#include "asset_streamer.hpp"
 #include "assets_loader.hpp"
 #include "scene/vk_camera.hpp"
 #include "scene/vk_scene.hpp"
@@ -37,6 +38,7 @@ class Engine
     std::unique_ptr<RetireQueue> retireQueue;
     std::unique_ptr<RebarUploadRing> uploadRing;
     std::unique_ptr<AssetCache> assetCache;
+    std::unique_ptr<AssetStreamer> assetStreamer;
     std::unique_ptr<Scene> scene;
     std::unique_ptr<AssetsLoader> assetsLoader;
     std::unique_ptr<AssetBuffers> assetBuffers;
@@ -60,6 +62,8 @@ class Engine
     float frameMs = 0.0f;
 
     bool loadModelAsset(const std::filesystem::path& assetPath, glm::vec3 position);
+    uint64_t enqueueAsyncModelLoad(const std::filesystem::path& assetPath, glm::vec3 position);
+    void commitLoadedAssets();
     void unloadAllModels();
     void loadModelFromUi(const std::filesystem::path& assetPath, glm::vec3 position);
     void unloadModel(EntityId id);

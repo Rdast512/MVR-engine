@@ -83,10 +83,49 @@ public:
         std::vector<uint32_t> pageUncompressedSizes;
     };
 
+    // RAII move-only GPU texture prepared on a background worker thread before render-thread adoption (M7.4).
+    struct PreparedTexture
+    {
+        VmaAllocator allocator = nullptr;
+        std::string cacheKey;
+        TextureColorSpace colorSpace = TextureColorSpace::Srgb;
+        vk::Format format = vk::Format::eUndefined;
+        uint32_t mipLevels = 1u;
+        TextureAsset asset;
+        bool needsGraphicsAcquire = false;
+        bool valid = false;
+
+        PreparedTexture() = default;
+        ~PreparedTexture();
+        PreparedTexture(const PreparedTexture&) = delete;
+        PreparedTexture& operator=(const PreparedTexture&) = delete;
+        PreparedTexture(PreparedTexture&& other) noexcept;
+        PreparedTexture& operator=(PreparedTexture&& other) noexcept;
+        void destroy() noexcept;
+    };
+
     // M7.3: Streams GDeflate BC7/BC5 mip chains through RebarUploadRing -> vkCmdDecompressMemoryEXT into transient
-    // DeviceOnly scratch, copies to optimal images via vkCmdCopyBufferToImage2, and performs graphics QFOT.
+    // DeviceOnly scratch, copies to optimal images via vkCmdCopyMemoryToImageKHR, and performs graphics QFOT if needed.
     [[nodiscard]] std::vector<uint32_t> loadTexturesFromGDeflate(std::span<const GDeflateTextureUpload> requests,
                                                                  RebarUploadRing& uploadRing, FrameSync& frameSync);
+
+    // M7.4 thread-safe worker helpers (never touch TextureManager maps or DescriptorManager):
+    // Streams GDeflate BC7/BC5 mip chains on uploadRing's asset compute queue (caller holds uploadRing.lockUpload()).
+    [[nodiscard]] static std::vector<PreparedTexture>
+    prepareGDeflateTexturesAsync(const Device& deviceWrapper, const VkAllocator& allocator, RebarUploadRing& uploadRing,
+                                 std::span<const GDeflateTextureUpload> requests);
+
+    // Pure-device Vulkan 1.4 hostImageCopy into optimal VkImage (100% thread-safe for distinct images, no queue
+    // submit).
+    [[nodiscard]] static PreparedTexture
+    prepareBcTextureHostCopy(const Device& deviceWrapper, const VkAllocator& allocator, std::string cacheKey,
+                             vk::Format format, uint32_t width, uint32_t height, std::span<const Ktx2MipSlice> mips,
+                             std::span<const uint8_t> data, TextureColorSpace colorSpace);
+
+    // Render-thread adoption (<0.05 ms): deduplicates against loadedTextures and writes bindless descriptor heap slots.
+    [[nodiscard]] std::vector<uint32_t> adoptPreparedTextures(std::vector<PreparedTexture>&& prepared,
+                                                              uint32_t uploadQueueFamilyIndex,
+                                                              std::vector<vk::ImageMemoryBarrier2>& outAcquireBarriers);
     [[nodiscard]] uint32_t getOrCreateSampler(int32_t minFilter, int32_t magFilter, int32_t wrapS, int32_t wrapT);
     [[nodiscard]] std::optional<SamplerOmmParams> samplerParams(uint32_t heapIndex) const;
     [[nodiscard]] bool isCached(std::string cacheKey, TextureColorSpace colorSpace) const;
@@ -118,9 +157,9 @@ public:
     [[nodiscard]] static size_t decodedRgba8Bytes(std::span<const uint8_t> bytes);
     [[nodiscard]] static size_t decodedRgba8FileBytes(const std::string& path);
     [[nodiscard]] static bool isKtxPath(std::string_view path);
-    // Decodes mip 0 of a KTX2 texture into a 1-byte-per-texel UNORM8 alpha plane for OMM baking.
-    [[nodiscard]] bool decodeAlphaPlaneFromKtx(const std::string& path, uint32_t& outWidth, uint32_t& outHeight,
-                                               std::vector<uint8_t>& outAlpha);
+    // Decodes mip 0 of a KTX2 texture into a 1-byte-per-texel UNORM8 alpha plane for OMM baking (thread-safe).
+    [[nodiscard]] static bool decodeAlphaPlaneFromKtx(const std::string& path, uint32_t& outWidth, uint32_t& outHeight,
+                                                      std::vector<uint8_t>& outAlpha);
 
     // Uploads between begin and flush share one command buffer and one submit + fence wait.
     // Heap indices returned in between are valid, but the images are not sampleable until flush.
@@ -142,7 +181,7 @@ public:
 
 private:
     // Resolve a relative path against the current working directory
-    [[nodiscard]] std::string resolvePath(std::string_view path);
+    [[nodiscard]] static std::string resolvePath(std::string_view path);
     [[nodiscard]] std::optional<uint32_t> cachedHeapIndex(const std::string& key) const;
 
     void generateMipmaps(vk::raii::CommandBuffer& commandBuffer, vk::raii::Image& image, int32_t texWidth,

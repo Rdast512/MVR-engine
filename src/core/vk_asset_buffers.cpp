@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <utility>
 #include "Constants.h"
+#include "asset_streamer.hpp"
 #include "static_headers/logger.hpp"
 #include "util/debug.hpp"
 #include "util/vk_tracy.hpp"
@@ -228,7 +229,7 @@ void AssetBuffers::destroyAssetBuffer(AssetBuffer id)
     destroyGpuBuffer(allocator.allocator, target, info.tracyName);
 }
 
-void AssetBuffers::retireAssetBuffer(AssetBuffer id)
+void AssetBuffers::retireAssetBuffer(AssetBuffer id, uint64_t retireTimelineOverride)
 {
     GpuBuffer& target = assetBuffers[std::to_underlying(id)];
     if (!target.isValid()) {
@@ -238,7 +239,11 @@ void AssetBuffers::retireAssetBuffer(AssetBuffer id)
     logDebug(std::format("retire {} (used {} / cap {} bda=0x{:x})", info.tracyName, formatBytes(target.usedBytes),
                          formatBytes(target.capacityBytes), static_cast<uint64_t>(target.address)),
              "AssetBuffers");
-    retireQueue.retire(std::exchange(target, GpuBuffer{}), info.tracyName);
+    if (retireTimelineOverride > 0u) {
+        retireQueue.retireAfter(retireTimelineOverride, std::exchange(target, GpuBuffer{}), info.tracyName);
+    } else {
+        retireQueue.retire(std::exchange(target, GpuBuffer{}), info.tracyName);
+    }
 }
 
 uint32_t AssetBuffers::uploadedCount(AssetBuffer id) const noexcept
@@ -294,9 +299,10 @@ GpuBuffer AssetBuffers::createAssetBuffer(AssetBuffer id, vk::DeviceSize capacit
                            nullptr, extraUsage);
 }
 
-void AssetBuffers::installAssetBuffer(AssetBuffer id, GpuBuffer&& next, vk::DeviceSize usedBytes)
+void AssetBuffers::installAssetBuffer(AssetBuffer id, GpuBuffer&& next, vk::DeviceSize usedBytes,
+                                      uint64_t retireTimelineOverride)
 {
-    retireAssetBuffer(id);
+    retireAssetBuffer(id, retireTimelineOverride);
 
     GpuBuffer& dst = assetBuffers[std::to_underlying(id)];
     const AssetBufferInfo& info = kAssetBufferInfo[std::to_underlying(id)];
@@ -965,7 +971,7 @@ void AssetBuffers::flushGpuAssets()
                                                          .scratchMeshletVertices = geometryStore.meshletVertices,
                                                          .meshletTrianglesBaseAddress = meshletTriBase,
                                                          .modelPrimitives = packed.primitives,
-                                                         .materialStore = materialStore,
+                                                         .materialStore = &materialStore,
                                                          .ommData = &allocation.ommData,
                                                      });
     for (size_t p = 0; p < packed.primitives.size(); ++p) {
@@ -1163,7 +1169,7 @@ std::optional<EntityId> AssetBuffers::commitCachedModel(CachedModelData&& cached
                                                                 .scratchMeshletVertices = scratchMeshletVertices,
                                                                 .meshletTrianglesBaseAddress = meshletTriBase,
                                                                 .modelPrimitives = primitives,
-                                                                .materialStore = materialStore,
+                                                                .materialStore = &materialStore,
                                                                 .ommData = &ommData,
                                                             });
     for (size_t p = 0; p < primitives.size(); ++p) {
@@ -1531,7 +1537,7 @@ std::optional<EntityId> AssetBuffers::commitCompressedCachedModel(CompressedCach
                                                                 .scratchMeshletVertices = cached.cpuMeshletVertices,
                                                                 .meshletTrianglesBaseAddress = meshletTriBase,
                                                                 .modelPrimitives = primitives,
-                                                                .materialStore = materialStore,
+                                                                .materialStore = &materialStore,
                                                                 .ommData = &ommData,
                                                             });
     for (size_t p = 0; p < primitives.size(); ++p) {
@@ -1624,6 +1630,354 @@ std::optional<EntityId> AssetBuffers::commitCompressedCachedModel(CompressedCach
 #endif
     tracyPlotResources();
     return entity;
+}
+
+AsyncCommitResult AssetBuffers::commitPreparedModel(PreparedAsset&& prepared)
+{
+    ZoneScopedN("AssetBuffers::commitPreparedModel");
+    AsyncCommitResult result{};
+
+    // Deduplicate if the same model finished loading twice or was already loaded synchronously
+    if (const std::optional<ModelId> existing = findModel(prepared.sourceKey)) {
+        result.entity = instantiateModel(*existing, Transform{.position = prepared.position});
+        return result;
+    }
+
+    materialStore.beginModel();
+    std::vector<uint32_t> uploadedTexHeaps;
+    uploadedTexHeaps.reserve(prepared.textures.size());
+    bool texturesCommitted = false;
+    const ScopeExit rollback(
+        [&]
+        {
+            if (!texturesCommitted) {
+                textureManager.releaseUnreferenced(uploadedTexHeaps);
+                materialStore.discardModel();
+            }
+        });
+
+    // 1. Adopt worker-prepared GPU textures (pure CPU descriptor writes, <0.05 ms)
+    const std::vector<uint32_t> localTexToHeap = textureManager.adoptPreparedTextures(
+        std::move(prepared.textures), uploadRing.uploadQueueFamilyIndex(), result.textureAcquireBarriers);
+    for (const uint32_t heap : localTexToHeap) {
+        if (heap != kNoneIndex && heap != textureManager.getDefaultTextureIndex()) {
+            uploadedTexHeaps.push_back(heap);
+        }
+    }
+
+    std::vector<uint32_t> localSampToHeap(prepared.samplers.size(), kNoneIndex);
+    for (size_t i = 0; i < prepared.samplers.size(); ++i) {
+        const SamplerOmmParams& s = prepared.samplers[i];
+        localSampToHeap[i] = textureManager.getOrCreateSampler(s.minFilter, s.magFilter, s.wrapS, s.wrapT);
+    }
+
+    // 2. Remap model-local materials into live MaterialStore rows
+    const uint32_t defaultMatId = materialStore.defaultMaterialId();
+    std::vector<uint32_t> localMatToRow(prepared.materials.size(), defaultMatId);
+    const auto mapTex = [&](uint32_t localIdx) -> uint32_t
+    { return localIdx < localTexToHeap.size() ? localTexToHeap[localIdx] : kNoneIndex; };
+    const auto mapSamp = [&](uint32_t localIdx) -> uint32_t
+    { return localIdx < localSampToHeap.size() ? localSampToHeap[localIdx] : kNoneIndex; };
+    for (size_t i = 0; i < prepared.materials.size(); ++i) {
+        GpuMaterial gpu = prepared.materials[i].material;
+        MaterialPbrExtension ext = prepared.materials[i].extension;
+        remapMaterialSlots(gpu, ext, mapTex, mapSamp);
+        localMatToRow[i] = materialStore.add(gpu, ext, prepared.materials[i].name);
+    }
+
+    const auto mapMatRow = [&](uint32_t localIdx) -> uint32_t
+    { return localIdx < localMatToRow.size() ? localMatToRow[localIdx] : defaultMatId; };
+    const auto mapPrimMatRow = [&](uint32_t localIdx) -> uint32_t
+    {
+        const uint32_t row = mapMatRow(localIdx);
+        return (row == defaultMatId) ? kNoneIndex : row;
+    };
+
+    std::vector<GpuPrimitive> primitives = std::move(prepared.primitives);
+    for (GpuPrimitive& prim : primitives) {
+        prim.materialId = mapPrimMatRow(prim.materialId);
+    }
+    std::vector<GpuEmissiveTriangle> emissiveTriangles = std::move(prepared.emissiveTriangles);
+    for (GpuEmissiveTriangle& tri : emissiveTriangles) {
+        tri.materialId = mapMatRow(tri.materialId);
+    }
+
+    // 3. Direct ReBAR writes for Materials & PbrExt (zero GPU copy, zero CPU wait!)
+    if (!materialStore.dirtyRows.empty()) {
+        const auto writeRebarTable = [&](AssetBuffer tableId, const std::vector<MaterialRowRun>& runs,
+                                         std::span<const std::byte> packedBytes, vk::DeviceSize elemStride,
+                                         bool isExtension)
+        {
+            vk::DeviceSize maxEnd = 0u;
+            for (const MaterialRowRun& run : runs) {
+                maxEnd = std::max(maxEnd, static_cast<vk::DeviceSize>(run.firstRow + run.rowCount) * elemStride);
+            }
+            if (maxEnd == 0u) {
+                return;
+            }
+            GpuBuffer& dst = assetBuffers[std::to_underlying(tableId)];
+            if (dst.isValid() && maxEnd <= dst.capacityBytes) {
+                for (const MaterialRowRun& run : runs) {
+                    const vk::DeviceSize byteOffset = static_cast<vk::DeviceSize>(run.firstRow) * elemStride;
+                    const vk::DeviceSize byteCount = static_cast<vk::DeviceSize>(run.rowCount) * elemStride;
+                    std::memcpy(static_cast<std::byte*>(dst.mapped) + byteOffset,
+                                packedBytes.data() + static_cast<vk::DeviceSize>(run.packedOffset) * elemStride,
+                                static_cast<size_t>(byteCount));
+                }
+                dst.usedBytes = std::max(dst.usedBytes, maxEnd);
+            } else {
+                // Buffer must grow: pack all live rows from CPU MaterialStore straight into a fresh ReBAR buffer
+                // (avoids WC readback or GPU stall, retires old buffer cleanly via RetireQueue).
+                std::vector<uint32_t> allRows;
+                allRows.reserve(materialStore.infos.size());
+                for (uint32_t r = 0; r < materialStore.infos.size(); ++r) {
+                    if (!materialStore.infos[r].isFree) {
+                        allRows.push_back(r);
+                    }
+                }
+                const PackedMaterialBatch fullBatch = packMaterialBatch(materialStore, allRows);
+                const auto& fullRuns = isExtension ? fullBatch.extensionRuns : fullBatch.materialRuns;
+                const std::span<const std::byte> fullBytes = isExtension
+                    ? std::as_bytes(std::span(fullBatch.extensions))
+                    : std::as_bytes(std::span(fullBatch.materials));
+                vk::DeviceSize fullEnd = maxEnd;
+                for (const MaterialRowRun& run : fullRuns) {
+                    fullEnd = std::max(fullEnd, static_cast<vk::DeviceSize>(run.firstRow + run.rowCount) * elemStride);
+                }
+                const vk::DeviceSize newCap = nextCapacity(dst.capacityBytes, fullEnd);
+                GpuBuffer fresh = createAssetBuffer(tableId, newCap);
+                for (const MaterialRowRun& run : fullRuns) {
+                    const vk::DeviceSize byteOffset = static_cast<vk::DeviceSize>(run.firstRow) * elemStride;
+                    const vk::DeviceSize byteCount = static_cast<vk::DeviceSize>(run.rowCount) * elemStride;
+                    std::memcpy(static_cast<std::byte*>(fresh.mapped) + byteOffset,
+                                fullBytes.data() + static_cast<vk::DeviceSize>(run.packedOffset) * elemStride,
+                                static_cast<size_t>(byteCount));
+                }
+                installAssetBuffer(tableId, std::move(fresh), fullEnd);
+            }
+        };
+
+        const PackedMaterialBatch batch = packMaterialBatch(materialStore, materialStore.dirtyRows);
+        writeRebarTable(AssetBuffer::Materials, batch.materialRuns, std::as_bytes(std::span(batch.materials)),
+                        sizeof(GpuMaterial), false);
+        writeRebarTable(AssetBuffer::PbrExt, batch.extensionRuns, std::as_bytes(std::span(batch.extensions)),
+                        sizeof(GpuMaterialExtension), true);
+        materialStore.dirtyRows.clear();
+    }
+
+    // 4. Plan DeviceOnly model-sliced AssetBuffers (bulk slab + remapped Primitives + EmissiveTriangles)
+    std::array<uint32_t, kAssetBufferCount> firsts{};
+    std::array<vk::DeviceSize, kAssetBufferCount> dstOffsets{};
+    std::array<vk::DeviceSize, kAssetBufferCount> copySizes{};
+
+    for (size_t i = 0; i < kAssetBufferCount; ++i) {
+        const auto id = static_cast<AssetBuffer>(i);
+        if (!isModelSliced(id)) {
+            continue;
+        }
+        firsts[i] = uploadedCount(id);
+        dstOffsets[i] = asset(id).usedBytes;
+        if (id == AssetBuffer::Primitives) {
+            copySizes[i] = static_cast<vk::DeviceSize>(primitives.size()) * sizeof(GpuPrimitive);
+        } else if (id == AssetBuffer::EmissiveTriangles) {
+            copySizes[i] = static_cast<vk::DeviceSize>(emissiveTriangles.size()) * sizeof(GpuEmissiveTriangle);
+        } else {
+            copySizes[i] = prepared.geometrySlices[i].byteSize;
+        }
+    }
+
+    struct GrownGeom
+    {
+        AssetBuffer id;
+        GpuBuffer buffer;
+        vk::DeviceSize prevUsedBytes = 0;
+        vk::DeviceSize newUsedBytes = 0;
+    };
+    std::vector<GrownGeom> grownGeom;
+    grownGeom.reserve(kAssetBufferCount);
+    std::array<vk::Buffer, kAssetBufferCount> dstVkBuffers{};
+    bool hasAnyGpuCopy = false;
+
+    for (size_t i = 0; i < kAssetBufferCount; ++i) {
+        const auto id = static_cast<AssetBuffer>(i);
+        if (!isModelSliced(id) || copySizes[i] == 0u) {
+            continue;
+        }
+        hasAnyGpuCopy = true;
+        const vk::DeviceSize neededEnd = dstOffsets[i] + copySizes[i];
+        if (!assetBuffers[i].isValid() || neededEnd > assetBuffers[i].capacityBytes) {
+            const vk::DeviceSize newCap = nextCapacity(assetBuffers[i].capacityBytes, neededEnd);
+            GrownGeom& g = grownGeom.emplace_back(GrownGeom{
+                .id = id,
+                .buffer = createAssetBuffer(id, newCap),
+                .prevUsedBytes = assetBuffers[i].usedBytes,
+                .newUsedBytes = neededEnd,
+            });
+            dstVkBuffers[i] = *g.buffer.buffer;
+        } else {
+            dstVkBuffers[i] = *assetBuffers[i].buffer;
+        }
+    }
+
+    // 5. Submit ONE non-blocking VRAM-to-VRAM copy batch on uploadRing (GPU-ordered after previous frame, zero CPU
+    // wait!)
+    if (hasAnyGpuCopy) {
+        const std::unique_lock uploadLock = uploadRing.lockUpload();
+
+        const vk::DeviceSize primBytes = copySizes[std::to_underlying(AssetBuffer::Primitives)];
+        const vk::DeviceSize emissiveBytes = copySizes[std::to_underlying(AssetBuffer::EmissiveTriangles)];
+        const vk::DeviceSize alignedPrimBytes = (primBytes + 15u) & ~vk::DeviceSize{15u};
+        const vk::DeviceSize totalRingBytes = alignedPrimBytes + emissiveBytes;
+        RebarUploadRing::Slice ringSlice{};
+        if (totalRingBytes > 0u) {
+            ringSlice = uploadRing.allocate(totalRingBytes, 16u);
+            if (primBytes > 0u) {
+                std::memcpy(ringSlice.mapped, primitives.data(), static_cast<size_t>(primBytes));
+            }
+            if (emissiveBytes > 0u) {
+                std::memcpy(static_cast<std::byte*>(ringSlice.mapped) + alignedPrimBytes, emissiveTriangles.data(),
+                            static_cast<size_t>(emissiveBytes));
+            }
+        }
+
+        vk::raii::CommandBuffer& cmd = uploadRing.beginCommandBuffer();
+        const auto beginLabelFn = device.getDispatcher()->vkCmdBeginDebugUtilsLabelEXT;
+        const auto endLabelFn = device.getDispatcher()->vkCmdEndDebugUtilsLabelEXT;
+        if (beginLabelFn != nullptr) {
+            cmd.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{.pLabelName = "GPU_CommitPreparedAsset"});
+        }
+
+        for (const GrownGeom& g : grownGeom) {
+            if (g.prevUsedBytes > 0u) {
+                recordCopyBuffer(cmd, *assetBuffers[std::to_underlying(g.id)].buffer, *g.buffer.buffer,
+                                 g.prevUsedBytes);
+            }
+        }
+        for (size_t i = 0; i < kAssetBufferCount; ++i) {
+            const auto id = static_cast<AssetBuffer>(i);
+            if (!isModelSliced(id) || copySizes[i] == 0u) {
+                continue;
+            }
+            if (id == AssetBuffer::Primitives) {
+                recordCopyBuffer(cmd, uploadRing.ringBuffer(), dstVkBuffers[i], primBytes, ringSlice.offset,
+                                 dstOffsets[i]);
+            } else if (id == AssetBuffer::EmissiveTriangles) {
+                recordCopyBuffer(cmd, uploadRing.ringBuffer(), dstVkBuffers[i], emissiveBytes,
+                                 ringSlice.offset + alignedPrimBytes, dstOffsets[i]);
+            } else {
+                recordCopyBuffer(cmd, *prepared.geometrySlab.buffer, dstVkBuffers[i], copySizes[i],
+                                 prepared.geometrySlices[i].slabOffset, dstOffsets[i]);
+            }
+        }
+
+        const vk::MemoryBarrier2 publishCopies{
+            .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+        };
+        cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1u, .pMemoryBarriers = &publishCopies});
+        if (endLabelFn != nullptr) {
+            cmd.endDebugUtilsLabelEXT();
+        }
+
+        // Order after the most recently submitted frame so in-place appends never race with in-flight reads
+        const vk::Semaphore waitFrameSem =
+            frameSync.frameTimelineValue > 0u ? *frameSync.frameTimelineSemaphore : vk::Semaphore{};
+        result.uploadTimelineValue = uploadRing.submitCommandBuffer(cmd, waitFrameSem, frameSync.frameTimelineValue);
+    }
+
+    // Keep replaced prior buffers & geometrySlab alive until the upcoming frame (which waits on uploadTimelineValue)
+    // completes; retiring at frameTimelineValue (N-1) would destroy them while UploadRingCmd is still executing!
+    const uint64_t nextFrameTimeline = frameSync.frameTimelineValue + 1u;
+    for (GrownGeom& g : grownGeom) {
+        installAssetBuffer(g.id, std::move(g.buffer), g.newUsedBytes, hasAnyGpuCopy ? nextFrameTimeline : 0u);
+    }
+    for (size_t i = 0; i < kAssetBufferCount; ++i) {
+        const auto id = static_cast<AssetBuffer>(i);
+        if (!isModelSliced(id) || copySizes[i] == 0u) {
+            continue;
+        }
+        assetBuffers[i].usedBytes = std::max(assetBuffers[i].usedBytes, dstOffsets[i] + copySizes[i]);
+    }
+    if (prepared.geometrySlab.isValid()) {
+        retireQueue.retireAfter(nextFrameTimeline, std::exchange(prepared.geometrySlab, GpuBuffer{}),
+                                "GPU/AsyncGeometrySlab");
+        prepared.slabAllocator = nullptr;
+    }
+
+    // 6. Append rebased CPU catalog entries, create entity, retain textures & materials, and publish ModelTable
+    const uint32_t primBase = static_cast<uint32_t>(geometryStore.primitiveDraws.size());
+    const uint32_t nodeBase = static_cast<uint32_t>(geometryStore.nodeDraws.size());
+    const uint32_t vertexBase = firsts[std::to_underlying(AssetBuffer::Positions)];
+    const uint32_t meshletBase = firsts[std::to_underlying(AssetBuffer::Meshlets)];
+    const uint32_t groupBase = firsts[std::to_underlying(AssetBuffer::MeshletGroups)];
+    const uint32_t indexBase = firsts[std::to_underlying(AssetBuffer::Indices)];
+
+    for (PrimitiveDraw draw : prepared.primitiveDraws) {
+        draw.firstVertex += vertexBase;
+        draw.firstIndex += indexBase;
+        draw.meshlets.firstMeshlet += meshletBase;
+        draw.firstGroup += groupBase;
+        draw.materialId = mapMatRow(draw.materialId);
+        geometryStore.primitiveDraws.push_back(draw);
+    }
+    for (NodeDraw node : prepared.nodeDraws) {
+        node.firstPrimitive += primBase;
+        geometryStore.nodeDraws.push_back(node);
+    }
+    geometryStore.flushedPrimitiveCount = static_cast<uint32_t>(geometryStore.primitiveDraws.size());
+    geometryStore.flushedNodeCount = static_cast<uint32_t>(geometryStore.nodeDraws.size());
+
+    MeshletDraw unionDraw = prepared.unionMeshletDraw;
+    unionDraw.firstMeshlet += meshletBase;
+
+    const auto primCount = static_cast<uint32_t>(prepared.primitiveDraws.size());
+    const EntityId entity = objectStorage.create(Transform{.position = prepared.position}, unionDraw, primBase,
+                                                 primCount, prepared.sourceKey);
+
+    std::ranges::sort(uploadedTexHeaps);
+    const auto [uFirst, uLast] = std::ranges::unique(uploadedTexHeaps);
+    uploadedTexHeaps.erase(uFirst, uLast);
+    textureManager.retain(uploadedTexHeaps);
+    texturesCommitted = true;
+
+    const auto modelId = static_cast<ModelId>(modelAllocations.size());
+    ModelAllocation allocation{
+        .gpu = {},
+        .primitives = {primBase, primCount},
+        .auxBlobs = {geometryStore.flushedAuxBlobCount, 0u},
+        .nodes = {nodeBase, static_cast<uint32_t>(prepared.nodeDraws.size())},
+        .key = std::move(prepared.sourceKey),
+        .meshletDraw = unionDraw,
+        .localBounds = prepared.localBounds,
+        .lights = std::move(prepared.lights),
+        .emissivePrimRanges = {},
+        .emissiveTriangleCount = static_cast<uint32_t>(emissiveTriangles.size()),
+        .materialRefs = materialStore.commitModel(),
+        .textureRefs = std::move(uploadedTexHeaps),
+        .extraAttributeMask = prepared.extraAttributeMask,
+        .refCount = 0u,
+        .ommData = std::move(prepared.ommData),
+        .megaGeometry = std::move(prepared.megaGeometry),
+    };
+    allocation.emissivePrimRanges.reserve(prepared.emissivePrimRanges.size());
+    for (const CachedRange& r : prepared.emissivePrimRanges) {
+        allocation.emissivePrimRanges.push_back(ElementRange{.first = r.first, .count = r.count});
+    }
+    for (size_t i = 0; i < kAssetBufferCount; ++i) {
+        if (isModelSliced(static_cast<AssetBuffer>(i))) {
+            allocation.gpu[i] = {firsts[i], uploadedCount(static_cast<AssetBuffer>(i)) - firsts[i]};
+        }
+    }
+
+    modelAllocations.push_back(std::move(allocation));
+    attachEntity(entity, modelId);
+    uploadLights();
+    rebuildModelTable();
+    tracyPlotResources();
+    result.entity = entity;
+    return result;
 }
 
 void AssetBuffers::appendMaterialUploads(PackedScratch& packed, std::vector<AssetUpload>& uploads) const

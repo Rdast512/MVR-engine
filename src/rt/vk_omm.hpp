@@ -164,6 +164,11 @@ struct GDeflateOmmBlobRef
                                                   FrameSync& frameSync, std::string_view modelName,
                                                   uint32_t primitiveCount, const BakedModelOmm& bakedModel);
 
+// M7.4: Thread-safe overload submitting OMM builds on RebarUploadRing's dedicated asset compute queue.
+[[nodiscard]] ModelOmmData buildModelOmmFromBaked(const Device& device, const VkAllocator& allocator,
+                                                  RebarUploadRing& uploadRing, std::string_view modelName,
+                                                  uint32_t primitiveCount, const BakedModelOmm& bakedModel);
+
 // M7.3: Decompresses baked OMM payloads on async compute via RebarUploadRing -> vkCmdDecompressMemoryEXT
 // directly into DeviceOnly buffers and builds VkMicromapEXT objects with zero host staging.
 [[nodiscard]] ModelOmmData buildModelOmmFromGDeflate(const Device& device, const VkAllocator& allocator,

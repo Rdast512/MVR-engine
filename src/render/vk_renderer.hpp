@@ -142,6 +142,9 @@ public:
     void rebuildSwapchainResources();
     void drawFrame();
     void waitIdle() const;
+    // M7.4: registers a one-shot GPU timeline dependency from frame-boundary async asset commits (zero CPU wait).
+    void queueUploadDependency(vk::Semaphore uploadSemaphore, uint64_t timelineValue,
+                               std::vector<vk::ImageMemoryBarrier2> textureAcquireBarriers = {});
     [[nodiscard]] vk::Format getDepthFormat() const noexcept { return depthFormat; }
     [[nodiscard]] uint32_t getLastSwapchainImageIndex() const noexcept { return lastSwapchainImageIndex; }
     [[nodiscard]] const HiZPyramid& getHiZPyramid() const noexcept { return hizPyramid; }
@@ -300,6 +303,9 @@ private:
     uint32_t frameNumber = 0;
     uint32_t lastSwapchainImageIndex = 0;
     vk::Buffer pendingSwapchainCopyBuffer{};
+    vk::Semaphore pendingUploadSemaphore{};
+    uint64_t pendingUploadWaitValue = 0u;
+    std::vector<vk::ImageMemoryBarrier2> pendingTextureAcquireBarriers;
     vk::Format depthFormat = vk::Format::eUndefined;
     AttachmentImage visBuffer;
     AttachmentImage depthAttachment;

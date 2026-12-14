@@ -51,11 +51,16 @@ void RetireQueue::flushAll()
 
 void RetireQueue::retire(GpuBuffer&& buffer, const char* tracyName)
 {
+    retireAfter(currentTimeline(), std::move(buffer), tracyName);
+}
+
+void RetireQueue::retireAfter(uint64_t timelineValue, GpuBuffer&& buffer, const char* tracyName)
+{
     if (!buffer.isValid()) {
         return;
     }
     const VmaAllocator vma = allocator.allocator;
-    retireAfter(currentTimeline(),
+    retireAfter(timelineValue,
                 [vma, buf = std::move(buffer), tracyName]() mutable { destroyGpuBuffer(vma, buf, tracyName); });
 }
 

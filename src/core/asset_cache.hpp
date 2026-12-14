@@ -191,6 +191,8 @@ struct AssetCacheWriteJob
 
     std::vector<SamplerOmmParams> samplers;
     std::vector<CacheTextureSource> textureSources;
+    // Optional pre-encoded BC7/BC5 mip chains (populated by M7.4 AssetStreamer so AssetCache skips re-encoding)
+    std::vector<EncodedBcTexture> preEncodedTextures;
     std::vector<CachedMaterialRecord> materials;
     std::vector<PrimitiveDraw> primitiveDraws;
     std::vector<NodeDraw> nodeDraws;
@@ -260,6 +262,9 @@ public:
     // Attempts to load and validate a cached model keeping bulk blobs GDeflate-compressed for GPU decompression (M7.3).
     [[nodiscard]] std::optional<CompressedCachedModelData> tryLoadCompressed(const std::filesystem::path& sourcePath,
                                                                              uint64_t ommConfigHash) const;
+
+    // Encodes one CacheTextureSource to a BC7/BC5 mip chain (thread-safe, reusable by AssetStreamer M7.4).
+    [[nodiscard]] static std::optional<EncodedBcTexture> encodeTextureSource(const CacheTextureSource& src);
 
     // Enqueues asynchronous BC7/BC5 encoding + GDeflate 1.0 compression + atomic .ecache write.
     void enqueueWrite(AssetCacheWriteJob&& job);

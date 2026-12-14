@@ -1,5 +1,6 @@
 set(CORE_SOURCES
     asset_cache.cpp
+    asset_streamer.cpp
     assets_loader.cpp
     geometry_store.cpp
     pbr.cpp

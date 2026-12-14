@@ -125,6 +125,7 @@ void Engine::initialize()
     retireQueue = std::make_unique<RetireQueue>(*allocator, *frameSync);
     uploadRing = std::make_unique<RebarUploadRing>(*device, *allocator);
     assetCache = std::make_unique<AssetCache>();
+    assetStreamer = std::make_unique<AssetStreamer>(*device, *allocator, *assetCache, *uploadRing);
 
     camera = std::make_unique<Camera>(*swapChain);
     camera->createBuffers(*device, *allocator);
@@ -187,7 +188,8 @@ void Engine::initialize()
                                           tracyContext.get(), tracyComputeContext.get(), kImGuiEnabled);
     renderer->rebuildSwapchainResources();
 
-    ui = std::make_unique<EngineUi>(window, *device, *swapChain, *scene, *assetBuffers, *textureManager, *uploadRing);
+    ui = std::make_unique<EngineUi>(window, *device, *swapChain, *scene, *assetBuffers, *textureManager, *uploadRing,
+                                    *assetStreamer);
     ui->init();
 
 #if ENGINE_BUILD_CHECKS
@@ -205,6 +207,9 @@ void Engine::initialize()
         .readback = nullptr,
         .loadModel = [this](const std::filesystem::path& assetPath, glm::vec3 position)
         { return loadModelAsset(assetPath, position); },
+        .enqueueAsyncLoad = [this](const std::filesystem::path& assetPath, glm::vec3 position)
+        { return enqueueAsyncModelLoad(assetPath, position); },
+        .hasAsyncLoadsPending = [this]() { return assetStreamer && assetStreamer->hasPendingWork(); },
         .unloadAllModels = [this]() { unloadAllModels(); },
         .setUiOpen = [this](bool open) { ui->setOpen(open); },
         .seed = 0,
@@ -338,6 +343,9 @@ int Engine::run()
         }
 
         if (!minimized && !quit) {
+            // M7.4: non-blocking frame-boundary commit of completed background asset loads (at most 1/frame)
+            commitLoadedAssets();
+
             // WASD moves, LShift up, LCtrl down (disabled during deterministic check runs)
             if (!ui->isOpen() && !checkActive) {
                 ZoneScopedN("CameraInput");
@@ -487,6 +495,72 @@ bool Engine::loadModelAsset(const std::filesystem::path& assetPath, glm::vec3 po
     return true;
 }
 
+uint64_t Engine::enqueueAsyncModelLoad(const std::filesystem::path& assetPath, glm::vec3 position)
+{
+    const std::optional<std::filesystem::path> modelFile = AssetsLoader::resolveModelPath(assetPath);
+    if (!modelFile) {
+        return 0u;
+    }
+    if (const std::optional<ModelId> model = assetBuffers->findModel(modelFile->string())) {
+        assetBuffers->instantiateModel(*model, Transform{.position = position});
+        frameData->rebuildNodeInstanceLayout();
+        frameData->ensureInstanceCapacity(scene->objectStorage.size());
+        return 0u;
+    }
+    return assetStreamer ? assetStreamer->enqueueLoad(*modelFile, position) : 0u;
+}
+
+void Engine::commitLoadedAssets()
+{
+    if (!assetStreamer) {
+        return;
+    }
+    ZoneScopedN("Engine::commitLoadedAssets");
+
+    for (const CompletedLoadEvent& ev : assetStreamer->popFailedEvents()) {
+        if (ui) {
+            ui->setLoadStatus(ev.message, true);
+        }
+    }
+
+    // Commit at most one ready model per frame boundary to guarantee smooth <1 ms frame pacing
+    if (std::optional<PreparedAsset> ready = assetStreamer->tryPopReady()) {
+        const std::string displayName = ready->displayName;
+        const bool wasCacheHit = ready->isCacheHit;
+        const bool usedGpuDecomp = ready->usedGpuDecompress;
+        const double totalSec = ready->elapsedSeconds;
+
+        const auto commitStart = std::chrono::steady_clock::now();
+        AsyncCommitResult commitRes = assetBuffers->commitPreparedModel(std::move(*ready));
+        const double commitMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - commitStart).count();
+
+        if (commitRes.entity) {
+            if (commitRes.uploadTimelineValue > 0u || !commitRes.textureAcquireBarriers.empty()) {
+                renderer->queueUploadDependency(uploadRing->timelineSemaphore(), commitRes.uploadTimelineValue,
+                                                std::move(commitRes.textureAcquireBarriers));
+            }
+            frameData->rebuildNodeInstanceLayout();
+            frameData->ensureInstanceCapacity(scene->objectStorage.size());
+#ifdef TRACY_ENABLE
+            {
+                const std::string msg = std::format("CommitAsyncModel {} ({:.2f} ms)", displayName, commitMs);
+                TracyMessage(msg.c_str(), msg.size());
+            }
+#endif
+            const char* modeTag = wasCacheHit ? (usedGpuDecomp ? "GPU .ecache" : "CPU .ecache") : "cold glTF";
+            logInfo(std::format("Committed async model '{}' ({}, total {:.2f} s, main-thread commit {:.2f} ms)",
+                                displayName, modeTag, totalSec, commitMs),
+                    "Engine");
+            if (ui) {
+                ui->setLoadStatus(std::format("Loaded {} in {:.2f} s ({}, commit {:.1f} ms)", displayName, totalSec,
+                                              modeTag, commitMs),
+                                  false);
+            }
+        }
+    }
+}
+
 void Engine::unloadAllModels()
 {
     ZoneScopedN("Engine::unloadAllModels");
@@ -509,21 +583,34 @@ void Engine::loadModelFromUi(const std::filesystem::path& assetPath, glm::vec3 p
 {
     ZoneScopedN("Engine::loadModelFromUi");
     const std::string name = assetPath.filename().string();
-    logInfo(std::format("Load model started: {}", assetPath.string()), "Engine");
+    const std::optional<std::filesystem::path> modelFile = AssetsLoader::resolveModelPath(assetPath);
+    if (!modelFile) {
+        ui->setLoadStatus(std::format("Failed to resolve {}", name), true);
+        return;
+    }
+
+    // Already on GPU: O(1) instancing with zero I/O or GPU wait
+    if (const std::optional<ModelId> existing = assetBuffers->findModel(modelFile->string())) {
+        assetBuffers->instantiateModel(*existing, Transform{.position = position});
+        frameData->rebuildNodeInstanceLayout();
+        frameData->ensureInstanceCapacity(scene->objectStorage.size());
+        ui->setLoadStatus(std::format("Instanced {}", name), false);
+        return;
+    }
+
+    logInfo(std::format("Async load started: {}", modelFile->string()), "Engine");
 #ifdef TRACY_ENABLE
     {
-        const std::string msg = std::format("LoadModel {}", assetPath.string());
+        const std::string msg = std::format("EnqueueAsyncModel {}", modelFile->string());
         TracyMessage(msg.c_str(), msg.size());
     }
 #endif
-    const auto start = std::chrono::steady_clock::now();
-    const bool loaded = loadModelAsset(assetPath, position);
-    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    if (!loaded) {
-        ui->setLoadStatus(std::format("Failed to load {}", name), true);
+    const uint64_t jobId = assetStreamer ? assetStreamer->enqueueLoad(*modelFile, position) : 0u;
+    if (jobId == 0u) {
+        ui->setLoadStatus(std::format("Failed to queue {}", name), true);
         return;
     }
-    ui->setLoadStatus(std::format("Loaded {} in {:.2f} s", name, seconds), false);
+    ui->setLoadStatus(std::format("Loading {} in background...", name), false);
 }
 
 void Engine::unloadModel(EntityId id)
@@ -552,6 +639,12 @@ void Engine::cleanup()
     }
     if (device && *device->vkdevice) {
         device->vkdevice.waitIdle();
+    }
+
+    // Drain background Taskflow workers & free any un-committed GPU assets before tearing down Vulkan subsystems
+    if (assetStreamer) {
+        assetStreamer->shutdown();
+        assetStreamer.reset();
     }
 
 #if ENGINE_BUILD_CHECKS

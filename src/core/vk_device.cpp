@@ -802,14 +802,22 @@ void Device::createLogicalDevice()
     const auto duplicates = std::ranges::unique(queueFamilyIndices);
     queueFamilyIndices.erase(duplicates.begin(), duplicates.end());
 
-    // graphics highest priority so async compute/transfer work never starves the frame
-    constexpr float kGraphicsQueuePriority = 1.0f;
-    constexpr float kBackgroundQueuePriority = 0.5f;
+    // graphics highest priority so async compute/transfer work never starves the frame;
+    // request a second lower-priority compute queue for background asset streaming when exposed (M7.4)
+    computeFamilyQueueCount = (computeIndex < families.size()) ? families[computeIndex].queueCount : 1u;
+    static constexpr float kGraphicsQueuePriority = 1.0f;
+    static constexpr float kBackgroundQueuePriority = 0.5f;
+    static constexpr std::array<float, 2> kComputeQueuePriorities{0.5f, 0.25f};
     std::vector<vk::DeviceQueueCreateInfo> queueCreateInfos;
     queueCreateInfos.reserve(queueFamilyIndices.size());
     for (const uint32_t family : queueFamilyIndices) {
-        const float* priority = (family == graphicsIndex) ? &kGraphicsQueuePriority : &kBackgroundQueuePriority;
-        queueCreateInfos.push_back({.queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = priority});
+        if (family == computeIndex && hasDedicatedComputeQueue() && computeFamilyQueueCount >= 2u) {
+            queueCreateInfos.push_back(
+                {.queueFamilyIndex = family, .queueCount = 2, .pQueuePriorities = kComputeQueuePriorities.data()});
+        } else {
+            const float* priority = (family == graphicsIndex) ? &kGraphicsQueuePriority : &kBackgroundQueuePriority;
+            queueCreateInfos.push_back({.queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = priority});
+        }
     }
 
     vk::DeviceCreateInfo deviceCreateInfo{.pNext = &featureChain.get<vk::PhysicalDeviceFeatures2>(),
@@ -836,15 +844,20 @@ void Device::createQueues()
     presentQueue = vk::raii::Queue(vkdevice, presentIndex, 0);
     transferQueue = vk::raii::Queue(vkdevice, transferIndex, 0);
     computeQueue = vk::raii::Queue(vkdevice, computeIndex, 0);
+    if (hasDedicatedComputeQueue() && computeFamilyQueueCount >= 2u) {
+        assetComputeQueue = vk::raii::Queue(vkdevice, computeIndex, 1);
+        setDebugName(vkdevice, assetComputeQueue, "AssetComputeQueue");
+    }
 
     setDebugName(vkdevice, graphicsQueue, "GraphicsQueue");
     setDebugName(vkdevice, presentQueue, "PresentQueue");
     setDebugName(vkdevice, transferQueue, "TransferQueue");
     setDebugName(vkdevice, computeQueue, "ComputeQueue");
 
-    logInfo(std::format("Queue families: graphics={} present={} transfer={}{} compute={}{} (distinct {})",
-                        graphicsIndex, presentIndex, transferIndex,
-                        hasDedicatedTransferQueue() ? " (dedicated)" : " (shared)", computeIndex,
-                        computeIndex != graphicsIndex ? " (async)" : " (shared)", queueFamilyIndices.size()),
+    logInfo(std::format(
+                "Queue families: graphics={} present={} transfer={}{} compute={}{} assetCompute={} (distinct {})",
+                graphicsIndex, presentIndex, transferIndex, hasDedicatedTransferQueue() ? " (dedicated)" : " (shared)",
+                computeIndex, computeIndex != graphicsIndex ? " (async)" : " (shared)",
+                hasDedicatedAssetComputeQueue() ? "dedicated[1]" : "aliased", queueFamilyIndices.size()),
             "Device");
 }

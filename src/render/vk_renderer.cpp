@@ -917,6 +917,18 @@ void Renderer::recordAccumulate(const vk::raii::CommandBuffer& cmd)
     ++accumSampleCount;
 }
 
+void Renderer::queueUploadDependency(vk::Semaphore uploadSemaphore, uint64_t timelineValue,
+                                     std::vector<vk::ImageMemoryBarrier2> textureAcquireBarriers)
+{
+    if (uploadSemaphore != nullptr && timelineValue > 0u) {
+        pendingUploadSemaphore = uploadSemaphore;
+        pendingUploadWaitValue = std::max(pendingUploadWaitValue, timelineValue);
+    }
+    for (const vk::ImageMemoryBarrier2& barrier : textureAcquireBarriers) {
+        pendingTextureAcquireBarriers.push_back(barrier);
+    }
+}
+
 void Renderer::drawFrame()
 {
     ZoneScopedN("Renderer::drawFrame");
@@ -1265,12 +1277,24 @@ void Renderer::drawFrame()
         frameSync.slotAsyncDoneValue[currentFrame] = rtReadyValue;
         frameSync.lastGfxRtDoneValue = gfxDoneValue;
 
-        const vk::SemaphoreSubmitInfo asyncWaitInfo{
-            .semaphore = *frameSync.rtTimelineSemaphore,
-            .value = asyncWaitValue,
-            .stageMask =
-                vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
-        };
+        const bool hasUploadWait = (pendingUploadSemaphore != nullptr && pendingUploadWaitValue > 0u);
+        std::array<vk::SemaphoreSubmitInfo, 2> asyncWaitInfos{};
+        uint32_t asyncWaitCount = 0u;
+        if (asyncWaitValue > 0u) {
+            asyncWaitInfos[asyncWaitCount++] = vk::SemaphoreSubmitInfo{
+                .semaphore = *frameSync.rtTimelineSemaphore,
+                .value = asyncWaitValue,
+                .stageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                    vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
+            };
+        }
+        if (hasUploadWait) {
+            asyncWaitInfos[asyncWaitCount++] = vk::SemaphoreSubmitInfo{
+                .semaphore = pendingUploadSemaphore,
+                .value = pendingUploadWaitValue,
+                .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            };
+        }
         const vk::CommandBufferSubmitInfo computeCmdInfo{.commandBuffer = *computeCmd};
         const vk::SemaphoreSubmitInfo asyncSignalInfo{
             .semaphore = *frameSync.rtTimelineSemaphore,
@@ -1278,16 +1302,22 @@ void Renderer::drawFrame()
             .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
         };
         const vk::SubmitInfo2 asyncSubmitInfo{
-            .waitSemaphoreInfoCount = asyncWaitValue > 0u ? 1u : 0u,
-            .pWaitSemaphoreInfos = asyncWaitValue > 0u ? &asyncWaitInfo : nullptr,
+            .waitSemaphoreInfoCount = asyncWaitCount,
+            .pWaitSemaphoreInfos = asyncWaitCount > 0u ? asyncWaitInfos.data() : nullptr,
             .commandBufferInfoCount = 1u,
             .pCommandBufferInfos = &computeCmdInfo,
             .signalSemaphoreInfoCount = 1u,
             .pSignalSemaphoreInfos = &asyncSignalInfo,
         };
 
-        // Pre-RT runs with zero waits to overlap async compute and swapchain acquire; Post-RT joins both
+        // Pre-RT runs with zero waits to overlap async compute and swapchain acquire (waits on uploadTimeline only on
+        // a commit frame); Post-RT joins both
         const vk::CommandBufferSubmitInfo preCmdInfo{.commandBuffer = *preCmd};
+        const vk::SemaphoreSubmitInfo preUploadWaitInfo{
+            .semaphore = pendingUploadSemaphore,
+            .value = pendingUploadWaitValue,
+            .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        };
         std::array<vk::CommandBufferSubmitInfo, 6> postCmdInfos{};
         uint32_t postCmdCount = 0u;
         if (runNrcThisFrame) {
@@ -1336,6 +1366,8 @@ void Renderer::drawFrame()
         };
         const std::array<vk::SubmitInfo2, 2> gfxSubmits = {
             vk::SubmitInfo2{
+                .waitSemaphoreInfoCount = hasUploadWait ? 1u : 0u,
+                .pWaitSemaphoreInfos = hasUploadWait ? &preUploadWaitInfo : nullptr,
                 .commandBufferInfoCount = 1u,
                 .pCommandBufferInfos = &preCmdInfo,
             },
@@ -1354,6 +1386,7 @@ void Renderer::drawFrame()
             device.computeQueue.submit2(asyncSubmitInfo, nullptr);
             graphicsQueue.submit2(gfxSubmits, fence);
         }
+        pendingUploadWaitValue = 0u;
     } else {
         auto& postCmd = frameSync.postRtCommandBuffers[currentFrame];
         preCmd.reset();
@@ -1403,10 +1436,20 @@ void Renderer::drawFrame()
         }
         frameSync.slotAsyncDoneValue[currentFrame] = 0;
 
-        const vk::SemaphoreSubmitInfo waitSemaphoreInfo = {
+        const bool hasUploadWait = (pendingUploadSemaphore != nullptr && pendingUploadWaitValue > 0u);
+        std::array<vk::SemaphoreSubmitInfo, 2> waitSemaphoreInfos{};
+        uint32_t waitCount = 0u;
+        waitSemaphoreInfos[waitCount++] = vk::SemaphoreSubmitInfo{
             .semaphore = presentSemaphore,
             .stageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
         };
+        if (hasUploadWait) {
+            waitSemaphoreInfos[waitCount++] = vk::SemaphoreSubmitInfo{
+                .semaphore = pendingUploadSemaphore,
+                .value = pendingUploadWaitValue,
+                .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            };
+        }
         std::array<vk::CommandBufferSubmitInfo, 7> cmdInfos{};
         uint32_t cmdCount = 0u;
         cmdInfos[cmdCount++] = {.commandBuffer = *preCmd};
@@ -1437,8 +1480,8 @@ void Renderer::drawFrame()
             },
         };
         const vk::SubmitInfo2 submitInfo{
-            .waitSemaphoreInfoCount = 1u,
-            .pWaitSemaphoreInfos = &waitSemaphoreInfo,
+            .waitSemaphoreInfoCount = waitCount,
+            .pWaitSemaphoreInfos = waitSemaphoreInfos.data(),
             .commandBufferInfoCount = cmdCount,
             .pCommandBufferInfos = cmdInfos.data(),
             .signalSemaphoreInfoCount = static_cast<uint32_t>(signalSemaphoreInfos.size()),
@@ -1448,6 +1491,7 @@ void Renderer::drawFrame()
             ZoneScopedN("QueueSubmit");
             graphicsQueue.submit2(submitInfo, fence);
         }
+        pendingUploadWaitValue = 0u;
     }
 
     if (runNrcThisFrame) {
@@ -1488,6 +1532,14 @@ void Renderer::recordPreRtPasses(const vk::raii::CommandBuffer& cmd)
     const bool gpuTrace = tracyContext != nullptr && tracyContext->isActive();
     TracyVkCtx const gpuCtx = gpuTrace ? tracyContext->getHandle() : nullptr;
 #endif
+
+    if (!pendingTextureAcquireBarriers.empty()) {
+        cmd.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = static_cast<uint32_t>(pendingTextureAcquireBarriers.size()),
+            .pImageMemoryBarriers = pendingTextureAcquireBarriers.data(),
+        });
+        pendingTextureAcquireBarriers.clear();
+    }
 
     const vk::ImageSubresourceRange colorRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
     vk::ImageAspectFlags depthBarrierAspect = vk::ImageAspectFlagBits::eDepth;

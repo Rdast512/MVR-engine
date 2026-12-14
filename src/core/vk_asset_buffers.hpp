@@ -98,6 +98,15 @@ struct ModelAllocation
     ModelMegaGeometry megaGeometry;
 };
 
+struct PreparedAsset;
+
+struct AsyncCommitResult
+{
+    std::optional<EntityId> entity;
+    uint64_t uploadTimelineValue = 0; // non-zero: next frame must GPU-wait on uploadRing.timelineSemaphore()
+    std::vector<vk::ImageMemoryBarrier2> textureAcquireBarriers; // non-empty only on non-maintenance9 GPUs
+};
+
 // Device-local GPU asset buffers (geometry, materials, lights, primitives, nodes) and the host-visible GpuModel table.
 class AssetBuffers
 {
@@ -123,6 +132,8 @@ public:
     // commits a finalized model from .ecache using RebarUploadRing -> vkCmdDecompressMemoryEXT on async compute (M7.3)
     [[nodiscard]] std::optional<EntityId> commitCompressedCachedModel(CompressedCachedModelData&& cached,
                                                                       glm::vec3 position);
+    // M7.4: zero-CPU-wait frame-boundary commit of a worker-prepared asset (GPU copy ordered via timeline semaphores)
+    [[nodiscard]] AsyncCommitResult commitPreparedModel(PreparedAsset&& prepared);
     [[nodiscard]] std::optional<ModelId> findModel(std::string_view key) const;
     // new entity drawing an uploaded model; nothing is loaded or uploaded except its light rows
     EntityId instantiateModel(ModelId modelId, const Transform& transform);
@@ -175,11 +186,12 @@ private:
     // scratch NodeDraws as model-relative GpuNodes
     [[nodiscard]] std::vector<GpuNode> packScratchNodes() const;
     void destroyAssetBuffer(AssetBuffer id);
-    void retireAssetBuffer(AssetBuffer id);
+    void retireAssetBuffer(AssetBuffer id, uint64_t retireTimelineOverride = 0u);
     // allocates a GPU asset buffer with the table's memory mode (Rebar or DeviceOnly); not yet installed
     [[nodiscard]] GpuBuffer createAssetBuffer(AssetBuffer id, vk::DeviceSize capacity) const;
-    // replaces the asset buffer (destroying the old one) with an already-filled buffer
-    void installAssetBuffer(AssetBuffer id, GpuBuffer&& next, vk::DeviceSize usedBytes);
+    // replaces the asset buffer (retiring the old one) with an already-filled buffer
+    void installAssetBuffer(AssetBuffer id, GpuBuffer&& next, vk::DeviceSize usedBytes,
+                            uint64_t retireTimelineOverride = 0u);
     // ReBAR buffers receive direct CPU writes; DeviceOnly buffers share one staging buffer and submit
     void uploadAssetBuffers(std::span<const AssetUpload> uploads);
     [[nodiscard]] std::span<const std::byte> scratchBytes(AssetBuffer id, const PackedScratch& packed) const;

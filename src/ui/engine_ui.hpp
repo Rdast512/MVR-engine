@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../Constants.h"
+#include "../core/asset_streamer.hpp"
 #include "../core/object_storage.hpp"
 #include "../core/texture_manager.hpp"
 #include "../core/vk_asset_buffers.hpp"
@@ -38,7 +39,8 @@ public:
     };
 
     EngineUi(SDL_Window* window, const Device& device, const SwapChain& swapChain, const Scene& scene,
-             const AssetBuffers& assetBuffers, const TextureManager& textureManager, RebarUploadRing& uploadRing);
+             const AssetBuffers& assetBuffers, const TextureManager& textureManager, RebarUploadRing& uploadRing,
+             const AssetStreamer& assetStreamer);
     ~EngineUi();
 
     EngineUi(const EngineUi&) = delete;
@@ -109,6 +111,7 @@ private:
     const AssetBuffers& assetBuffers;
     const TextureManager& textureManager;
     RebarUploadRing& uploadRing;
+    const AssetStreamer& assetStreamer;
 
     vk::raii::DescriptorPool descriptorPool = nullptr;
     VkFormat colorFormat = VK_FORMAT_UNDEFINED;

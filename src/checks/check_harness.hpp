@@ -36,6 +36,8 @@ struct EngineCheckContext
     CheckReadback* readback = nullptr;
 
     std::function<bool(const std::filesystem::path&, glm::vec3)> loadModel;
+    std::function<uint64_t(const std::filesystem::path&, glm::vec3)> enqueueAsyncLoad;
+    std::function<bool()> hasAsyncLoadsPending;
     std::function<void()> unloadAllModels;
     std::function<void(bool)> setUiOpen;
 

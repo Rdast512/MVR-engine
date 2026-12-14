@@ -575,6 +575,11 @@ void AssetCache::waitForPendingWrites()
     idleCv.wait(lock, [this]() { return queue.empty() && !workerBusy; });
 }
 
+std::optional<EncodedBcTexture> AssetCache::encodeTextureSource(const CacheTextureSource& src)
+{
+    return ::encodeTextureSource(src);
+}
+
 void AssetCache::enqueueWrite(AssetCacheWriteJob&& job)
 {
     if (!enabled) {
@@ -638,10 +643,15 @@ bool AssetCache::writeJobToDisk(const AssetCacheWriteJob& job) const
         return false;
     }
 
-    // 1. Encode all model textures to BC7 (sRGB/linear) / BC5 (pure normal maps) in parallel.
+    // 1. Encode all model textures to BC7 (sRGB/linear) / BC5 (pure normal maps) in parallel (or reuse pre-encoded).
     const size_t texCount = job.textureSources.size();
     std::vector<std::optional<EncodedBcTexture>> encodedTextures(texCount);
-    if (texCount > 0u) {
+    const bool usePreEncoded = (job.preEncodedTextures.size() == texCount && texCount > 0u);
+    if (usePreEncoded) {
+        for (size_t i = 0; i < texCount; ++i) {
+            encodedTextures[i] = job.preEncodedTextures[i];
+        }
+    } else if (texCount > 0u) {
         warmUpKtx2BasisEncoder();
         const auto encodeOne = [&](size_t i)
         {
