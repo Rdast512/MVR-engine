@@ -22,6 +22,7 @@
 #include "vk_device.hpp"
 #include "vk_frame_sync.hpp"
 #include "vk_retire_queue.hpp"
+#include "vk_upload_ring.hpp"
 
 // Device-local SSBOs appended by flushGpuAssets, read by shaders via BDA (loaded once / rarely).
 // Order defines upload order and the kAssetBufferInfo table rows.
@@ -104,7 +105,7 @@ public:
     AssetBuffers(const Device& deviceWrapper, const VkAllocator& allocator, FrameSync& frameSync,
                  GeometryStore& geometryStore, MaterialStore& materialStore, LightStore& lightStore,
                  ObjectStorage& objectStorage, TextureManager& textureManager, RetireQueue& retireQueue,
-                 AssetCache& assetCache);
+                 AssetCache& assetCache, RebarUploadRing& uploadRing);
     ~AssetBuffers();
 
     AssetBuffers(const AssetBuffers&) = delete;
@@ -117,8 +118,11 @@ public:
     // append load scratch to device-local SSBOs as one model, then drop CPU bulk arrays.
     // scratch without a new entity (failed load) is discarded
     void flushGpuAssets();
-    // commits a finalized model loaded from .ecache (skips glTF parse, meshoptimizer, OMM bake, and BC encode)
+    // commits a finalized model loaded from .ecache using CPU GDeflate decompression + staged upload (M7.2 / A/B)
     [[nodiscard]] std::optional<EntityId> commitCachedModel(CachedModelData&& cached, glm::vec3 position);
+    // commits a finalized model from .ecache using RebarUploadRing -> vkCmdDecompressMemoryEXT on async compute (M7.3)
+    [[nodiscard]] std::optional<EntityId> commitCompressedCachedModel(CompressedCachedModelData&& cached,
+                                                                      glm::vec3 position);
     [[nodiscard]] std::optional<ModelId> findModel(std::string_view key) const;
     // new entity drawing an uploaded model; nothing is loaded or uploaded except its light rows
     EntityId instantiateModel(ModelId modelId, const Transform& transform);
@@ -209,6 +213,7 @@ private:
     TextureManager& textureManager;
     RetireQueue& retireQueue;
     AssetCache& assetCache;
+    RebarUploadRing& uploadRing;
 
     // GpuModel[modelTableCapacity], rows rewritten in place after every flush and erase (GPU idle)
     HostBuffer modelTable;

@@ -23,7 +23,9 @@
 #include "vk_allocator.hpp"
 #include "vk_descriptors.hpp"
 #include "vk_device.hpp"
+#include "vk_frame_sync.hpp"
 #include "vk_retire_queue.hpp"
+#include "vk_upload_ring.hpp"
 
 // Loads textures into GPU images and registers SampledImage descriptors on the
 // resource heap. Sampling state comes from the DescriptorManager sampler heap
@@ -67,6 +69,24 @@ public:
     [[nodiscard]] uint32_t loadTextureFromCompressedBc(std::string cacheKey, vk::Format format, uint32_t width,
                                                        uint32_t height, std::span<const Ktx2MipSlice> mips,
                                                        std::span<const uint8_t> data, TextureColorSpace colorSpace);
+
+    struct GDeflateTextureUpload
+    {
+        std::string_view cacheKey;
+        vk::Format format = vk::Format::eUndefined;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        std::span<const Ktx2MipSlice> mips;
+        TextureColorSpace colorSpace = TextureColorSpace::Srgb;
+        uint64_t uncompressedSize = 0;
+        std::vector<std::span<const uint8_t>> compressedPages;
+        std::vector<uint32_t> pageUncompressedSizes;
+    };
+
+    // M7.3: Streams GDeflate BC7/BC5 mip chains through RebarUploadRing -> vkCmdDecompressMemoryEXT into transient
+    // DeviceOnly scratch, copies to optimal images via vkCmdCopyBufferToImage2, and performs graphics QFOT.
+    [[nodiscard]] std::vector<uint32_t> loadTexturesFromGDeflate(std::span<const GDeflateTextureUpload> requests,
+                                                                 RebarUploadRing& uploadRing, FrameSync& frameSync);
     [[nodiscard]] uint32_t getOrCreateSampler(int32_t minFilter, int32_t magFilter, int32_t wrapS, int32_t wrapT);
     [[nodiscard]] std::optional<SamplerOmmParams> samplerParams(uint32_t heapIndex) const;
     [[nodiscard]] bool isCached(std::string cacheKey, TextureColorSpace colorSpace) const;

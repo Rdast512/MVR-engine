@@ -17,6 +17,7 @@
 #include "vk_frame_sync.hpp"
 #include "vk_retire_queue.hpp"
 #include "vk_swapchain.hpp"
+#include "vk_upload_ring.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -34,6 +35,7 @@ class Engine
     std::unique_ptr<SwapChain> swapChain;
     std::unique_ptr<FrameSync> frameSync;
     std::unique_ptr<RetireQueue> retireQueue;
+    std::unique_ptr<RebarUploadRing> uploadRing;
     std::unique_ptr<AssetCache> assetCache;
     std::unique_ptr<Scene> scene;
     std::unique_ptr<AssetsLoader> assetsLoader;

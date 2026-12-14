@@ -123,6 +123,7 @@ void Engine::initialize()
 
     frameSync = std::make_unique<FrameSync>(*device);
     retireQueue = std::make_unique<RetireQueue>(*allocator, *frameSync);
+    uploadRing = std::make_unique<RebarUploadRing>(*device, *allocator);
     assetCache = std::make_unique<AssetCache>();
 
     camera = std::make_unique<Camera>(*swapChain);
@@ -137,7 +138,7 @@ void Engine::initialize()
 
     assetBuffers = std::make_unique<AssetBuffers>(*device, *allocator, *frameSync, scene->geometryStore,
                                                   scene->materialStore, scene->lightStore, scene->objectStorage,
-                                                  *textureManager, *retireQueue, *assetCache);
+                                                  *textureManager, *retireQueue, *assetCache, *uploadRing);
     assetBuffers->init();
 
     frameData = std::make_unique<FrameData>(*device, *allocator, *assetBuffers, scene->objectStorage, scene->lightStore,
@@ -186,7 +187,7 @@ void Engine::initialize()
                                           tracyContext.get(), tracyComputeContext.get(), kImGuiEnabled);
     renderer->rebuildSwapchainResources();
 
-    ui = std::make_unique<EngineUi>(window, *device, *swapChain, *scene, *assetBuffers, *textureManager);
+    ui = std::make_unique<EngineUi>(window, *device, *swapChain, *scene, *assetBuffers, *textureManager, *uploadRing);
     ui->init();
 
 #if ENGINE_BUILD_CHECKS
@@ -437,10 +438,25 @@ bool Engine::loadModelAsset(const std::filesystem::path& assetPath, glm::vec3 po
             frameData->ensureInstanceCapacity(scene->objectStorage.size());
             return true;
         }
-        // M7.2: warm .ecache hit skips glTF parse, meshoptimizer, OMM CPU bake, and BC7/BC5 encode
+        // M7.2 / M7.3: warm .ecache hit skips glTF parse, meshoptimizer, OMM CPU bake, and BC7/BC5 encode
         if (assetCache && assetCache->isEnabled()) {
             const uint64_t ommHash = OmmBakeConfig::fromEnv().configHash();
-            if (std::optional<CachedModelData> cached = assetCache->tryLoad(*modelFile, ommHash)) {
+            if (uploadRing && uploadRing->isGpuDecompressionActive()) {
+                if (std::optional<CompressedCachedModelData> compressed =
+                        assetCache->tryLoadCompressed(*modelFile, ommHash)) {
+                    try {
+                        if (assetBuffers->commitCompressedCachedModel(std::move(*compressed), position)) {
+                            frameData->rebuildNodeInstanceLayout();
+                            frameData->ensureInstanceCapacity(scene->objectStorage.size());
+                            return true;
+                        }
+                    } catch (const std::exception& error) {
+                        logWarn(std::format("GPU GDeflate commit failed for '{}': {}; falling back to cold glTF load",
+                                            name, error.what()),
+                                "Engine");
+                    }
+                }
+            } else if (std::optional<CachedModelData> cached = assetCache->tryLoad(*modelFile, ommHash)) {
                 try {
                     if (assetBuffers->commitCachedModel(std::move(*cached), position)) {
                         frameData->rebuildNodeInstanceLayout();
@@ -580,6 +596,7 @@ void Engine::cleanup()
     assetBuffers.reset(); // before assetsLoader: holds refs to its vertex/index vectors
     assetsLoader.reset();
     assetCache.reset();
+    uploadRing.reset();
     scene.reset();
     camera.reset();
     retireQueue.reset();

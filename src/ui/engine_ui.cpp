@@ -181,9 +181,10 @@ namespace
 #endif
 
 EngineUi::EngineUi(SDL_Window* window, const Device& device, const SwapChain& swapChain, const Scene& scene,
-                   const AssetBuffers& assetBuffers, const TextureManager& textureManager) :
+                   const AssetBuffers& assetBuffers, const TextureManager& textureManager,
+                   RebarUploadRing& uploadRing) :
     window(window), device(device), swapChain(swapChain), scene(scene), assetBuffers(assetBuffers),
-    textureManager(textureManager)
+    textureManager(textureManager), uploadRing(uploadRing)
 {
 }
 
@@ -531,6 +532,17 @@ void EngineUi::drawLoadPanel()
             ImGui::TextUnformatted(loadStatus.c_str());
         }
     }
+
+    ImGui::Separator();
+    const UploadRingStats ringStats = uploadRing.stats();
+    ImGui::BeginDisabled(!ringStats.gpuDecompressSupported);
+    ImGui::Checkbox("GPU GDeflate decompression", &uploadRing.gpuDecompressionEnabledRef());
+    ImGui::EndDisabled();
+    ImGui::SetItemTooltip("M7.3 A/B toggle: VK_EXT_memory_decompression on async compute vs CPU libdeflate");
+    ImGui::TextDisabled("ReBAR ring %.0f MiB (%s) | decompressed %.1f -> %.1f MiB (%.0f MB/s)",
+                        toMiB(ringStats.capacityBytes), ringStats.onAsyncComputeQueue ? "async-compute" : "graphics",
+                        toMiB(ringStats.totalCompressedBytes), toMiB(ringStats.totalDecompressedBytes),
+                        ringStats.lastBatchThroughputMBps);
 #endif
 }
 

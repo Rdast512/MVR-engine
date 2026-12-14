@@ -3,6 +3,7 @@
 #include "../static_headers/logger.hpp"
 #include "../util/vk_tracy.hpp"
 #include "texture_manager.hpp"
+#include "vk_asset_buffers.hpp"
 
 #include <libdeflate.h>
 #include <taskflow/algorithm/for_each.hpp>
@@ -329,6 +330,170 @@ namespace
         std::array<uint32_t, 13> subdivHistogram{};
         uint32_t valid = 0;
     };
+    struct ParsedCacheContainer
+    {
+        AssetCacheHeader header{};
+        std::filesystem::path cachePath;
+        std::vector<uint8_t> fileBytes;
+        std::vector<AssetCacheBlobDesc> blobs;
+        std::vector<AssetCachePageDesc> pages;
+        double diskReadMs = 0.0;
+
+        std::vector<SamplerOmmParams> samplers;
+        std::vector<CachedTextureRecord> textures;
+        std::vector<CachedMaterialRecord> materials;
+        std::vector<PrimitiveDraw> primitiveDraws;
+        std::vector<NodeDraw> nodeDraws;
+        std::vector<GpuLight> lights;
+        std::vector<CachedRange> emissivePrimRanges;
+        BakedModelOmm bakedOmm;
+    };
+
+    [[nodiscard]] std::optional<ParsedCacheContainer> loadCacheContainer(const std::filesystem::path& cachePath,
+                                                                         const std::filesystem::path& sourcePath,
+                                                                         uint64_t ommConfigHash)
+    {
+        const SourceFingerprint fp = fingerprintFile(sourcePath);
+        if (!fp.valid) {
+            return std::nullopt;
+        }
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(cachePath, ec) || ec) {
+            return std::nullopt;
+        }
+
+        const auto readStart = std::chrono::steady_clock::now();
+        std::ifstream in(cachePath, std::ios::binary | std::ios::ate);
+        if (!in) {
+            return std::nullopt;
+        }
+        const std::streamoff fileSize = in.tellg();
+        if (fileSize < static_cast<std::streamoff>(sizeof(AssetCacheHeader))) {
+            return std::nullopt;
+        }
+        in.seekg(0, std::ios::beg);
+        ParsedCacheContainer c{};
+        c.cachePath = cachePath;
+        c.fileBytes.resize(static_cast<size_t>(fileSize));
+        if (!in.read(reinterpret_cast<char*>(c.fileBytes.data()), fileSize)) {
+            return std::nullopt;
+        }
+        c.diskReadMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count();
+
+        std::memcpy(&c.header, c.fileBytes.data(), sizeof(c.header));
+        if (c.header.magic != kAssetCacheMagic) {
+            logWarn(std::format("AssetCache invalid magic in '{}'; rebuilding", cachePath.filename().string()),
+                    "AssetCache");
+            return std::nullopt;
+        }
+        if (c.header.version != kAssetCacheVersion) {
+            logInfo(std::format("AssetCache stale version in '{}' (file={} current={}); invalidating",
+                                cachePath.filename().string(), c.header.version, kAssetCacheVersion),
+                    "AssetCache");
+            return std::nullopt;
+        }
+        if (c.header.sourceHash != fp.pathHash || c.header.sourceMtimeNs != fp.mtimeNs ||
+            c.header.sourceFileSize != fp.fileSize || c.header.ommConfigHash != ommConfigHash) {
+            logInfo(
+                std::format("AssetCache stale source/config for '{}'; invalidating", sourcePath.filename().string()),
+                "AssetCache");
+            return std::nullopt;
+        }
+
+        const uint64_t totalFileSize = c.fileBytes.size();
+        const uint64_t blobTableBytes = static_cast<uint64_t>(c.header.blobCount) * sizeof(AssetCacheBlobDesc);
+        const uint64_t pageTableBytes = static_cast<uint64_t>(c.header.pageCount) * sizeof(AssetCachePageDesc);
+        if (c.header.metadataOffset + c.header.metadataBytes > totalFileSize ||
+            c.header.blobTableOffset + blobTableBytes > totalFileSize ||
+            c.header.pageTableOffset + pageTableBytes > totalFileSize) {
+            logWarn(std::format("AssetCache truncated tables in '{}'; rebuilding", cachePath.filename().string()),
+                    "AssetCache");
+            return std::nullopt;
+        }
+
+        c.blobs.resize(c.header.blobCount);
+        if (blobTableBytes > 0u) {
+            std::memcpy(c.blobs.data(), c.fileBytes.data() + c.header.blobTableOffset,
+                        static_cast<size_t>(blobTableBytes));
+        }
+        c.pages.resize(c.header.pageCount);
+        if (pageTableBytes > 0u) {
+            std::memcpy(c.pages.data(), c.fileBytes.data() + c.header.pageTableOffset,
+                        static_cast<size_t>(pageTableBytes));
+        }
+        for (const AssetCachePageDesc& p : c.pages) {
+            if (p.fileOffset + p.compressedSize > totalFileSize || p.uncompressedSize > kAssetCacheGDeflatePageSize) {
+                logWarn(std::format("AssetCache out-of-bounds page in '{}'; rebuilding", cachePath.filename().string()),
+                        "AssetCache");
+                return std::nullopt;
+            }
+        }
+
+        BinaryReader meta({c.fileBytes.data() + c.header.metadataOffset, static_cast<size_t>(c.header.metadataBytes)});
+        if (!meta.readVec(c.samplers)) {
+            return std::nullopt;
+        }
+        uint32_t texCount = 0;
+        if (!meta.readPod(texCount)) {
+            return std::nullopt;
+        }
+        c.textures.resize(texCount);
+        for (uint32_t i = 0; i < texCount; ++i) {
+            CachedTextureRecord& rec = c.textures[i];
+            uint32_t vkFmt = 0;
+            uint8_t spaceByte = 0;
+            uint8_t normalByte = 0;
+            if (!meta.readString(rec.cacheKey) || !meta.readPod(vkFmt) || !meta.readPod(rec.texture.width) ||
+                !meta.readPod(rec.texture.height) || !meta.readPod(spaceByte) || !meta.readPod(normalByte) ||
+                !meta.readVec(rec.texture.mips)) {
+                return std::nullopt;
+            }
+            rec.texture.format = static_cast<VkFormat>(vkFmt);
+            rec.colorSpace = static_cast<TextureColorSpace>(spaceByte);
+            rec.isNormalMap = (normalByte != 0u);
+        }
+
+        uint32_t matCount = 0;
+        if (!meta.readPod(matCount)) {
+            return std::nullopt;
+        }
+        c.materials.resize(matCount);
+        for (uint32_t i = 0; i < matCount; ++i) {
+            if (!meta.readString(c.materials[i].name) || !meta.readPod(c.materials[i].material) ||
+                !meta.readPod(c.materials[i].extension)) {
+                return std::nullopt;
+            }
+        }
+
+        if (!meta.readVec(c.primitiveDraws) || !meta.readVec(c.nodeDraws) || !meta.readVec(c.lights) ||
+            !meta.readVec(c.emissivePrimRanges)) {
+            return std::nullopt;
+        }
+
+        uint32_t ommCount = 0;
+        if (!meta.readPod(ommCount)) {
+            return std::nullopt;
+        }
+        c.bakedOmm.primitives.resize(ommCount);
+        for (uint32_t i = 0; i < ommCount; ++i) {
+            CachedOmmPrimHeader hdr{};
+            BakedPrimitiveOmm& bp = c.bakedOmm.primitives[i];
+            if (!meta.readPod(hdr) || !meta.readVec(bp.clusterFirstTriangle) || !meta.readVec(bp.usages)) {
+                return std::nullopt;
+            }
+            bp.primitiveIndex = hdr.primitiveIndex;
+            bp.triangleCount = hdr.triangleCount;
+            bp.indexStride = hdr.indexStride;
+            bp.format = hdr.format;
+            bp.specialTransparent = hdr.specialTransparent;
+            bp.specialOpaque = hdr.specialOpaque;
+            bp.specialUnknownTransparent = hdr.specialUnknownTransparent;
+            bp.specialUnknownOpaque = hdr.specialUnknownOpaque;
+            bp.subdivHistogram = hdr.subdivHistogram;
+            bp.valid = (hdr.valid != 0u);
+        }
+        return c;
+    }
 } // namespace
 
 AssetCache::AssetCache()
@@ -789,146 +954,33 @@ std::optional<CachedModelData> AssetCache::tryLoad(const std::filesystem::path& 
         return std::nullopt;
     }
 
-    const SourceFingerprint fp = fingerprintFile(sourcePath);
-    if (!fp.valid) {
+    std::optional<ParsedCacheContainer> container =
+        loadCacheContainer(cachePathFor(sourcePath), sourcePath, ommConfigHash);
+    if (!container) {
         return std::nullopt;
     }
 
-    const std::filesystem::path path = cachePathFor(sourcePath);
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(path, ec) || ec) {
-        return std::nullopt;
-    }
+    const std::filesystem::path& path = container->cachePath;
+    const std::vector<uint8_t>& fileBytes = container->fileBytes;
+    const std::vector<AssetCacheBlobDesc>& blobDescs = container->blobs;
+    const std::vector<AssetCachePageDesc>& pageDescs = container->pages;
 
-    const auto readStart = std::chrono::steady_clock::now();
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in) {
-        return std::nullopt;
-    }
-    const std::streamoff fileSize = in.tellg();
-    if (fileSize < static_cast<std::streamoff>(sizeof(AssetCacheHeader))) {
-        return std::nullopt;
-    }
-    in.seekg(0, std::ios::beg);
-    std::vector<uint8_t> fileBytes(static_cast<size_t>(fileSize));
-    if (!in.read(reinterpret_cast<char*>(fileBytes.data()), fileSize)) {
-        return std::nullopt;
-    }
-    const double diskReadMs =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count();
-
-    AssetCacheHeader header{};
-    std::memcpy(&header, fileBytes.data(), sizeof(header));
-    if (header.magic != kAssetCacheMagic) {
-        logWarn(std::format("AssetCache invalid magic in '{}'; rebuilding", path.filename().string()), "AssetCache");
-        return std::nullopt;
-    }
-    if (header.version != kAssetCacheVersion) {
-        logInfo(std::format("AssetCache stale version in '{}' (file={} current={}); invalidating",
-                            path.filename().string(), header.version, kAssetCacheVersion),
-                "AssetCache");
-        return std::nullopt;
-    }
-    if (header.sourceHash != fp.pathHash || header.sourceMtimeNs != fp.mtimeNs ||
-        header.sourceFileSize != fp.fileSize || header.ommConfigHash != ommConfigHash) {
-        logInfo(std::format("AssetCache stale source/config for '{}'; invalidating", sourcePath.filename().string()),
-                "AssetCache");
-        return std::nullopt;
-    }
-
-    const uint64_t totalFileSize = fileBytes.size();
-    const uint64_t blobTableBytes = static_cast<uint64_t>(header.blobCount) * sizeof(AssetCacheBlobDesc);
-    const uint64_t pageTableBytes = static_cast<uint64_t>(header.pageCount) * sizeof(AssetCachePageDesc);
-    if (header.metadataOffset + header.metadataBytes > totalFileSize ||
-        header.blobTableOffset + blobTableBytes > totalFileSize ||
-        header.pageTableOffset + pageTableBytes > totalFileSize) {
-        logWarn(std::format("AssetCache truncated tables in '{}'; rebuilding", path.filename().string()), "AssetCache");
-        return std::nullopt;
-    }
-
-    std::vector<AssetCacheBlobDesc> blobDescs(header.blobCount);
-    if (blobTableBytes > 0u) {
-        std::memcpy(blobDescs.data(), fileBytes.data() + header.blobTableOffset, static_cast<size_t>(blobTableBytes));
-    }
-    std::vector<AssetCachePageDesc> pageDescs(header.pageCount);
-    if (pageTableBytes > 0u) {
-        std::memcpy(pageDescs.data(), fileBytes.data() + header.pageTableOffset, static_cast<size_t>(pageTableBytes));
-    }
-
-    // Parse metadata section
     CachedModelData out{};
     out.sourceKey = sourcePath.string();
-    out.presentStreams = header.presentStreams;
-    out.extraAttributeMask = header.extraAttributeMask;
-    out.localBounds = header.localBounds;
-    out.unionMeshletDraw = header.unionMeshletDraw;
-    out.diskReadMs = diskReadMs;
-    out.compressedFileBytes = totalFileSize;
-
-    BinaryReader meta({fileBytes.data() + header.metadataOffset, static_cast<size_t>(header.metadataBytes)});
-    if (!meta.readVec(out.samplers)) {
-        return std::nullopt;
-    }
-
-    uint32_t texCount = 0;
-    if (!meta.readPod(texCount)) {
-        return std::nullopt;
-    }
-    out.textures.resize(texCount);
-    for (uint32_t i = 0; i < texCount; ++i) {
-        CachedTextureRecord& rec = out.textures[i];
-        uint32_t vkFmt = 0;
-        uint8_t spaceByte = 0;
-        uint8_t normalByte = 0;
-        if (!meta.readString(rec.cacheKey) || !meta.readPod(vkFmt) || !meta.readPod(rec.texture.width) ||
-            !meta.readPod(rec.texture.height) || !meta.readPod(spaceByte) || !meta.readPod(normalByte) ||
-            !meta.readVec(rec.texture.mips)) {
-            return std::nullopt;
-        }
-        rec.texture.format = static_cast<VkFormat>(vkFmt);
-        rec.colorSpace = static_cast<TextureColorSpace>(spaceByte);
-        rec.isNormalMap = (normalByte != 0u);
-    }
-
-    uint32_t matCount = 0;
-    if (!meta.readPod(matCount)) {
-        return std::nullopt;
-    }
-    out.materials.resize(matCount);
-    for (uint32_t i = 0; i < matCount; ++i) {
-        if (!meta.readString(out.materials[i].name) || !meta.readPod(out.materials[i].material) ||
-            !meta.readPod(out.materials[i].extension)) {
-            return std::nullopt;
-        }
-    }
-
-    if (!meta.readVec(out.primitiveDraws) || !meta.readVec(out.nodeDraws) || !meta.readVec(out.lights) ||
-        !meta.readVec(out.emissivePrimRanges)) {
-        return std::nullopt;
-    }
-
-    uint32_t ommCount = 0;
-    if (!meta.readPod(ommCount)) {
-        return std::nullopt;
-    }
-    out.bakedOmm.primitives.resize(ommCount);
-    for (uint32_t i = 0; i < ommCount; ++i) {
-        CachedOmmPrimHeader hdr{};
-        BakedPrimitiveOmm& bp = out.bakedOmm.primitives[i];
-        if (!meta.readPod(hdr) || !meta.readVec(bp.clusterFirstTriangle) || !meta.readVec(bp.usages)) {
-            return std::nullopt;
-        }
-        bp.primitiveIndex = hdr.primitiveIndex;
-        bp.triangleCount = hdr.triangleCount;
-        bp.indexStride = hdr.indexStride;
-        bp.format = hdr.format;
-        bp.specialTransparent = hdr.specialTransparent;
-        bp.specialOpaque = hdr.specialOpaque;
-        bp.specialUnknownTransparent = hdr.specialUnknownTransparent;
-        bp.specialUnknownOpaque = hdr.specialUnknownOpaque;
-        bp.subdivHistogram = hdr.subdivHistogram;
-        bp.valid = (hdr.valid != 0u);
-    }
+    out.presentStreams = container->header.presentStreams;
+    out.extraAttributeMask = container->header.extraAttributeMask;
+    out.localBounds = container->header.localBounds;
+    out.unionMeshletDraw = container->header.unionMeshletDraw;
+    out.diskReadMs = container->diskReadMs;
+    out.compressedFileBytes = fileBytes.size();
+    out.samplers = std::move(container->samplers);
+    out.textures = std::move(container->textures);
+    out.materials = std::move(container->materials);
+    out.primitiveDraws = std::move(container->primitiveDraws);
+    out.nodeDraws = std::move(container->nodeDraws);
+    out.lights = std::move(container->lights);
+    out.emissivePrimRanges = std::move(container->emissivePrimRanges);
+    out.bakedOmm = std::move(container->bakedOmm);
 
     // Parallel GDeflate 1.0 decompression across all blobs with CRC32 verification
     const auto decompStart = std::chrono::steady_clock::now();
@@ -1011,11 +1063,96 @@ std::optional<CachedModelData> AssetCache::tryLoad(const std::filesystem::path& 
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decompStart).count();
     out.uncompressedPayloadBytes = totalUncompressed;
 
-    logInfo(std::format("AssetCache HIT '{}': {} blobs, {} GDeflate pages, {} BC textures | {:.2f} MiB -> {:.2f} MiB "
-                        "(disk {:.1f} ms, decompress {:.1f} ms)",
+    logInfo(std::format("AssetCache HIT (CPU) '{}': {} blobs, {} GDeflate pages, {} BC textures | {:.2f} MiB -> {:.2f} "
+                        "MiB (disk {:.1f} ms, decompress {:.1f} ms)",
                         path.filename().string(), blobDescs.size(), pageDescs.size(), out.textures.size(),
-                        static_cast<double>(totalFileSize) / (1024.0 * 1024.0),
+                        static_cast<double>(fileBytes.size()) / (1024.0 * 1024.0),
                         static_cast<double>(totalUncompressed) / (1024.0 * 1024.0), out.diskReadMs, out.decompressMs),
+            "AssetCache");
+    return out;
+}
+
+std::optional<CompressedCachedModelData> AssetCache::tryLoadCompressed(const std::filesystem::path& sourcePath,
+                                                                       uint64_t ommConfigHash) const
+{
+    ZoneScopedN("AssetCache::tryLoadCompressed");
+    if (!enabled) {
+        return std::nullopt;
+    }
+
+    std::optional<ParsedCacheContainer> container =
+        loadCacheContainer(cachePathFor(sourcePath), sourcePath, ommConfigHash);
+    if (!container) {
+        return std::nullopt;
+    }
+
+    CompressedCachedModelData out{};
+    out.sourceKey = sourcePath.string();
+    out.presentStreams = container->header.presentStreams;
+    out.extraAttributeMask = container->header.extraAttributeMask;
+    out.localBounds = container->header.localBounds;
+    out.unionMeshletDraw = container->header.unionMeshletDraw;
+    out.samplers = std::move(container->samplers);
+    out.textures = std::move(container->textures);
+    out.materials = std::move(container->materials);
+    out.primitiveDraws = std::move(container->primitiveDraws);
+    out.nodeDraws = std::move(container->nodeDraws);
+    out.lights = std::move(container->lights);
+    out.emissivePrimRanges = std::move(container->emissivePrimRanges);
+    out.bakedOmm = std::move(container->bakedOmm);
+    out.rawFileBytes = std::move(container->fileBytes);
+    out.blobs = std::move(container->blobs);
+    out.pages = std::move(container->pages);
+    out.diskReadMs = container->diskReadMs;
+    out.compressedFileBytes = out.rawFileBytes.size();
+
+    for (const AssetCacheBlobDesc& b : out.blobs) {
+        out.uncompressedPayloadBytes += b.uncompressedSize;
+    }
+
+    // Decompress ONLY the small CPU-consumed blobs (CLAS build inputs + MaterialStore ID remap slices) on CPU;
+    // all bulk GPU geometry, OMM payloads, and BC7/BC5 texture mip chains stream directly to GPU decompression.
+    const auto decompStart = std::chrono::steady_clock::now();
+    const auto decodeTyped = [&]<typename T>(AssetBuffer bufId, std::vector<T>& dst) -> bool
+    {
+        const AssetCacheBlobDesc* desc = out.findBlob(CacheBlobKind::GeometryBuffer, std::to_underlying(bufId));
+        if (desc == nullptr || desc->uncompressedSize == 0u) {
+            return true;
+        }
+        if ((desc->uncompressedSize % sizeof(T)) != 0u) {
+            return false;
+        }
+        std::vector<uint8_t> tmp;
+        if (!decompressGDeflateBlob(out.rawFileBytes, *desc, out.pages, tmp)) {
+            return false;
+        }
+        dst.resize(tmp.size() / sizeof(T));
+        if (!tmp.empty()) {
+            std::memcpy(dst.data(), tmp.data(), tmp.size());
+        }
+        return true;
+    };
+
+    if (!decodeTyped(AssetBuffer::Positions, out.cpuPositions) ||
+        !decodeTyped(AssetBuffer::Meshlets, out.cpuMeshlets) ||
+        !decodeTyped(AssetBuffer::MeshletVertices, out.cpuMeshletVertices) ||
+        !decodeTyped(AssetBuffer::Primitives, out.cpuPrimitives) ||
+        !decodeTyped(AssetBuffer::EmissiveTriangles, out.cpuEmissiveTriangles)) {
+        logWarn(std::format("AssetCache compressed metadata decode failed for '{}'; rebuilding",
+                            container->cachePath.filename().string()),
+                "AssetCache");
+        return std::nullopt;
+    }
+
+    out.cpuMetaDecompressMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decompStart).count();
+
+    logInfo(std::format("AssetCache HIT (GPU GDeflate) '{}': {} blobs, {} pages, {} BC textures | {:.2f} MiB -> {:.2f} "
+                        "MiB (disk {:.1f} ms, cpuMeta {:.1f} ms)",
+                        container->cachePath.filename().string(), out.blobs.size(), out.pages.size(),
+                        out.textures.size(), static_cast<double>(out.compressedFileBytes) / (1024.0 * 1024.0),
+                        static_cast<double>(out.uncompressedPayloadBytes) / (1024.0 * 1024.0), out.diskReadMs,
+                        out.cpuMetaDecompressMs),
             "AssetCache");
     return out;
 }

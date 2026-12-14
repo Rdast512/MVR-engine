@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -863,6 +864,361 @@ uint32_t TextureManager::loadTextureFromCompressedBc(std::string cacheKey, vk::F
                          vk::to_string(format), key),
              "TextureManager");
     return registerTexture(key, std::move(asset));
+}
+
+std::vector<uint32_t> TextureManager::loadTexturesFromGDeflate(std::span<const GDeflateTextureUpload> requests,
+                                                               RebarUploadRing& uploadRing, FrameSync& frameSync)
+{
+    ZoneScopedN("TextureManager::loadTexturesFromGDeflate");
+    std::vector<uint32_t> results(requests.size(), defaultTextureIndex);
+    if (requests.empty()) {
+        return results;
+    }
+
+    struct PendingTex
+    {
+        size_t reqIndex = 0;
+        std::string fullKey;
+        vk::DeviceSize scratchOffset = 0;
+        TextureAsset asset;
+    };
+
+    // Deduplicate against already-loaded textures and repeated keys inside this batch
+    std::vector<PendingTex> uncached;
+    uncached.reserve(requests.size());
+    std::unordered_map<std::string, size_t> batchFirstIndex;
+    std::vector<std::pair<size_t, size_t>> duplicateLinks; // (dupReqIdx, firstPendingIdx)
+
+    for (size_t i = 0; i < requests.size(); ++i) {
+        const GDeflateTextureUpload& req = requests[i];
+        std::string fullKey(req.cacheKey);
+        fullKey += colorSpaceSuffix(req.colorSpace);
+        if (const std::optional<uint32_t> cached = cachedHeapIndex(fullKey)) {
+            results[i] = *cached;
+            continue;
+        }
+        if (req.width == 0u || req.height == 0u || req.mips.empty() || req.uncompressedSize == 0u ||
+            req.compressedPages.empty()) {
+            continue;
+        }
+        if (const auto it = batchFirstIndex.find(fullKey); it != batchFirstIndex.end()) {
+            duplicateLinks.emplace_back(i, it->second);
+            continue;
+        }
+        batchFirstIndex.emplace(fullKey, uncached.size());
+        uncached.push_back(PendingTex{.reqIndex = i, .fullKey = std::move(fullKey), .scratchOffset = 0u, .asset = {}});
+    }
+
+    if (uncached.empty()) {
+        return results;
+    }
+
+    constexpr vk::DeviceSize kMaxScratchChunkBytes = vk::DeviceSize{32u} * 1024u * 1024u;
+    const vk::DeviceSize maxRingBatchBytes =
+        std::max<vk::DeviceSize>(uploadRing.capacityBytes() / 2u, vk::DeviceSize{4u} << 20);
+    // VK_KHR_maintenance9 eliminates QFOT for sampled-only optimal images when destination family bit is set
+    bool needsQfot =
+        uploadRing.usesAsyncComputeQueue() && (uploadRing.uploadQueueFamilyIndex() != graphicsQueueFamilyIndex);
+    if (needsQfot) {
+        const auto qfProps = physicalDevice.getQueueFamilyProperties2<
+            vk::StructureChain<vk::QueueFamilyProperties2, vk::QueueFamilyOwnershipTransferPropertiesKHR>>();
+        const uint32_t srcFam = uploadRing.uploadQueueFamilyIndex();
+        if (srcFam < qfProps.size()) {
+            const uint32_t transferMask = qfProps[srcFam]
+                                              .get<vk::QueueFamilyOwnershipTransferPropertiesKHR>()
+                                              .optimalImageTransferToQueueFamilies;
+            if ((transferMask & (1u << graphicsQueueFamilyIndex)) != 0u) {
+                needsQfot = false;
+            }
+        }
+    }
+
+    const auto alignUp16 = [](vk::DeviceSize v) noexcept -> vk::DeviceSize { return (v + 15u) & ~vk::DeviceSize{15u}; };
+
+    size_t chunkStart = 0u;
+    while (chunkStart < uncached.size()) {
+        const auto chunkTimeStart = std::chrono::steady_clock::now();
+        vk::DeviceSize chunkScratchBytes = 0u;
+        size_t chunkEnd = chunkStart;
+        while (chunkEnd < uncached.size()) {
+            const GDeflateTextureUpload& req = requests[uncached[chunkEnd].reqIndex];
+            const vk::DeviceSize alignedSize = alignUp16(req.uncompressedSize);
+            if (chunkEnd > chunkStart && chunkScratchBytes + alignedSize > kMaxScratchChunkBytes) {
+                break;
+            }
+            uncached[chunkEnd].scratchOffset = chunkScratchBytes;
+            chunkScratchBytes += alignedSize;
+            ++chunkEnd;
+        }
+
+        // Allocate one transient DeviceOnly linear scratch buffer for this chunk's decompressed BC mip chains
+        vk::raii::Buffer scratchBuf = nullptr;
+        VmaAllocation scratchMem = nullptr;
+        createBuffer(std::max<vk::DeviceSize>(chunkScratchBytes, 16u),
+                     vk::BufferUsageFlagBits2::eTransferSrc | vk::BufferUsageFlagBits2::eShaderDeviceAddress |
+                         vk::BufferUsageFlagBits2::eMemoryDecompressionEXT,
+                     vk::MemoryPropertyFlagBits::eDeviceLocal, scratchBuf, scratchMem, allocator.allocator, device,
+                     deviceWrapper.queueFamilyIndices, "GDeflateTexScratch", 0, 16u);
+        const vk::DeviceAddress scratchAddr = device.getBufferAddress({.buffer = *scratchBuf});
+
+        // Cleanup guard for transient scratch buffer even if an exception occurs
+        struct ScratchGuard
+        {
+            VmaAllocator vma;
+            vk::raii::Buffer& buf;
+            VmaAllocation& mem;
+            ~ScratchGuard() { destroyVmaBuffer(vma, buf, mem); }
+        } scratchGuard{allocator.allocator, scratchBuf, scratchMem};
+
+        // Create optimal eExclusive VkImages and gather all GDeflate page uploads for this chunk
+        std::vector<GDeflatePageUpload> pageUploads;
+        vk::DeviceSize totalCompressedAligned = 0u;
+        uint64_t totalCompressedBytes = 0u;
+        uint64_t totalDecompressedBytes = 0u;
+
+        for (size_t k = chunkStart; k < chunkEnd; ++k) {
+            PendingTex& pt = uncached[k];
+            const GDeflateTextureUpload& req = requests[pt.reqIndex];
+            const uint32_t mipLevels = static_cast<uint32_t>(req.mips.size());
+
+            pt.asset.width = req.width;
+            pt.asset.height = req.height;
+            allocator.createImage2D(req.width, req.height, mipLevels, vk::SampleCountFlagBits::e1, req.format,
+                                    vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+                                    pt.asset.textureImage, pt.asset.textureImageMemory, "GDeflateBcTextureMemory");
+            setDebugName(device, pt.asset.textureImage, "GDeflateBcTexture");
+            tracyResourceAlloc(static_cast<VkImage>(*pt.asset.textureImage), static_cast<size_t>(req.uncompressedSize),
+                               "GPU/Textures");
+
+            vk::DeviceSize dstOffset = 0u;
+            for (size_t p = 0; p < req.compressedPages.size(); ++p) {
+                pageUploads.push_back(GDeflatePageUpload{
+                    .compressedBytes = req.compressedPages[p],
+                    .dstAddress = scratchAddr + pt.scratchOffset + dstOffset,
+                    .uncompressedSize = req.pageUncompressedSizes[p],
+                });
+                totalCompressedAligned += alignUp16(req.compressedPages[p].size());
+                totalCompressedBytes += req.compressedPages[p].size();
+                totalDecompressedBytes += req.pageUncompressedSizes[p];
+                dstOffset += req.pageUncompressedSizes[p];
+            }
+        }
+
+        // Fast single-submit path when all compressed pages fit in one RebarUploadRing slice
+        const bool singleSubmit = (totalCompressedAligned > 0u) && (totalCompressedAligned <= maxRingBatchBytes);
+        std::vector<vk::DecompressMemoryRegionEXT> inlineRegions;
+        if (singleSubmit) {
+            const RebarUploadRing::Slice ringSlice = uploadRing.allocate(totalCompressedAligned, 16u);
+            auto* dstPtr = static_cast<uint8_t*>(ringSlice.mapped);
+            vk::DeviceSize cursor = 0u;
+            inlineRegions.reserve(pageUploads.size());
+            for (const GDeflatePageUpload& p : pageUploads) {
+                std::memcpy(dstPtr + cursor, p.compressedBytes.data(), p.compressedBytes.size());
+                inlineRegions.push_back(vk::DecompressMemoryRegionEXT{
+                    .srcAddress = ringSlice.address + cursor,
+                    .dstAddress = p.dstAddress,
+                    .compressedSize = p.compressedBytes.size(),
+                    .decompressedSize = p.uncompressedSize,
+                });
+                cursor += alignUp16(p.compressedBytes.size());
+            }
+        } else if (!pageUploads.empty()) {
+            (void)uploadRing.decompressPagesToDevice(pageUploads, true);
+        }
+
+        // Record decompression (if inline) + buffer-to-image copies + layout transition / QFOT release on async compute
+        vk::raii::CommandBuffer& cmd = uploadRing.beginCommandBuffer();
+        const auto beginLabelFn = device.getDispatcher()->vkCmdBeginDebugUtilsLabelEXT;
+        const auto endLabelFn = device.getDispatcher()->vkCmdEndDebugUtilsLabelEXT;
+        if (beginLabelFn != nullptr) {
+            cmd.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{.pLabelName = "GPU_DecompressTextures"});
+        }
+
+        if (singleSubmit && !inlineRegions.empty()) {
+            cmd.decompressMemoryEXT(vk::DecompressMemoryInfoEXT{
+                .decompressionMethod = vk::MemoryDecompressionMethodFlagBitsEXT::eGdeflate10,
+                .regionCount = static_cast<uint32_t>(inlineRegions.size()),
+                .pRegions = inlineRegions.data(),
+            });
+            const vk::MemoryBarrier2 decompToCopy{
+                .srcStageMask = vk::PipelineStageFlagBits2::eMemoryDecompressionEXT,
+                .srcAccessMask = vk::AccessFlagBits2::eMemoryDecompressionWriteEXT,
+                .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+            };
+            cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1u, .pMemoryBarriers = &decompToCopy});
+        }
+
+        const size_t chunkCount = chunkEnd - chunkStart;
+        std::vector<vk::ImageMemoryBarrier2> preBarriers;
+        preBarriers.reserve(chunkCount);
+        for (size_t k = chunkStart; k < chunkEnd; ++k) {
+            const GDeflateTextureUpload& req = requests[uncached[k].reqIndex];
+            preBarriers.push_back(vk::ImageMemoryBarrier2{
+                .srcStageMask = vk::PipelineStageFlagBits2::eNone,
+                .srcAccessMask = vk::AccessFlagBits2::eNone,
+                .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = *uncached[k].asset.textureImage,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, static_cast<uint32_t>(req.mips.size()), 0u,
+                                     1u},
+            });
+        }
+        cmd.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = static_cast<uint32_t>(preBarriers.size()),
+            .pImageMemoryBarriers = preBarriers.data(),
+        });
+
+        for (size_t k = chunkStart; k < chunkEnd; ++k) {
+            const PendingTex& pt = uncached[k];
+            const GDeflateTextureUpload& req = requests[pt.reqIndex];
+            std::vector<vk::DeviceMemoryImageCopyKHR> regions;
+            regions.reserve(req.mips.size());
+            for (uint32_t level = 0; level < req.mips.size(); ++level) {
+                const Ktx2MipSlice& mip = req.mips[level];
+                regions.push_back(vk::DeviceMemoryImageCopyKHR{
+                    .addressRange = {.address = scratchAddr + pt.scratchOffset + mip.offset, .size = mip.size},
+                    .addressFlags = {},
+                    .addressRowLength = 0u,
+                    .addressImageHeight = 0u,
+                    .imageSubresource = {vk::ImageAspectFlagBits::eColor, level, 0u, 1u},
+                    .imageLayout = vk::ImageLayout::eTransferDstOptimal,
+                    .imageOffset = {0, 0, 0},
+                    .imageExtent = {std::max(1u, mip.width), std::max(1u, mip.height), 1u},
+                });
+            }
+            cmd.copyMemoryToImageKHR(vk::CopyDeviceMemoryImageInfoKHR{
+                .image = *pt.asset.textureImage,
+                .regionCount = static_cast<uint32_t>(regions.size()),
+                .pRegions = regions.data(),
+            });
+        }
+
+        std::vector<vk::ImageMemoryBarrier2> postBarriers;
+        postBarriers.reserve(chunkCount);
+        const bool onDedicatedCompute = uploadRing.usesAsyncComputeQueue();
+        for (size_t k = chunkStart; k < chunkEnd; ++k) {
+            const GDeflateTextureUpload& req = requests[uncached[k].reqIndex];
+            // On a compute-only queue without QFOT (maintenance9), dstStageMask cannot reference eFragmentShader;
+            // eNone + timeline semaphore signal provides the execution/memory dependency for subsequent graphics reads.
+            const vk::PipelineStageFlags2 dstStage = (needsQfot || onDedicatedCompute)
+                ? vk::PipelineStageFlags2{vk::PipelineStageFlagBits2::eNone}
+                : (vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader);
+            const vk::AccessFlags2 dstAccess = (needsQfot || onDedicatedCompute)
+                ? vk::AccessFlags2{vk::AccessFlagBits2::eNone}
+                : vk::AccessFlags2{vk::AccessFlagBits2::eShaderSampledRead};
+            postBarriers.push_back(vk::ImageMemoryBarrier2{
+                .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = dstStage,
+                .dstAccessMask = dstAccess,
+                .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                .newLayout = kKtxSampledLayout,
+                .srcQueueFamilyIndex = needsQfot ? uploadRing.uploadQueueFamilyIndex() : VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = needsQfot ? graphicsQueueFamilyIndex : VK_QUEUE_FAMILY_IGNORED,
+                .image = *uncached[k].asset.textureImage,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, static_cast<uint32_t>(req.mips.size()), 0u,
+                                     1u},
+            });
+        }
+        cmd.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = static_cast<uint32_t>(postBarriers.size()),
+            .pImageMemoryBarriers = postBarriers.data(),
+        });
+        if (endLabelFn != nullptr) {
+            cmd.endDebugUtilsLabelEXT();
+        }
+        const uint64_t computeDone = uploadRing.submitCommandBuffer(cmd);
+
+        if (needsQfot) {
+            // Matching graphics-queue QFOT acquire waiting on async compute's uploadTimelineSemaphore
+            vk::raii::CommandBuffer& gfxCmd = frameSync.oneTimeGraphicsCommandBuffer;
+            gfxCmd.reset();
+            gfxCmd.begin(vk::CommandBufferBeginInfo{.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+            std::vector<vk::ImageMemoryBarrier2> acquireBarriers;
+            acquireBarriers.reserve(chunkCount);
+            for (size_t k = chunkStart; k < chunkEnd; ++k) {
+                const GDeflateTextureUpload& req = requests[uncached[k].reqIndex];
+                acquireBarriers.push_back(vk::ImageMemoryBarrier2{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eNone,
+                    .srcAccessMask = vk::AccessFlagBits2::eNone,
+                    .dstStageMask =
+                        vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader,
+                    .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
+                    .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                    .newLayout = kKtxSampledLayout,
+                    .srcQueueFamilyIndex = uploadRing.uploadQueueFamilyIndex(),
+                    .dstQueueFamilyIndex = graphicsQueueFamilyIndex,
+                    .image = *uncached[k].asset.textureImage,
+                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, static_cast<uint32_t>(req.mips.size()),
+                                         0u, 1u},
+                });
+            }
+            gfxCmd.pipelineBarrier2(vk::DependencyInfo{
+                .imageMemoryBarrierCount = static_cast<uint32_t>(acquireBarriers.size()),
+                .pImageMemoryBarriers = acquireBarriers.data(),
+            });
+            gfxCmd.end();
+
+            const vk::SemaphoreSubmitInfo waitInfo{
+                .semaphore = uploadRing.timelineSemaphore(),
+                .value = computeDone,
+                .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            };
+            const vk::CommandBufferSubmitInfo gfxCmdInfo{.commandBuffer = *gfxCmd};
+            const vk::SubmitInfo2 gfxSubmit{
+                .waitSemaphoreInfoCount = 1u,
+                .pWaitSemaphoreInfos = &waitInfo,
+                .commandBufferInfoCount = 1u,
+                .pCommandBufferInfos = &gfxCmdInfo,
+            };
+            const vk::raii::Fence fence(device, vk::FenceCreateInfo{});
+            graphicsQueue.submit2(gfxSubmit, *fence);
+            while (vk::Result::eTimeout == device.waitForFences(*fence, vk::True, UINT64_MAX))
+                ;
+            uploadRing.reclaimCompleted();
+        } else {
+            uploadRing.waitTimeline(computeDone);
+        }
+
+        if (singleSubmit) {
+            const double elapsedMs =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - chunkTimeStart).count();
+            uploadRing.recordDecompressStats(totalCompressedBytes, totalDecompressedBytes, pageUploads.size(),
+                                             elapsedMs);
+        }
+
+        // Create ImageViews, write descriptor heap slots, and register textures
+        for (size_t k = chunkStart; k < chunkEnd; ++k) {
+            PendingTex& pt = uncached[k];
+            const GDeflateTextureUpload& req = requests[pt.reqIndex];
+            const vk::ImageViewCreateInfo viewInfo{
+                .image = *pt.asset.textureImage,
+                .viewType = vk::ImageViewType::e2D,
+                .format = req.format,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, static_cast<uint32_t>(req.mips.size()), 0u,
+                                     1u},
+            };
+            pt.asset.textureImageView = vk::raii::ImageView(device, viewInfo);
+            descriptorManager.writeImageDescriptor(pt.asset, viewInfo);
+            results[pt.reqIndex] = registerTexture(pt.fullKey, std::move(pt.asset));
+        }
+
+        chunkStart = chunkEnd;
+    }
+
+    for (const auto& [dupReqIdx, firstPendingIdx] : duplicateLinks) {
+        results[dupReqIdx] = results[uncached[firstPendingIdx].reqIndex];
+    }
+
+    logDebug(std::format("GPU GDeflate uploaded {} BC textures ({} unique) via {}", requests.size(), uncached.size(),
+                         needsQfot ? "async-compute + QFOT" : "unified queue"),
+             "TextureManager");
+    return results;
 }
 
 uint32_t TextureManager::uploadKtx(const std::string& path)

@@ -262,7 +262,7 @@ GpuBuffer createGpuBuffer(vk::DeviceSize capacityBytes, BufferMemoryMode memoryM
 
     const vk::BufferUsageFlags2 usage = vk::BufferUsageFlagBits2::eTransferSrc |
         vk::BufferUsageFlagBits2::eTransferDst | vk::BufferUsageFlagBits2::eStorageBuffer |
-        vk::BufferUsageFlagBits2::eShaderDeviceAddress | extraUsage;
+        vk::BufferUsageFlagBits2::eShaderDeviceAddress | vk::BufferUsageFlagBits2::eMemoryDecompressionEXT | extraUsage;
     const bool isRebar = memoryMode == BufferMemoryMode::Rebar;
     const vk::MemoryPropertyFlags properties = isRebar
         ? (vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible |

@@ -6,6 +6,7 @@
 #include "../core/vk_allocator.hpp"
 #include "../core/vk_device.hpp"
 #include "../core/vk_frame_sync.hpp"
+#include "../core/vk_upload_ring.hpp"
 
 #include <array>
 #include <cstdint>
@@ -143,10 +144,32 @@ struct ModelOmmInput
 // Pure CPU bake via NVIDIA OMM SDK for all AlphaMask/AlphaBlend primitives (serializable to .ecache).
 [[nodiscard]] BakedModelOmm bakeModelOmmCpu(const Device& device, const ModelOmmInput& input);
 
+struct GDeflateOmmBlobRef
+{
+    std::vector<std::span<const uint8_t>> indexPages;
+    std::vector<uint32_t> indexPageUncompressedSizes;
+    uint64_t indexUncompressedSize = 0;
+
+    std::vector<std::span<const uint8_t>> arrayDataPages;
+    std::vector<uint32_t> arrayDataPageUncompressedSizes;
+    uint64_t arrayDataUncompressedSize = 0;
+
+    std::vector<std::span<const uint8_t>> descPages;
+    std::vector<uint32_t> descPageUncompressedSizes;
+    uint64_t descUncompressedSize = 0;
+};
+
 // Uploads pre-baked OMM payloads (fresh or loaded from .ecache) and builds DeviceOnly VkMicromapEXT objects.
 [[nodiscard]] ModelOmmData buildModelOmmFromBaked(const Device& device, const VkAllocator& allocator,
                                                   FrameSync& frameSync, std::string_view modelName,
                                                   uint32_t primitiveCount, const BakedModelOmm& bakedModel);
+
+// M7.3: Decompresses baked OMM payloads on async compute via RebarUploadRing -> vkCmdDecompressMemoryEXT
+// directly into DeviceOnly buffers and builds VkMicromapEXT objects with zero host staging.
+[[nodiscard]] ModelOmmData buildModelOmmFromGDeflate(const Device& device, const VkAllocator& allocator,
+                                                     RebarUploadRing& uploadRing, std::string_view modelName,
+                                                     uint32_t primitiveCount, const BakedModelOmm& bakedMetadata,
+                                                     std::span<const GDeflateOmmBlobRef> compressedBlobs);
 
 // Convenience wrapper: bakeModelOmmCpu + buildModelOmmFromBaked.
 [[nodiscard]] ModelOmmData buildModelOmm(const Device& device, const VkAllocator& allocator, FrameSync& frameSync,

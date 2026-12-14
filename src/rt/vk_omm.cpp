@@ -1024,3 +1024,292 @@ ModelOmmData buildModelOmm(const Device& device, const VkAllocator& allocator, F
     return buildModelOmmFromBaked(device, allocator, frameSync, input.modelName,
                                   static_cast<uint32_t>(input.modelPrimitives.size()), baked);
 }
+
+ModelOmmData buildModelOmmFromGDeflate(const Device& device, const VkAllocator& allocator, RebarUploadRing& uploadRing,
+                                       std::string_view modelName, uint32_t primitiveCount,
+                                       const BakedModelOmm& bakedMetadata,
+                                       std::span<const GDeflateOmmBlobRef> compressedBlobs)
+{
+    ZoneScopedN("Omm::buildModelFromGDeflate");
+    ModelOmmData result;
+    result.allocator = allocator.allocator;
+    result.primitives.resize(primitiveCount);
+    result.cpuBakeMs = 0.0;
+
+    const std::vector<BakedPrimitive>& baked = bakedMetadata.primitives;
+    if (baked.empty() || primitiveCount == 0u || compressedBlobs.size() != baked.size()) {
+        return result;
+    }
+
+    const auto gpuStart = std::chrono::steady_clock::now();
+    const vk::DeviceSize scratchAlign = std::max<vk::DeviceSize>(
+        kMicromapAlignment, device.capabilities.accelerationStructure.minAccelerationStructureScratchOffsetAlignment);
+
+    struct MicromapBuildPlan
+    {
+        size_t bakedIdx = 0;
+        vk::DeviceSize storageOffset = 0;
+        vk::DeviceSize storageSize = 0;
+        vk::DeviceSize scratchOffset = 0;
+        vk::DeviceSize scratchSize = 0;
+        vk::DeviceSize dataUploadOffset = 0;
+        vk::DeviceSize descUploadOffset = 0;
+    };
+
+    std::vector<MicromapBuildPlan> buildPlans;
+    std::vector<vk::DeviceSize> primIndexOffsets(baked.size(), 0);
+    vk::DeviceSize totalStorageBytes = 0;
+    vk::DeviceSize totalScratchBytes = 0;
+    vk::DeviceSize totalUploadBytes = 0;
+    vk::DeviceSize totalIndexBytes = 0;
+
+    for (size_t i = 0; i < baked.size(); ++i) {
+        const BakedPrimitive& bp = baked[i];
+        const GDeflateOmmBlobRef& blob = compressedBlobs[i];
+        if (!bp.valid || bp.primitiveIndex >= primitiveCount) {
+            continue;
+        }
+
+        const uint32_t uniqueOmms = static_cast<uint32_t>(blob.descUncompressedSize / sizeof(vk::MicromapTriangleEXT));
+        result.alphaPrimitiveCount += 1u;
+        result.totalAlphaTriangles += bp.triangleCount;
+        result.totalUniqueOmms += uniqueOmms;
+        for (size_t s = 0; s < result.subdivHistogram.size(); ++s) {
+            result.subdivHistogram[s] += bp.subdivHistogram[s];
+        }
+
+        totalIndexBytes = alignUpSize(totalIndexBytes, 4u);
+        primIndexOffsets[i] = totalIndexBytes;
+        totalIndexBytes += blob.indexUncompressedSize;
+
+        if (uniqueOmms > 0u && blob.arrayDataUncompressedSize > 0u && !bp.usages.empty()) {
+            const vk::MicromapBuildInfoEXT sizeQueryInfo{
+                .type = vk::MicromapTypeEXT::eOpacityMicromap,
+                .flags = vk::BuildMicromapFlagBitsEXT::ePreferFastTrace,
+                .mode = vk::BuildMicromapModeEXT::eBuild,
+                .usageCountsCount = static_cast<uint32_t>(bp.usages.size()),
+                .pUsageCounts = bp.usages.data(),
+            };
+            const vk::MicromapBuildSizesInfoEXT sizes =
+                device.vkdevice.getMicromapBuildSizesEXT(vk::AccelerationStructureBuildTypeKHR::eDevice, sizeQueryInfo);
+
+            if (sizes.micromapSize > 0u) {
+                MicromapBuildPlan plan{};
+                plan.bakedIdx = i;
+                totalStorageBytes = alignUpSize(totalStorageBytes, kMicromapAlignment);
+                plan.storageOffset = totalStorageBytes;
+                plan.storageSize = sizes.micromapSize;
+                totalStorageBytes += sizes.micromapSize;
+
+                if (sizes.buildScratchSize > 0u) {
+                    totalScratchBytes = alignUpSize(totalScratchBytes, scratchAlign);
+                    plan.scratchOffset = totalScratchBytes;
+                    plan.scratchSize = sizes.buildScratchSize;
+                    totalScratchBytes += sizes.buildScratchSize;
+                }
+
+                // VUID-vkCmdBuildMicromapsEXT-pInfos-07515: data and triangleArray BDAs must be 256-byte aligned
+                totalUploadBytes = alignUpSize(totalUploadBytes, kMicromapAlignment);
+                plan.dataUploadOffset = totalUploadBytes;
+                totalUploadBytes += blob.arrayDataUncompressedSize;
+
+                totalUploadBytes = alignUpSize(totalUploadBytes, kMicromapAlignment);
+                plan.descUploadOffset = totalUploadBytes;
+                totalUploadBytes += blob.descUncompressedSize;
+
+                buildPlans.push_back(plan);
+            }
+        }
+    }
+
+    if (totalIndexBytes > 0u) {
+        const vk::DeviceSize indexAllocBytes = alignUpSize(totalIndexBytes, 16u);
+        createBuffer(indexAllocBytes,
+                     vk::BufferUsageFlagBits2::eStorageBuffer |
+                         vk::BufferUsageFlagBits2::eAccelerationStructureBuildInputReadOnlyKHR |
+                         vk::BufferUsageFlagBits2::eShaderDeviceAddress | vk::BufferUsageFlagBits2::eTransferDst |
+                         vk::BufferUsageFlagBits2::eMemoryDecompressionEXT,
+                     vk::MemoryPropertyFlagBits::eDeviceLocal, result.indexBuffer, result.indexBufferMemory,
+                     allocator.allocator, device.vkdevice, device.queueFamilyIndices,
+                     std::format("OmmIndexBuf_{}", modelName), 0, 16u);
+        result.indexBufferAddress = device.vkdevice.getBufferAddress({.buffer = *result.indexBuffer});
+        result.indexBufferBytes = indexAllocBytes;
+        tracyResourceAlloc(static_cast<VkBuffer>(*result.indexBuffer), static_cast<size_t>(indexAllocBytes),
+                           kOmmPoolTracyName);
+    }
+
+    if (totalStorageBytes > 0u && !buildPlans.empty()) {
+        const vk::DeviceSize storageAllocBytes = alignUpSize(totalStorageBytes, kMicromapAlignment);
+        createBuffer(storageAllocBytes,
+                     vk::BufferUsageFlagBits2::eMicromapStorageEXT | vk::BufferUsageFlagBits2::eShaderDeviceAddress,
+                     vk::MemoryPropertyFlagBits::eDeviceLocal, result.micromapStorage, result.micromapStorageMemory,
+                     allocator.allocator, device.vkdevice, device.queueFamilyIndices,
+                     std::format("OmmStorage_{}", modelName), 0, kMicromapAlignment);
+        result.micromapStorageAddress = device.vkdevice.getBufferAddress({.buffer = *result.micromapStorage});
+        result.micromapStorageBytes = storageAllocBytes;
+        tracyResourceAlloc(static_cast<VkBuffer>(*result.micromapStorage), static_cast<size_t>(storageAllocBytes),
+                           kOmmPoolTracyName);
+
+        result.micromaps.reserve(buildPlans.size());
+        for (size_t planIdx = 0; planIdx < buildPlans.size(); ++planIdx) {
+            const MicromapBuildPlan& plan = buildPlans[planIdx];
+            const vk::MicromapCreateInfoEXT createInfo{
+                .buffer = *result.micromapStorage,
+                .offset = plan.storageOffset,
+                .size = plan.storageSize,
+                .type = vk::MicromapTypeEXT::eOpacityMicromap,
+            };
+            result.micromaps.emplace_back(device.vkdevice, createInfo);
+            setDebugName(device.vkdevice, result.micromaps.back(),
+                         std::format("Omm_{}_prim{}", modelName, baked[plan.bakedIdx].primitiveIndex));
+        }
+        result.bakedMicromapCount = static_cast<uint32_t>(result.micromaps.size());
+    }
+
+    for (size_t i = 0; i < baked.size(); ++i) {
+        const BakedPrimitive& bp = baked[i];
+        const GDeflateOmmBlobRef& blob = compressedBlobs[i];
+        if (!bp.valid || bp.primitiveIndex >= primitiveCount) {
+            continue;
+        }
+        PrimitiveOmmData& dst = result.primitives[bp.primitiveIndex];
+        dst.primitiveIndex = bp.primitiveIndex;
+        dst.indexBufferAddress =
+            blob.indexUncompressedSize > 0u ? (result.indexBufferAddress + primIndexOffsets[i]) : vk::DeviceAddress{0};
+        dst.indexStride = bp.indexStride;
+        dst.triangleCount = bp.triangleCount;
+        dst.uniqueOmmCount = static_cast<uint32_t>(blob.descUncompressedSize / sizeof(vk::MicromapTriangleEXT));
+        dst.specialTransparentCount = bp.specialTransparent;
+        dst.specialOpaqueCount = bp.specialOpaque;
+        dst.specialUnknownTransparentCount = bp.specialUnknownTransparent;
+        dst.specialUnknownOpaqueCount = bp.specialUnknownOpaque;
+        dst.format = bp.format;
+        dst.clusterFirstTriangle = bp.clusterFirstTriangle;
+    }
+    for (size_t planIdx = 0; planIdx < buildPlans.size(); ++planIdx) {
+        const MicromapBuildPlan& plan = buildPlans[planIdx];
+        PrimitiveOmmData& dst = result.primitives[baked[plan.bakedIdx].primitiveIndex];
+        dst.micromapIndex = static_cast<uint32_t>(planIdx);
+        dst.micromapArrayAddress = result.micromapStorageAddress + plan.storageOffset;
+        dst.micromapSize = plan.storageSize;
+    }
+
+    // Stream all OMM GDeflate pages directly into DeviceOnly VRAM via RebarUploadRing -> vkCmdDecompressMemoryEXT
+    {
+        ZoneScopedN("Omm::gpuDecompressAndBuild");
+        TransientBuffer buildInputBuf;
+        TransientBuffer scratchBuffer;
+        std::vector<vk::MicromapBuildInfoEXT> buildInfos;
+
+        if (!buildPlans.empty()) {
+            buildInputBuf =
+                createDeviceTransient(totalUploadBytes,
+                                      vk::BufferUsageFlagBits2::eMicromapBuildInputReadOnlyEXT |
+                                          vk::BufferUsageFlagBits2::eMemoryDecompressionEXT,
+                                      kMicromapAlignment, allocator.allocator, device, "OmmBuildInputDevice");
+            if (totalScratchBytes > 0u) {
+                scratchBuffer = createDeviceTransient(totalScratchBytes, vk::BufferUsageFlagBits2::eStorageBuffer,
+                                                      scratchAlign, allocator.allocator, device, "OmmBuildScratch");
+            }
+        }
+
+        std::vector<GDeflatePageUpload> pageUploads;
+        const auto appendBlobPages = [&](std::span<const std::span<const uint8_t>> pages,
+                                         std::span<const uint32_t> uncompSizes, vk::DeviceAddress dstBase)
+        {
+            vk::DeviceSize offset = 0u;
+            for (size_t p = 0; p < pages.size(); ++p) {
+                pageUploads.push_back(GDeflatePageUpload{
+                    .compressedBytes = pages[p],
+                    .dstAddress = dstBase + offset,
+                    .uncompressedSize = uncompSizes[p],
+                });
+                offset += uncompSizes[p];
+            }
+        };
+
+        for (size_t i = 0; i < baked.size(); ++i) {
+            if (baked[i].valid && baked[i].primitiveIndex < primitiveCount &&
+                compressedBlobs[i].indexUncompressedSize > 0u) {
+                appendBlobPages(compressedBlobs[i].indexPages, compressedBlobs[i].indexPageUncompressedSizes,
+                                result.indexBufferAddress + primIndexOffsets[i]);
+            }
+        }
+
+        buildInfos.reserve(buildPlans.size());
+        for (size_t planIdx = 0; planIdx < buildPlans.size(); ++planIdx) {
+            const MicromapBuildPlan& plan = buildPlans[planIdx];
+            const BakedPrimitive& bp = baked[plan.bakedIdx];
+            const GDeflateOmmBlobRef& blob = compressedBlobs[plan.bakedIdx];
+            appendBlobPages(blob.arrayDataPages, blob.arrayDataPageUncompressedSizes,
+                            buildInputBuf.address + plan.dataUploadOffset);
+            appendBlobPages(blob.descPages, blob.descPageUncompressedSizes,
+                            buildInputBuf.address + plan.descUploadOffset);
+
+            buildInfos.push_back(vk::MicromapBuildInfoEXT{
+                .type = vk::MicromapTypeEXT::eOpacityMicromap,
+                .flags = vk::BuildMicromapFlagBitsEXT::ePreferFastTrace,
+                .mode = vk::BuildMicromapModeEXT::eBuild,
+                .dstMicromap = *result.micromaps[planIdx],
+                .usageCountsCount = static_cast<uint32_t>(bp.usages.size()),
+                .pUsageCounts = bp.usages.data(),
+                .data = vk::DeviceOrHostAddressConstKHR{buildInputBuf.address + plan.dataUploadOffset},
+                .scratchData =
+                    vk::DeviceOrHostAddressKHR{plan.scratchSize > 0u ? (scratchBuffer.address + plan.scratchOffset)
+                                                                     : vk::DeviceAddress{0}},
+                .triangleArray = vk::DeviceOrHostAddressConstKHR{buildInputBuf.address + plan.descUploadOffset},
+                .triangleArrayStride = sizeof(vk::MicromapTriangleEXT),
+            });
+        }
+
+        if (!pageUploads.empty()) {
+            (void)uploadRing.decompressPagesToDevice(pageUploads, true);
+        }
+
+        if (!buildInfos.empty()) {
+            vk::raii::CommandBuffer& cmd = uploadRing.beginCommandBuffer();
+            const auto beginLabelFn = device.vkdevice.getDispatcher()->vkCmdBeginDebugUtilsLabelEXT;
+            const auto endLabelFn = device.vkdevice.getDispatcher()->vkCmdEndDebugUtilsLabelEXT;
+            if (beginLabelFn != nullptr) {
+                cmd.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{.pLabelName = "GPU_OmmBuild"});
+            }
+            cmd.buildMicromapsEXT(buildInfos);
+            const vk::MemoryBarrier2 postBarrier{
+                .srcStageMask = vk::PipelineStageFlagBits2::eMicromapBuildEXT,
+                .srcAccessMask = vk::AccessFlagBits2::eMicromapWriteEXT,
+                .dstStageMask = vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
+                .dstAccessMask = vk::AccessFlagBits2::eAccelerationStructureReadKHR | vk::AccessFlagBits2::eShaderRead,
+            };
+            cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1u, .pMemoryBarriers = &postBarrier});
+            if (endLabelFn != nullptr) {
+                cmd.endDebugUtilsLabelEXT();
+            }
+            const uint64_t done = uploadRing.submitCommandBuffer(cmd);
+            uploadRing.waitTimeline(done);
+        }
+    }
+
+    const auto gpuEnd = std::chrono::steady_clock::now();
+    result.gpuBuildMs = std::chrono::duration<double, std::milli>(gpuEnd - gpuStart).count();
+
+    std::string histStr;
+    for (size_t lvl = 0; lvl < result.subdivHistogram.size(); ++lvl) {
+        if (result.subdivHistogram[lvl] > 0u) {
+            if (!histStr.empty()) {
+                histStr += ' ';
+            }
+            histStr += std::format("L{}={}", lvl, result.subdivHistogram[lvl]);
+        }
+    }
+    if (histStr.empty()) {
+        histStr = "special-only";
+    }
+
+    logInfo(std::format("OMM (GPU GDeflate) '{}': {} alpha prims, {} tris, {} micromaps ({} unique OMMs) "
+                        "subdiv=[{}] | storage {} + indices {} = {} | gpu {:.2f} ms",
+                        modelName, result.alphaPrimitiveCount, result.totalAlphaTriangles, result.bakedMicromapCount,
+                        result.totalUniqueOmms, histStr, formatBytes(result.micromapStorageBytes),
+                        formatBytes(result.indexBufferBytes), formatBytes(result.totalGpuBytes()), result.gpuBuildMs),
+            "OMM");
+    return result;
+}

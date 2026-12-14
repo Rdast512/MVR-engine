@@ -131,6 +131,54 @@ struct CachedModelData
     uint64_t uncompressedPayloadBytes = 0;
 };
 
+// M7.3 GPU-decompression cache snapshot: keeps bulk geometry, OMM, and BC7/BC5 texture blobs GDeflate-compressed
+// for direct RebarUploadRing -> vkCmdDecompressMemoryEXT streaming on async compute.
+struct CompressedCachedModelData
+{
+    std::string sourceKey;
+    uint32_t presentStreams = 0;
+    uint32_t extraAttributeMask = 0;
+    glm::vec4 localBounds{0.0f};
+    MeshletDraw unionMeshletDraw{};
+
+    std::vector<SamplerOmmParams> samplers;
+    std::vector<CachedTextureRecord> textures; // metadata + mip slices only (texture.data stays empty)
+    std::vector<CachedMaterialRecord> materials;
+    std::vector<PrimitiveDraw> primitiveDraws;
+    std::vector<NodeDraw> nodeDraws;
+    std::vector<GpuLight> lights;
+    std::vector<CachedRange> emissivePrimRanges;
+    BakedModelOmm bakedOmm; // metadata + usages only (indexBytes/arrayData/descArray stay compressed)
+
+    // Raw .ecache file bytes + blob/page tables streamed directly into RebarUploadRing
+    std::vector<uint8_t> rawFileBytes;
+    std::vector<AssetCacheBlobDesc> blobs;
+    std::vector<AssetCachePageDesc> pages;
+
+    // Small CPU-only streams needed for CLAS build & live MaterialStore ID remapping
+    std::vector<glm::vec3> cpuPositions;
+    std::vector<GpuMeshletDesc> cpuMeshlets;
+    std::vector<uint32_t> cpuMeshletVertices;
+    std::vector<GpuPrimitive> cpuPrimitives;
+    std::vector<GpuEmissiveTriangle> cpuEmissiveTriangles;
+
+    double diskReadMs = 0.0;
+    double cpuMetaDecompressMs = 0.0;
+    uint64_t compressedFileBytes = 0;
+    uint64_t uncompressedPayloadBytes = 0;
+
+    [[nodiscard]] const AssetCacheBlobDesc* findBlob(CacheBlobKind kind, uint32_t subId) const noexcept
+    {
+        const uint32_t k = static_cast<uint32_t>(kind);
+        for (const AssetCacheBlobDesc& b : blobs) {
+            if (b.kind == k && b.subId == subId) {
+                return &b;
+            }
+        }
+        return nullptr;
+    }
+};
+
 // Payload captured after a cold glTF load and handed to AssetCache's background encoder/writer thread.
 struct AssetCacheWriteJob
 {
@@ -205,9 +253,13 @@ public:
     [[nodiscard]] const std::filesystem::path& cacheDirectory() const noexcept { return cacheDir; }
     [[nodiscard]] std::filesystem::path cachePathFor(const std::filesystem::path& sourcePath) const;
 
-    // Attempts to load and validate a cached model from disk (returns nullopt on miss, stale mtime/version, or error).
+    // Attempts to load and validate a cached model from disk (CPU GDeflate decompression fallback / A/B mode).
     [[nodiscard]] std::optional<CachedModelData> tryLoad(const std::filesystem::path& sourcePath,
                                                          uint64_t ommConfigHash) const;
+
+    // Attempts to load and validate a cached model keeping bulk blobs GDeflate-compressed for GPU decompression (M7.3).
+    [[nodiscard]] std::optional<CompressedCachedModelData> tryLoadCompressed(const std::filesystem::path& sourcePath,
+                                                                             uint64_t ommConfigHash) const;
 
     // Enqueues asynchronous BC7/BC5 encoding + GDeflate 1.0 compression + atomic .ecache write.
     void enqueueWrite(AssetCacheWriteJob&& job);

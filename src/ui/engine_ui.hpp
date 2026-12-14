@@ -6,6 +6,7 @@
 #include "../core/vk_asset_buffers.hpp"
 #include "../core/vk_device.hpp"
 #include "../core/vk_swapchain.hpp"
+#include "../core/vk_upload_ring.hpp"
 #include "../render/debug_view.hpp"
 #include "../render/vk_culling.hpp"
 #include "../render/vk_renderer.hpp"
@@ -37,7 +38,7 @@ public:
     };
 
     EngineUi(SDL_Window* window, const Device& device, const SwapChain& swapChain, const Scene& scene,
-             const AssetBuffers& assetBuffers, const TextureManager& textureManager);
+             const AssetBuffers& assetBuffers, const TextureManager& textureManager, RebarUploadRing& uploadRing);
     ~EngineUi();
 
     EngineUi(const EngineUi&) = delete;
@@ -107,6 +108,7 @@ private:
     const Scene& scene;
     const AssetBuffers& assetBuffers;
     const TextureManager& textureManager;
+    RebarUploadRing& uploadRing;
 
     vk::raii::DescriptorPool descriptorPool = nullptr;
     VkFormat colorFormat = VK_FORMAT_UNDEFINED;
