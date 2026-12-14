@@ -11,13 +11,15 @@
 #include "vk_allocator.hpp"
 #include "vk_asset_buffers.hpp"
 #include "vk_device.hpp"
+#include "vk_retire_queue.hpp"
 
 // Per-frame-in-flight CPU-written GPU buffers: GpuFrameRoot, GpuObjectUB instances, GpuNodeInstance, GpuDrawRecord.
 class FrameData
 {
 public:
     FrameData(const Device& device, const VkAllocator& allocator, const AssetBuffers& assetBuffers,
-              ObjectStorage& objectStorage, const LightStore& lightStore, const Camera& camera);
+              ObjectStorage& objectStorage, const LightStore& lightStore, const Camera& camera,
+              RetireQueue& retireQueue);
     ~FrameData();
 
     FrameData(const FrameData&) = delete;
@@ -67,6 +69,7 @@ private:
     ObjectStorage& objectStorage;
     const LightStore& lightStore;
     const Camera& camera;
+    RetireQueue& retireQueue;
 
     std::array<HostBuffer, MAX_FRAMES_IN_FLIGHT> instanceUbos;
     uint32_t instanceCapacity = 0;

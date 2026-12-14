@@ -19,6 +19,7 @@
 #include "vk_allocator.hpp"
 #include "vk_device.hpp"
 #include "vk_frame_sync.hpp"
+#include "vk_retire_queue.hpp"
 
 // Device-local SSBOs appended by flushGpuAssets, read by shaders via BDA (loaded once / rarely).
 // Order defines upload order and the kAssetBufferInfo table rows.
@@ -100,7 +101,7 @@ class AssetBuffers
 public:
     AssetBuffers(const Device& deviceWrapper, const VkAllocator& allocator, FrameSync& frameSync,
                  GeometryStore& geometryStore, MaterialStore& materialStore, LightStore& lightStore,
-                 ObjectStorage& objectStorage);
+                 ObjectStorage& objectStorage, RetireQueue& retireQueue);
     ~AssetBuffers();
 
     AssetBuffers(const AssetBuffers&) = delete;
@@ -165,6 +166,7 @@ private:
     // scratch NodeDraws as model-relative GpuNodes
     [[nodiscard]] std::vector<GpuNode> packScratchNodes() const;
     void destroyAssetBuffer(AssetBuffer id);
+    void retireAssetBuffer(AssetBuffer id);
     // allocates a GPU asset buffer with the table's memory mode (Rebar or DeviceOnly); not yet installed
     [[nodiscard]] GpuBuffer createAssetBuffer(AssetBuffer id, vk::DeviceSize capacity) const;
     // replaces the asset buffer (destroying the old one) with an already-filled buffer
@@ -199,6 +201,7 @@ private:
     GeometryStore& geometryStore;
     MaterialStore& materialStore;
     LightStore& lightStore;
+    RetireQueue& retireQueue;
 
     // GpuModel[modelTableCapacity], rows rewritten in place after every flush and erase (GPU idle)
     HostBuffer modelTable;

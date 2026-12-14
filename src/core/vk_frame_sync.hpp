@@ -29,13 +29,19 @@ public:
     void recreate(uint32_t swapChainImageCount);
     // blocks host until rtTimelineSemaphore reaches value (no-op when value == 0)
     void waitRtTimeline(uint64_t value) const;
-    // load-time copies: the transfer pool when a transfer family exists, frame slot 0's buffer otherwise
+    // non-blocking query of the completed frame timeline semaphore counter (0 if uninitialized)
+    [[nodiscard]] uint64_t completedFrameTimeline() const;
+    // load-time copies: the transfer pool when a transfer family exists, dedicated one-time buffer otherwise
     [[nodiscard]] OneTimeCommands oneTimeCommands();
 
     // Acquire: one per frame-in-flight. Present signal: one per swapchain image.
     std::vector<vk::raii::Semaphore> presentCompleteSemaphore;
     std::vector<vk::raii::Semaphore> renderFinishedSemaphore;
     std::vector<vk::raii::Fence> inFlightFences;
+
+    // Monotonic device-lifetime timeline semaphore signaled at eAllCommands on every submitted frame (M7.1 RetireQueue)
+    vk::raii::Semaphore frameTimelineSemaphore = nullptr;
+    uint64_t frameTimelineValue = 0;
 
     // Vulkan 1.4 timeline semaphore coordinating async compute (PTLAS/lights) <-> graphics
     vk::raii::Semaphore rtTimelineSemaphore = nullptr;
@@ -63,6 +69,8 @@ public:
     std::vector<vk::raii::CommandBuffer> compositeCommandBuffers;
     std::vector<vk::raii::CommandBuffer> transferCommandBuffer;
     std::vector<vk::raii::CommandBuffer> computeCommandBuffers;
+    vk::raii::CommandBuffer oneTimeGraphicsCommandBuffer = nullptr;
+    vk::raii::CommandBuffer oneTimeComputeCommandBuffer = nullptr;
 
 private:
     void createCommandPool();

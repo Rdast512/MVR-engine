@@ -14,6 +14,7 @@
 #include "core/vk_descriptors.hpp"
 #include "core/vk_frame_data.hpp"
 #include "core/vk_frame_sync.hpp"
+#include "core/vk_retire_queue.hpp"
 #include "core/vk_swapchain.hpp"
 #include "scene/vk_camera.hpp"
 #include "scene/vk_scene.hpp"
@@ -125,7 +126,7 @@ class Renderer
 {
 public:
     Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allocator, FrameSync& frameSync,
-             const Scene& scene, const AssetBuffers& assetBuffers, FrameData& frameData,
+             RetireQueue& retireQueue, const Scene& scene, const AssetBuffers& assetBuffers, FrameData& frameData,
              DescriptorManager& descriptorManager, ShaderObjects& shaderObjects, Camera& camera,
              VkTracyContext* tracyContext = nullptr, VkTracyContext* tracyComputeContext = nullptr,
              bool imguiEnabled = false);
@@ -235,6 +236,7 @@ private:
     SwapChain& swapChain;
     const VkAllocator& allocator;
     FrameSync& frameSync;
+    RetireQueue& retireQueue;
     const Scene& scene;
     const AssetBuffers& assetBuffers;
     FrameData& frameData;

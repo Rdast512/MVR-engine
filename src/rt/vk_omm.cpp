@@ -911,9 +911,10 @@ ModelOmmData buildModelOmm(const Device& device, const VkAllocator& allocator, F
         }
 
         if (totalIndexBytes > 0 || !buildInfos.empty()) {
-            const bool useAsyncCompute = device.hasDedicatedComputeQueue() && !frameSync.computeCommandBuffers.empty();
+            const bool useAsyncCompute =
+                device.hasDedicatedComputeQueue() && *frameSync.oneTimeComputeCommandBuffer != nullptr;
             vk::raii::CommandBuffer& cmd =
-                useAsyncCompute ? frameSync.computeCommandBuffers[0] : frameSync.commandBuffers[0];
+                useAsyncCompute ? frameSync.oneTimeComputeCommandBuffer : frameSync.oneTimeGraphicsCommandBuffer;
             const vk::raii::Queue& queue = useAsyncCompute ? device.computeQueue : device.graphicsQueue;
 
             cmd.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});

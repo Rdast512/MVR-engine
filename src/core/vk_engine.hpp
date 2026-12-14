@@ -14,6 +14,7 @@
 #include "vk_device.hpp"
 #include "vk_frame_data.hpp"
 #include "vk_frame_sync.hpp"
+#include "vk_retire_queue.hpp"
 #include "vk_swapchain.hpp"
 
 #include <chrono>
@@ -31,6 +32,7 @@ class Engine
     std::unique_ptr<VkAllocator> allocator;
     std::unique_ptr<SwapChain> swapChain;
     std::unique_ptr<FrameSync> frameSync;
+    std::unique_ptr<RetireQueue> retireQueue;
     std::unique_ptr<Scene> scene;
     std::unique_ptr<AssetsLoader> assetsLoader;
     std::unique_ptr<AssetBuffers> assetBuffers;

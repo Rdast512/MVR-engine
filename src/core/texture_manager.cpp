@@ -12,8 +12,8 @@
 #include "tiny_gltf_v3.h"
 
 TextureManager::TextureManager(Device& deviceWrapper, const VkAllocator& allocator,
-                               DescriptorManager& descriptorManager) :
-    deviceWrapper(deviceWrapper), allocator(allocator), descriptorManager(descriptorManager),
+                               DescriptorManager& descriptorManager, RetireQueue& retireQueue) :
+    deviceWrapper(deviceWrapper), allocator(allocator), descriptorManager(descriptorManager), retireQueue(retireQueue),
     physicalDevice(deviceWrapper.physicalDevice), device(deviceWrapper.vkdevice),
     graphicsQueue(deviceWrapper.graphicsQueue), graphicsQueueFamilyIndex(deviceWrapper.graphicsIndex)
 {
@@ -950,17 +950,19 @@ void TextureManager::destroyTexture(uint32_t heapIndex)
     if (entry == heapEntries.end()) {
         return;
     }
-    // a heap entry without its image is a bookkeeping bug; the slot is still freed
-    if (const auto asset = loadedTextures.find(entry->second.cacheKey); asset != loadedTextures.end()) {
-        destroyImage(asset->second);
-        loadedTextures.erase(asset);
-    } else {
-        logError(std::format("Texture heap={} has no image for key {}", heapIndex, entry->second.cacheKey),
-                 "TextureManager");
-    }
-    descriptorManager.freeImageDescriptor(heapIndex);
-    logDebug(std::format("Texture freed: heap={} key={}", heapIndex, entry->second.cacheKey), "TextureManager");
+    const std::string key = entry->second.cacheKey;
     heapEntries.erase(entry);
+
+    // Defer both GPU image destruction and descriptor-heap slot return until in-flight frames finish (M7.1 / R5)
+    if (const auto asset = loadedTextures.find(key); asset != loadedTextures.end()) {
+        TextureAsset retired = std::move(asset->second);
+        loadedTextures.erase(asset);
+        retireQueue.retire(std::move(retired), descriptorManager);
+    } else {
+        logError(std::format("Texture heap={} has no image for key {}", heapIndex, key), "TextureManager");
+        retireQueue.retireImageDescriptor(descriptorManager, heapIndex);
+    }
+    logDebug(std::format("Texture retired: heap={} key={}", heapIndex, key), "TextureManager");
 }
 
 void TextureManager::retain(std::span<const uint32_t> heapIndices)

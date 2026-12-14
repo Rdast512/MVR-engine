@@ -93,10 +93,13 @@ public:
 
     // GPU table rows, free slots included
     [[nodiscard]] uint32_t size() const noexcept { return static_cast<uint32_t>(infos.size()); }
-    [[nodiscard]] uint32_t liveCount() const noexcept { return size() - static_cast<uint32_t>(freeRows.size()); }
+    [[nodiscard]] uint32_t liveCount() const noexcept
+    {
+        return size() - static_cast<uint32_t>(freeRows.size()) - pendingFreeRows;
+    }
     [[nodiscard]] uint32_t liveExtensionCount() const noexcept
     {
-        return extensionTableSize - static_cast<uint32_t>(freeExtensionRows.size());
+        return extensionTableSize - static_cast<uint32_t>(freeExtensionRows.size()) - pendingFreeExtRows;
     }
 
     // the model being flushed takes one reference to every row its load touched; returns those rows
@@ -106,14 +109,16 @@ public:
         return std::exchange(loadRows, {});
     }
 
-    // failed load: rows only it created go back to the free list
+    // failed load: rows only it created were never uploaded to GPU, so return them directly to the free lists
     void discardModel()
     {
+        RetiredRows retired;
         for (const uint32_t id : loadRows) {
-            if (id != kDefaultId && infos[id].refCount == 0) {
-                freeRow(id);
+            if (id != kDefaultId && infos[id].refCount == 0 && !infos[id].isFree) {
+                retireRow(id, retired);
             }
         }
+        reclaimRetired(retired.materialRows, retired.extensionRows);
         loadRows.clear();
         std::erase_if(dirtyRows, [this](uint32_t id) { return infos[id].isFree; });
     }
@@ -138,23 +143,52 @@ public:
         }
     }
 
-    // rows reaching 0 are freed; their textures stay valid while the releasing model still holds them
-    // throws on a row that is not held, before any refcount changes
-    void release(std::span<const uint32_t> rows)
+    struct RetiredRows
+    {
+        std::vector<uint32_t> materialRows;
+        std::vector<uint32_t> extensionRows;
+        [[nodiscard]] bool empty() const noexcept { return materialRows.empty() && extensionRows.empty(); }
+    };
+
+    // Unlinks zero-refcount rows from deduplication without returning their ReBAR slots to active free lists yet.
+    // Call reclaimRetired() once frames referencing those rows have finished on the GPU (M7.1 / R5).
+    [[nodiscard]] RetiredRows releaseDeferred(std::span<const uint32_t> rows)
     {
         for (const uint32_t id : rows) {
             if (id != kDefaultId && (id >= infos.size() || infos[id].refCount == 0)) {
                 throw std::logic_error(std::format("MaterialStore::release: row {} is not held", id));
             }
         }
+        RetiredRows retired;
         for (const uint32_t id : rows) {
             if (id == kDefaultId) {
                 continue;
             }
             if (--infos[id].refCount == 0) {
-                freeRow(id);
+                retireRow(id, retired);
             }
         }
+        return retired;
+    }
+
+    // Returns retired row indices to active free lists after their GPU timeline completes.
+    void reclaimRetired(std::span<const uint32_t> materialRows, std::span<const uint32_t> extensionRows) noexcept
+    {
+        for (const uint32_t id : materialRows) {
+            freeRows.push_back(id);
+        }
+        for (const uint32_t extId : extensionRows) {
+            freeExtensionRows.push_back(extId);
+        }
+        pendingFreeRows -= static_cast<uint32_t>(materialRows.size());
+        pendingFreeExtRows -= static_cast<uint32_t>(extensionRows.size());
+    }
+
+    // Immediate release when GPU is idle.
+    void release(std::span<const uint32_t> rows)
+    {
+        const RetiredRows retired = releaseDeferred(rows);
+        reclaimRetired(retired.materialRows, retired.extensionRows);
     }
 
 private:
@@ -184,7 +218,7 @@ private:
         }
     }
 
-    void freeRow(uint32_t id)
+    void retireRow(uint32_t id, RetiredRows& retired)
     {
         const auto [first, last] = lookup.equal_range(materialHash(infos[id].material));
         for (auto it = first; it != last; ++it) {
@@ -194,7 +228,8 @@ private:
             }
         }
         if (infos[id].extensionId != kNoneIndex) {
-            freeExtensionRows.push_back(infos[id].extensionId);
+            retired.extensionRows.push_back(infos[id].extensionId);
+            ++pendingFreeExtRows;
         }
         infos[id] = {.name = {},
                      .material = {},
@@ -203,12 +238,15 @@ private:
                      .refCount = 0,
                      .dedupHits = 0,
                      .isFree = true};
-        freeRows.push_back(id);
+        retired.materialRows.push_back(id);
+        ++pendingFreeRows;
     }
 
     std::unordered_multimap<size_t, uint32_t> lookup;
     std::vector<uint32_t> freeRows;
     std::vector<uint32_t> freeExtensionRows;
+    uint32_t pendingFreeRows = 0;
+    uint32_t pendingFreeExtRows = 0;
     uint32_t extensionTableSize = 0;
     // distinct rows add() returned since beginModel
     std::vector<uint32_t> loadRows;

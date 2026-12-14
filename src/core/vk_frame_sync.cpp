@@ -9,6 +9,13 @@ FrameSync::FrameSync(const Device& device) : device(device)
 {
     createCommandPool();
     createCommandBuffers();
+
+    const vk::SemaphoreTypeCreateInfo timelineTypeInfo{
+        .semaphoreType = vk::SemaphoreType::eTimeline,
+        .initialValue = 0,
+    };
+    frameTimelineSemaphore = vk::raii::Semaphore(device.vkdevice, vk::SemaphoreCreateInfo{.pNext = &timelineTypeInfo});
+    setDebugName(device.vkdevice, frameTimelineSemaphore, "FrameTimelineSemaphore");
 }
 
 void FrameSync::recreate(uint32_t swapChainImageCount)
@@ -57,10 +64,18 @@ void FrameSync::waitRtTimeline(uint64_t value) const
         ;
 }
 
+uint64_t FrameSync::completedFrameTimeline() const
+{
+    if (*frameTimelineSemaphore == nullptr) {
+        return 0;
+    }
+    return frameTimelineSemaphore.getCounterValue();
+}
+
 FrameSync::OneTimeCommands FrameSync::oneTimeCommands()
 {
     if (transferCommandBuffer.empty()) {
-        return {.cmd = commandBuffers[0], .queue = device.graphicsQueue};
+        return {.cmd = oneTimeGraphicsCommandBuffer, .queue = device.graphicsQueue};
     }
     return {.cmd = transferCommandBuffer[0], .queue = device.transferQueue};
 }
@@ -115,6 +130,12 @@ void FrameSync::createCommandBuffers()
     dlssCommandBuffers = vk::raii::CommandBuffers(vkDevice, allocInfo);
     nrdCommandBuffers = vk::raii::CommandBuffers(vkDevice, allocInfo);
     compositeCommandBuffers = vk::raii::CommandBuffers(vkDevice, allocInfo);
+    {
+        const vk::CommandBufferAllocateInfo oneTimeInfo{
+            .commandPool = commandPool, .level = vk::CommandBufferLevel::ePrimary, .commandBufferCount = 1};
+        oneTimeGraphicsCommandBuffer = std::move(vk::raii::CommandBuffers(vkDevice, oneTimeInfo).front());
+        setDebugName(vkDevice, oneTimeGraphicsCommandBuffer, "OneTimeGraphicsCommandBuffer");
+    }
     for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
         setDebugName(vkDevice, commandBuffers[i], std::format("GraphicsCommandBuffer_{}", i));
         setDebugName(vkDevice, postRtCommandBuffers[i], std::format("GraphicsPostRtCommandBuffer_{}", i));
@@ -144,6 +165,10 @@ void FrameSync::createCommandBuffers()
         for (size_t i = 0; i < computeCommandBuffers.size(); ++i) {
             setDebugName(vkDevice, computeCommandBuffers[i], std::format("AsyncComputeCommandBuffer_{}", i));
         }
+        const vk::CommandBufferAllocateInfo oneTimeComputeInfo{
+            .commandPool = computeCommandPool, .level = vk::CommandBufferLevel::ePrimary, .commandBufferCount = 1};
+        oneTimeComputeCommandBuffer = std::move(vk::raii::CommandBuffers(vkDevice, oneTimeComputeInfo).front());
+        setDebugName(vkDevice, oneTimeComputeCommandBuffer, "OneTimeComputeCommandBuffer");
     }
 
     logInfo(std::format("Command buffers allocated: gfx={} postRt={} transfer={} compute={}", commandBuffers.size(),

@@ -128,10 +128,10 @@ namespace
 
 AssetBuffers::AssetBuffers(const Device& deviceWrapperIn, const VkAllocator& allocator, FrameSync& frameSync,
                            GeometryStore& geometryStoreIn, MaterialStore& materialStoreIn, LightStore& lightStoreIn,
-                           ObjectStorage& objectStorageIn) :
+                           ObjectStorage& objectStorageIn, RetireQueue& retireQueueIn) :
     deviceWrapper(deviceWrapperIn), allocator(allocator), device(deviceWrapperIn.vkdevice),
     queueFamilyIndices(deviceWrapperIn.queueFamilyIndices), frameSync(frameSync), objectStorage(objectStorageIn),
-    geometryStore(geometryStoreIn), materialStore(materialStoreIn), lightStore(lightStoreIn)
+    geometryStore(geometryStoreIn), materialStore(materialStoreIn), lightStore(lightStoreIn), retireQueue(retireQueueIn)
 {
     logInfo("Initialized", "AssetBuffers");
 }
@@ -157,14 +157,11 @@ void AssetBuffers::rebuildModelTable()
 {
     ZoneScopedN("AssetBuffers::rebuildModelTable");
     const auto modelCount = static_cast<uint32_t>(modelAllocations.size());
-    // callers hold the GPU idle, so rows are rewritten in place; the address changes only on growth
-    if (modelCount > modelTableCapacity || modelTable.memory == nullptr) {
-        destroyHostBuffer(allocator.allocator, modelTable, kModelTableTracyName);
-        modelTableCapacity = std::max({modelCount, modelTableCapacity * 2, 1u});
-        modelTable =
-            createHostBuffer(sizeof(GpuModel) * static_cast<vk::DeviceSize>(modelTableCapacity), allocator.allocator,
-                             device, queueFamilyIndices, "ModelTable", kModelTableTracyName);
-    }
+    // Always allocate a fresh table and retire the previous one so in-flight frames keep their immutable GpuModel rows
+    retireQueue.retire(std::exchange(modelTable, HostBuffer{}), kModelTableTracyName);
+    modelTableCapacity = std::max(modelCount, 1u);
+    modelTable = createHostBuffer(sizeof(GpuModel) * static_cast<vk::DeviceSize>(modelTableCapacity),
+                                  allocator.allocator, device, queueFamilyIndices, "ModelTable", kModelTableTracyName);
 
     auto* rows = static_cast<GpuModel*>(modelTable.mapped);
     for (ModelId id = 0; id < modelCount; ++id) {
@@ -226,6 +223,19 @@ void AssetBuffers::destroyAssetBuffer(AssetBuffer id)
     destroyGpuBuffer(allocator.allocator, target, info.tracyName);
 }
 
+void AssetBuffers::retireAssetBuffer(AssetBuffer id)
+{
+    GpuBuffer& target = assetBuffers[std::to_underlying(id)];
+    if (!target.isValid()) {
+        return;
+    }
+    const AssetBufferInfo& info = kAssetBufferInfo[std::to_underlying(id)];
+    logDebug(std::format("retire {} (used {} / cap {} bda=0x{:x})", info.tracyName, formatBytes(target.usedBytes),
+                         formatBytes(target.capacityBytes), static_cast<uint64_t>(target.address)),
+             "AssetBuffers");
+    retireQueue.retire(std::exchange(target, GpuBuffer{}), info.tracyName);
+}
+
 uint32_t AssetBuffers::uploadedCount(AssetBuffer id) const noexcept
 {
     return static_cast<uint32_t>(asset(id).usedBytes / kAssetBufferInfo[std::to_underlying(id)].stride);
@@ -281,7 +291,7 @@ GpuBuffer AssetBuffers::createAssetBuffer(AssetBuffer id, vk::DeviceSize capacit
 
 void AssetBuffers::installAssetBuffer(AssetBuffer id, GpuBuffer&& next, vk::DeviceSize usedBytes)
 {
-    destroyAssetBuffer(id);
+    retireAssetBuffer(id);
 
     GpuBuffer& dst = assetBuffers[std::to_underlying(id)];
     const AssetBufferInfo& info = kAssetBufferInfo[std::to_underlying(id)];
@@ -919,12 +929,14 @@ void AssetBuffers::attachEntity(EntityId entity, ModelId modelId)
 void AssetBuffers::uploadLights()
 {
     const std::span<const std::byte> bytes = std::as_bytes(std::span(lightStore.uploaded));
-    if (!bytes.empty()) {
-        const std::array uploads{AssetUpload{.id = AssetBuffer::Lights, .bytes = bytes, .dstOffset = 0}};
-        uploadAssetBuffers(uploads);
+    if (bytes.empty()) {
+        retireAssetBuffer(AssetBuffer::Lights);
+        return;
     }
-    // the mirror may have shrunk; rows past it are stale and GpuFrameRoot::lightCount stops before them
-    assetBuffers[std::to_underlying(AssetBuffer::Lights)].usedBytes = bytes.size_bytes();
+    // Always publish into a fresh ReBAR buffer and retire the old one so in-flight light_world never reads partial rows
+    GpuBuffer fresh = createAssetBuffer(AssetBuffer::Lights, bytes.size_bytes());
+    std::memcpy(fresh.mapped, bytes.data(), bytes.size_bytes());
+    installAssetBuffer(AssetBuffer::Lights, std::move(fresh), bytes.size_bytes());
 }
 
 EntityId AssetBuffers::instantiateModel(ModelId modelId, const Transform& transform)
@@ -991,7 +1003,11 @@ std::vector<uint32_t> AssetBuffers::eraseModel(ModelId modelId)
     ModelAllocation removed = std::move(modelAllocations[modelId]);
     compactAssetBuffers(removed);
     rebaseCatalog(modelId, removed);
-    materialStore.release(removed.materialRefs);
+    // Defer ReBAR material-row reuse and CLAS/BLAS/OMM destruction until in-flight frames finish (M7.1 / R5)
+    MaterialStore::RetiredRows retiredMats = materialStore.releaseDeferred(removed.materialRefs);
+    retireQueue.retireMaterialRows(materialStore, std::move(retiredMats.materialRows),
+                                   std::move(retiredMats.extensionRows));
+    retireQueue.retire(std::move(removed.megaGeometry), std::move(removed.ommData));
     rebuildModelTable();
     return std::move(removed.textureRefs);
 }
@@ -1036,7 +1052,7 @@ void AssetBuffers::compactAssetBuffers(const ModelAllocation& removed)
         const vk::DeviceSize cutEnd = range.end() * stride;
         const vk::DeviceSize remaining = src.usedBytes - (cutEnd - cutFirst);
         if (remaining == 0) {
-            destroyAssetBuffer(id);
+            retireAssetBuffer(id);
             continue;
         }
 

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <format>
+#include <utility>
 
 namespace
 {
@@ -13,9 +14,10 @@ namespace
 } // namespace
 
 FrameData::FrameData(const Device& device, const VkAllocator& allocator, const AssetBuffers& assetBuffers,
-                     ObjectStorage& objectStorage, const LightStore& lightStore, const Camera& camera) :
+                     ObjectStorage& objectStorage, const LightStore& lightStore, const Camera& camera,
+                     RetireQueue& retireQueue) :
     device(device), allocator(allocator), assetBuffers(assetBuffers), objectStorage(objectStorage),
-    lightStore(lightStore), camera(camera)
+    lightStore(lightStore), camera(camera), retireQueue(retireQueue)
 {
 }
 
@@ -68,7 +70,9 @@ void FrameData::ensureInstanceCapacity(uint32_t entityCount)
     const uint32_t newCapacity = std::max(entityCount, instanceCapacity * 2);
     logInfo(std::format("Growing instance GpuObjectUB capacity {} -> {}", instanceCapacity, newCapacity), "FrameData");
 
-    destroyInstanceUboBuffers();
+    for (HostBuffer& ubo : instanceUbos) {
+        retireQueue.retire(std::exchange(ubo, HostBuffer{}), kInstanceUboTracyName);
+    }
     instanceCapacity = newCapacity;
 
     const vk::DeviceSize bufferSize = sizeof(GpuObjectUB) * static_cast<vk::DeviceSize>(instanceCapacity);
@@ -91,16 +95,15 @@ void FrameData::rebuildNodeInstanceLayout()
     }
     nodeInstanceCount = rows;
     ++layoutVersion;
-    if (rows > nodeInstanceCapacity || nodeInstanceMemories[0] == nullptr || nodeInstanceLinks.memory == nullptr) {
-        // callers hold the GPU idle, so every frame slot can be replaced
+    const uint32_t linksCapacity = std::max(rows, 1u);
+    if (rows > nodeInstanceCapacity || nodeInstanceMemories[0] == nullptr) {
         nodeInstanceCapacity = std::max({rows, nodeInstanceCapacity * 2, 1u});
         logInfo(std::format("node instances: {} rows, capacity {}", rows, nodeInstanceCapacity), "FrameData");
-        destroyNodeInstanceBuffers();
-        destroyHostBuffer(allocator.allocator, nodeInstanceLinks, kNodeInstanceLinksTracyName);
-
-        nodeInstanceLinks = createHostBuffer(
-            sizeof(GpuNodeInstanceLink) * static_cast<vk::DeviceSize>(nodeInstanceCapacity), allocator.allocator,
-            device.vkdevice, device.queueFamilyIndices, "NodeInstanceLinks", kNodeInstanceLinksTracyName);
+        for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+            retireQueue.retire(std::move(nodeInstanceBuffers[i]), std::exchange(nodeInstanceMemories[i], nullptr),
+                               kNodeInstanceTracyName);
+            nodeInstanceAddresses[i] = 0;
+        }
 
         const vk::DeviceSize bufferSize = sizeof(GpuNodeInstance) * static_cast<vk::DeviceSize>(nodeInstanceCapacity);
         for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
@@ -111,6 +114,13 @@ void FrameData::rebuildNodeInstanceLayout()
             nodeInstanceAddresses[i] = device.vkdevice.getBufferAddress({.buffer = *nodeInstanceBuffers[i]});
         }
     }
+
+    // Always allocate a fresh link table and retire the previous one so in-flight scene_update never reads overwritten
+    // rows
+    retireQueue.retire(std::exchange(nodeInstanceLinks, HostBuffer{}), kNodeInstanceLinksTracyName);
+    nodeInstanceLinks =
+        createHostBuffer(sizeof(GpuNodeInstanceLink) * static_cast<vk::DeviceSize>(linksCapacity), allocator.allocator,
+                         device.vkdevice, device.queueFamilyIndices, "NodeInstanceLinks", kNodeInstanceLinksTracyName);
 
     // rewrite the static entity->node link table once on scene changes; GPU scene_update computes transforms each frame
     auto* links = static_cast<GpuNodeInstanceLink*>(nodeInstanceLinks.mapped);

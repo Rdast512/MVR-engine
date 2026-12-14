@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstring>
 #include <format>
+#include <utility>
 #include <vector>
 
 namespace
@@ -153,9 +154,9 @@ namespace
 } // namespace
 
 RtxdiDirectLighting::RtxdiDirectLighting(const Device& deviceIn, const VkAllocator& allocatorIn,
-                                         DescriptorManager& descriptorManagerIn) :
-    device(deviceIn), allocator(allocatorIn), descriptorManager(descriptorManagerIn),
-    presampler(deviceIn, allocatorIn, descriptorManagerIn)
+                                         DescriptorManager& descriptorManagerIn, RetireQueue& retireQueueIn) :
+    device(deviceIn), allocator(allocatorIn), descriptorManager(descriptorManagerIn), retireQueue(retireQueueIn),
+    presampler(deviceIn, allocatorIn, descriptorManagerIn, retireQueueIn)
 {
 }
 
@@ -173,6 +174,18 @@ RtxdiDirectLighting::~RtxdiDirectLighting()
     for (HostBuffer& buf : constantsBuffers) {
         destroyHostBuffer(allocator.allocator, buf, nullptr);
     }
+}
+
+void RtxdiDirectLighting::retireTargetImage(TargetImage& target) noexcept
+{
+    if (target.sampledHeapIndex != kNoneIndex) {
+        retireQueue.retireImageDescriptor(descriptorManager, std::exchange(target.sampledHeapIndex, kNoneIndex));
+    }
+    if (target.storageHeapIndex != kNoneIndex) {
+        retireQueue.retireImageDescriptor(descriptorManager, std::exchange(target.storageHeapIndex, kNoneIndex));
+    }
+    retireQueue.retire(std::exchange(target.view, nullptr), std::exchange(target.image, nullptr),
+                       std::exchange(target.memory, nullptr));
 }
 
 void RtxdiDirectLighting::destroyTargetImage(TargetImage& target) noexcept
@@ -214,10 +227,26 @@ void RtxdiDirectLighting::createTargetImage(TargetImage& target, vk::Format form
         descriptorManager.writeImageDescriptor(viewInfo, vk::DescriptorType::eStorageImage, vk::ImageLayout::eGeneral);
 }
 
+void RtxdiDirectLighting::retireNrdTargets() noexcept
+{
+    retireTargetImage(diffuseHitDist);
+    retireTargetImage(specularHitDist);
+}
+
 void RtxdiDirectLighting::destroyNrdTargets() noexcept
 {
     destroyTargetImage(diffuseHitDist);
     destroyTargetImage(specularHitDist);
+}
+
+void RtxdiDirectLighting::retireConfidenceTargets() noexcept
+{
+    retireTargetImage(temporalSamplePos);
+    retireTargetImage(luminance[0]);
+    retireTargetImage(luminance[1]);
+    luminanceInitialized = {false, false};
+    confidenceWrittenThisFrame = false;
+    confidenceHistoryValidThisFrame = false;
 }
 
 void RtxdiDirectLighting::destroyConfidenceTargets() noexcept
@@ -376,14 +405,15 @@ void RtxdiDirectLighting::ensureWorldLightCapacity(uint32_t requiredLights)
 
     // worldLights is read by graphics and written by async compute -> CONCURRENT sharing
     for (uint32_t i = 0; i < 2u; ++i) {
-        destroyVmaBuffer(allocator.allocator, worldLightBuffers[i], worldLightMemories[i], kWorldLightsTracyName);
+        retireQueue.retire(std::exchange(worldLightBuffers[i], nullptr), std::exchange(worldLightMemories[i], nullptr),
+                           kWorldLightsTracyName);
         createBuffer(bytes,
                      vk::BufferUsageFlagBits2::eStorageBuffer | vk::BufferUsageFlagBits2::eShaderDeviceAddress |
                          vk::BufferUsageFlagBits2::eTransferDst,
                      vk::MemoryPropertyFlagBits::eDeviceLocal, worldLightBuffers[i], worldLightMemories[i],
                      allocator.allocator, device.vkdevice, device.queueFamilyIndices, std::format("WorldLights_{}", i));
         worldLightAddresses[i] = device.vkdevice.getBufferAddress({.buffer = *worldLightBuffers[i]});
-        TracyAllocN(worldLightMemories[i], bytes, kWorldLightsTracyName);
+        tracyResourceAlloc(*worldLightBuffers[i], bytes, kWorldLightsTracyName);
     }
 
     worldLightCapacity = newCap;
@@ -420,7 +450,7 @@ void RtxdiDirectLighting::ensureReservoirResources(vk::Extent2D renderExtent)
                  vk::MemoryPropertyFlagBits::eDeviceLocal, reservoirBuffer, reservoirMemory, allocator.allocator,
                  device.vkdevice, device.queueFamilyIndices, "RtxdiReservoirs");
     reservoirAddress = device.vkdevice.getBufferAddress({.buffer = *reservoirBuffer});
-    TracyAllocN(reservoirMemory, reservoirBytes, kReservoirsTracyName);
+    tracyResourceAlloc(*reservoirBuffer, reservoirBytes, kReservoirsTracyName);
     reservoirNeedsClear = true;
 }
 
@@ -457,13 +487,11 @@ void RtxdiDirectLighting::rebuildLightMapIfNeeded(const Scene& scene, const Asse
     sceneInfiniteCount = static_cast<uint32_t>(infiniteIndices.size());
 
     const uint32_t required = std::max(sceneCount, 1u);
-    if (required > sourceIndexMapCapacity || sourceIndexMapBuffer.memory == nullptr) {
-        destroyHostBuffer(allocator.allocator, sourceIndexMapBuffer, nullptr);
-        sourceIndexMapCapacity = std::max(required, sourceIndexMapCapacity * 2u);
-        sourceIndexMapBuffer = createHostBuffer(sizeof(uint32_t) * static_cast<vk::DeviceSize>(sourceIndexMapCapacity),
-                                                allocator.allocator, device.vkdevice, device.queueFamilyIndices,
-                                                "LightSourceMap", nullptr);
-    }
+    // Always allocate a fresh table and retire the previous one so in-flight async light_world keeps immutable indices
+    retireQueue.retire(std::exchange(sourceIndexMapBuffer, HostBuffer{}));
+    sourceIndexMapBuffer =
+        createHostBuffer(sizeof(uint32_t) * static_cast<vk::DeviceSize>(required), allocator.allocator, device.vkdevice,
+                         device.queueFamilyIndices, "LightSourceMap", nullptr);
 
     auto* dst = static_cast<uint32_t*>(sourceIndexMapBuffer.mapped);
     for (uint32_t i = 0; i < sceneLocalCount; ++i) {
@@ -517,14 +545,11 @@ void RtxdiDirectLighting::rebuildLightMapIfNeeded(const Scene& scene, const Asse
 
     sceneEmissiveCount = runningEmissive;
     emissiveBatchCount = static_cast<uint32_t>(batches.size());
+    retireQueue.retire(std::exchange(emissiveBatchesBuffer, HostBuffer{}));
     if (emissiveBatchCount > 0u) {
-        if (emissiveBatchCount > emissiveBatchesCapacity || emissiveBatchesBuffer.memory == nullptr) {
-            destroyHostBuffer(allocator.allocator, emissiveBatchesBuffer, nullptr);
-            emissiveBatchesCapacity = std::max(emissiveBatchCount, emissiveBatchesCapacity * 2u);
-            emissiveBatchesBuffer = createHostBuffer(
-                sizeof(GpuEmissiveLightBatch) * static_cast<vk::DeviceSize>(emissiveBatchesCapacity),
-                allocator.allocator, device.vkdevice, device.queueFamilyIndices, "EmissiveLightBatches", nullptr);
-        }
+        emissiveBatchesBuffer = createHostBuffer(
+            sizeof(GpuEmissiveLightBatch) * static_cast<vk::DeviceSize>(emissiveBatchCount), allocator.allocator,
+            device.vkdevice, device.queueFamilyIndices, "EmissiveLightBatches", nullptr);
         std::memcpy(emissiveBatchesBuffer.mapped, batches.data(),
                     sizeof(GpuEmissiveLightBatch) * static_cast<size_t>(emissiveBatchCount));
     }
@@ -570,7 +595,6 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
             const uint32_t infiniteCount = sceneInfiniteCount + (fallbackSunActive ? 1u : 0u);
             currTotalLightCount = localCount + infiniteCount;
             if (currTotalLightCount > worldLightCapacity) {
-                device.vkdevice.waitIdle();
                 ensureWorldLightCapacity(currTotalLightCount);
             }
             worldLightsActiveThisFrame = (currTotalLightCount > 0u);
@@ -610,19 +634,17 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
         recreate(renderExtent);
     }
 
-    // Lazily toggle NRD / confidence targets without touching active swapchain state when off
+    // Lazily toggle NRD / confidence targets without stalling in-flight frames
     if (settings.outputMode == DirectOutputMode::DemodulatedNrd) {
         ensureNrdTargets();
         if (settings.enableConfidenceOutputs) {
             ensureConfidenceTargets();
         } else if (temporalSamplePos.image != nullptr) {
-            device.vkdevice.waitIdle();
-            destroyConfidenceTargets();
+            retireConfidenceTargets();
         }
     } else if (diffuseHitDist.image != nullptr || temporalSamplePos.image != nullptr) {
-        device.vkdevice.waitIdle();
-        destroyNrdTargets();
-        destroyConfidenceTargets();
+        retireNrdTargets();
+        retireConfidenceTargets();
     }
 
     rebuildLightMapIfNeeded(scene, assetBuffers, sceneVersion);
@@ -634,7 +656,6 @@ void RtxdiDirectLighting::beginFrame(uint32_t frameSlot, uint32_t frameNumber, v
     const uint32_t infiniteCount = sceneInfiniteCount + (fallbackSunActive ? 1u : 0u);
     currTotalLightCount = localCount + infiniteCount;
     if (currTotalLightCount > worldLightCapacity) {
-        device.vkdevice.waitIdle();
         ensureWorldLightCapacity(currTotalLightCount);
     }
 

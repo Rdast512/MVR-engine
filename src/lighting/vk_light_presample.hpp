@@ -5,6 +5,7 @@
 #include "../core/vk_allocator.hpp"
 #include "../core/vk_descriptors.hpp"
 #include "../core/vk_device.hpp"
+#include "../core/vk_retire_queue.hpp"
 #include "../render/vk_shader_objects.hpp"
 #include "../util/vk_utils.hpp"
 
@@ -74,7 +75,8 @@ struct LightPresamplingStats
 class LightPresampler
 {
 public:
-    LightPresampler(const Device& device, const VkAllocator& allocator, DescriptorManager& descriptorManager);
+    LightPresampler(const Device& device, const VkAllocator& allocator, DescriptorManager& descriptorManager,
+                    RetireQueue& retireQueue);
     ~LightPresampler();
 
     LightPresampler(const LightPresampler&) = delete;
@@ -114,6 +116,8 @@ public:
 private:
     static constexpr uint32_t kMaxPdfMips = 16u;
 
+    void retirePdfTexture() noexcept;
+    void retireRisBuffer() noexcept;
     void destroyPdfTexture() noexcept;
     void destroyRisBuffer() noexcept;
     void ensurePdfTexture(uint32_t localLightCount);
@@ -123,6 +127,7 @@ private:
     const Device& device;
     const VkAllocator& allocator;
     DescriptorManager& descriptorManager;
+    RetireQueue& retireQueue;
 
     vk::raii::ShaderEXT pdfInitShader = nullptr;
     vk::raii::ShaderEXT pdfDownsampleShader = nullptr;

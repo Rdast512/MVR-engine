@@ -21,6 +21,7 @@
 #include "vk_allocator.hpp"
 #include "vk_descriptors.hpp"
 #include "vk_device.hpp"
+#include "vk_retire_queue.hpp"
 
 // Loads textures into GPU images and registers SampledImage descriptors on the
 // resource heap. Sampling state comes from the DescriptorManager sampler heap
@@ -48,7 +49,8 @@ public:
         }
     };
 
-    explicit TextureManager(Device& deviceWrapper, const VkAllocator& allocator, DescriptorManager& descriptorManager);
+    explicit TextureManager(Device& deviceWrapper, const VkAllocator& allocator, DescriptorManager& descriptorManager,
+                            RetireQueue& retireQueue);
     ~TextureManager();
 
     void init();
@@ -102,6 +104,7 @@ public:
     Device& deviceWrapper;
     const VkAllocator& allocator;
     DescriptorManager& descriptorManager;
+    RetireQueue& retireQueue;
     const vk::raii::PhysicalDevice& physicalDevice;
     const vk::raii::Device& device;
     const vk::raii::Queue& graphicsQueue;

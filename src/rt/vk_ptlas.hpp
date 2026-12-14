@@ -6,6 +6,7 @@
 #include "../core/vk_asset_buffers.hpp"
 #include "../core/vk_device.hpp"
 #include "../core/vk_frame_data.hpp"
+#include "../core/vk_retire_queue.hpp"
 #include "../render/vk_shader_objects.hpp"
 #include "../scene/vk_scene.hpp"
 #include "../util/vk_utils.hpp"
@@ -37,7 +38,7 @@ struct PtlasStats
 class PtlasScene
 {
 public:
-    PtlasScene(const Device& device, const VkAllocator& allocator);
+    PtlasScene(const Device& device, const VkAllocator& allocator, RetireQueue& retireQueue);
     ~PtlasScene();
 
     PtlasScene(const PtlasScene&) = delete;
@@ -72,11 +73,13 @@ private:
     };
 
     void rebuildForScene(const FrameData& frameData, const Scene& scene, const AssetBuffers& assetBuffers);
+    void retireSceneBuffers() noexcept;
     void destroySceneBuffers() noexcept;
     void destroyReadbackBuffers() noexcept;
 
     const Device& device;
     const VkAllocator& allocator;
+    RetireQueue& retireQueue;
 
     vk::raii::ShaderEXT buildOpsShader = nullptr;
 

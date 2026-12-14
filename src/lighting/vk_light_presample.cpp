@@ -13,6 +13,7 @@
 #include <cstring>
 #include <format>
 #include <string>
+#include <utility>
 
 namespace
 {
@@ -85,8 +86,8 @@ namespace
 } // namespace
 
 LightPresampler::LightPresampler(const Device& deviceIn, const VkAllocator& allocatorIn,
-                                 DescriptorManager& descriptorManagerIn) :
-    device(deviceIn), allocator(allocatorIn), descriptorManager(descriptorManagerIn)
+                                 DescriptorManager& descriptorManagerIn, RetireQueue& retireQueueIn) :
+    device(deviceIn), allocator(allocatorIn), descriptorManager(descriptorManagerIn), retireQueue(retireQueueIn)
 {
     pdfStorageSlots.fill(kNoneIndex);
 }
@@ -148,6 +149,32 @@ void LightPresampler::init(const ShaderObjects& shaderObjects)
     logInfo("LightPresampler initialized (Power_RIS + ReGIR Onion)", "Lighting");
 }
 
+void LightPresampler::retirePdfTexture() noexcept
+{
+    if (pdfSampledSlot != kNoneIndex) {
+        retireQueue.retireImageDescriptor(descriptorManager, std::exchange(pdfSampledSlot, kNoneIndex));
+    }
+    for (uint32_t& slot : pdfStorageSlots) {
+        if (slot != kNoneIndex) {
+            retireQueue.retireImageDescriptor(descriptorManager, std::exchange(slot, kNoneIndex));
+        }
+    }
+    retireQueue.retire(std::exchange(pdfImage, nullptr), std::exchange(pdfMemory, nullptr));
+    pdfWidth = 0;
+    pdfHeight = 0;
+    pdfMips = 0;
+}
+
+void LightPresampler::retireRisBuffer() noexcept
+{
+    retireQueue.retire(std::exchange(risBuffer, nullptr), std::exchange(risMemory, nullptr), kRisBufferTracyName);
+    risBufferAddr = 0;
+    risCapacity = 0;
+    localSegment = {};
+    regirContext.reset();
+    builtWithRegir = false;
+}
+
 void LightPresampler::destroyPdfTexture() noexcept
 {
     if (pdfSampledSlot != kNoneIndex) {
@@ -191,8 +218,7 @@ void LightPresampler::ensurePdfTexture(uint32_t localLightCount)
         return;
     }
 
-    device.vkdevice.waitIdle();
-    destroyPdfTexture();
+    retirePdfTexture();
 
     pdfWidth = reqW;
     pdfHeight = reqH;
@@ -268,8 +294,7 @@ void LightPresampler::ensureRisResources(bool needRegir)
         return;
     }
 
-    device.vkdevice.waitIdle();
-    destroyRisBuffer();
+    retireRisBuffer();
 
     rtxdi::RISBufferSegmentAllocator segAlloc;
     // Segment 0 MUST be local Power_RIS tiles (bufferOffset == 0 required by RTXDI_PresampleLocalLights)
@@ -298,7 +323,7 @@ void LightPresampler::ensureRisResources(bool needRegir)
                  vk::MemoryPropertyFlagBits::eDeviceLocal, risBuffer, risMemory, allocator.allocator, device.vkdevice,
                  device.queueFamilyIndices, "RtxdiRisBuffer");
     risBufferAddr = device.vkdevice.getBufferAddress({.buffer = *risBuffer});
-    TracyAllocN(risMemory, bytes, kRisBufferTracyName);
+    tracyResourceAlloc(*risBuffer, bytes, kRisBufferTracyName);
 
     builtTileSize = tileSize;
     builtTileCount = tileCount;

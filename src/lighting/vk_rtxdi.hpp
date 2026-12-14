@@ -6,6 +6,7 @@
 #include "../core/vk_allocator.hpp"
 #include "../core/vk_descriptors.hpp"
 #include "../core/vk_device.hpp"
+#include "../core/vk_retire_queue.hpp"
 #include "../render/debug_view.hpp"
 #include "../render/vk_shader_objects.hpp"
 #include "../util/vk_utils.hpp"
@@ -132,7 +133,8 @@ struct DirectLightingStats
 class RtxdiDirectLighting
 {
 public:
-    RtxdiDirectLighting(const Device& device, const VkAllocator& allocator, DescriptorManager& descriptorManager);
+    RtxdiDirectLighting(const Device& device, const VkAllocator& allocator, DescriptorManager& descriptorManager,
+                        RetireQueue& retireQueue);
     ~RtxdiDirectLighting();
 
     RtxdiDirectLighting(const RtxdiDirectLighting&) = delete;
@@ -223,11 +225,14 @@ private:
     };
 
     void createTargetImage(TargetImage& target, vk::Format format, std::string_view debugName);
+    void retireTargetImage(TargetImage& target) noexcept;
     void destroyTargetImage(TargetImage& target) noexcept;
     void destroyAllImages() noexcept;
     void ensureNrdTargets();
+    void retireNrdTargets() noexcept;
     void destroyNrdTargets() noexcept;
     void ensureConfidenceTargets();
+    void retireConfidenceTargets() noexcept;
     void destroyConfidenceTargets() noexcept;
     void ensureWorldLightCapacity(uint32_t requiredLights);
     void ensureReservoirResources(vk::Extent2D renderExtent);
@@ -237,6 +242,7 @@ private:
     const Device& device;
     const VkAllocator& allocator;
     DescriptorManager& descriptorManager;
+    RetireQueue& retireQueue;
 
     vk::Extent2D extent{};
     std::unique_ptr<rtxdi::ReSTIRDIContext> rtxdiContext;
@@ -255,9 +261,7 @@ private:
     // Buffers
     std::array<HostBuffer, MAX_FRAMES_IN_FLIGHT> constantsBuffers;
     HostBuffer sourceIndexMapBuffer;
-    uint32_t sourceIndexMapCapacity = 0;
     HostBuffer emissiveBatchesBuffer;
-    uint32_t emissiveBatchesCapacity = 0;
     uint32_t emissiveBatchCount = 0;
 
     std::array<vk::raii::Buffer, 2> worldLightBuffers{nullptr, nullptr};

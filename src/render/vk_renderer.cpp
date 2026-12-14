@@ -56,15 +56,15 @@ namespace
 } // namespace
 
 Renderer::Renderer(Device& device, SwapChain& swapChain, const VkAllocator& allocator, FrameSync& frameSync,
-                   const Scene& scene, const AssetBuffers& assetBuffers, FrameData& frameData,
+                   RetireQueue& retireQueue, const Scene& scene, const AssetBuffers& assetBuffers, FrameData& frameData,
                    DescriptorManager& descriptorManager, ShaderObjects& shaderObjects, Camera& camera,
                    VkTracyContext* tracyContext, VkTracyContext* tracyComputeContext, bool imguiEnabled) :
-    device(device), swapChain(swapChain), allocator(allocator), frameSync(frameSync), scene(scene),
-    assetBuffers(assetBuffers), frameData(frameData), descriptorManager(descriptorManager),
+    device(device), swapChain(swapChain), allocator(allocator), frameSync(frameSync), retireQueue(retireQueue),
+    scene(scene), assetBuffers(assetBuffers), frameData(frameData), descriptorManager(descriptorManager),
     shaderObjects(shaderObjects), camera(camera), dgc(device, allocator, descriptorManager, shaderObjects),
     hizPyramid(device, allocator, descriptorManager), gpuCulling(device, allocator, descriptorManager),
     gbuffer(device, allocator, descriptorManager), materialBins(device, allocator, descriptorManager, shaderObjects),
-    ptlas(device, allocator), rtxdi(device, allocator, descriptorManager),
+    ptlas(device, allocator, retireQueue), rtxdi(device, allocator, descriptorManager, retireQueue),
     indirectPt(device, allocator, descriptorManager), restirGi(device, allocator, descriptorManager),
     combinePass(device, allocator, descriptorManager), nrc(device, allocator, descriptorManager),
     sharc(device, allocator, descriptorManager), dlssRR(device, allocator, descriptorManager),
@@ -818,6 +818,8 @@ void Renderer::updateDenoiserState()
 
 void Renderer::rebuildSwapchainResources()
 {
+    // swapChain->recreateSwapChain() already waited idle; drain any deferred retirements now
+    retireQueue.flushAll();
     frameSync.recreate(static_cast<uint32_t>(swapChain.swapChainImages.size()));
     asyncActiveThisFrame = false;
     wasAsyncActive = false;
@@ -937,6 +939,9 @@ void Renderer::drawFrame()
             ;
         frameSync.waitRtTimeline(frameSync.slotAsyncDoneValue[currentFrame]);
     }
+
+    // Reclaim retired buffers, textures, CLAS/BLAS/OMMs, and R5 descriptor/material slots for completed frames
+    retireQueue.collect();
 
     // Track real frame delta time for temporal eye adaptation
     const auto now = std::chrono::steady_clock::now();
@@ -1256,6 +1261,7 @@ void Renderer::drawFrame()
         const uint64_t asyncWaitValue = frameSync.lastGfxRtDoneValue;
         const uint64_t rtReadyValue = ++frameSync.rtTimelineValue;
         const uint64_t gfxDoneValue = ++frameSync.rtTimelineValue;
+        const uint64_t frameDoneValue = ++frameSync.frameTimelineValue;
         frameSync.slotAsyncDoneValue[currentFrame] = rtReadyValue;
         frameSync.lastGfxRtDoneValue = gfxDoneValue;
 
@@ -1311,8 +1317,8 @@ void Renderer::drawFrame()
                 .stageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
             },
         };
-        // eAllCommands covers TransitionToPresent's dstStage=eNone layout transition and releases RT resources
-        const std::array<vk::SemaphoreSubmitInfo, 2> postSignalInfos = {
+        // eAllCommands covers TransitionToPresent's dstStage=eNone layout transition and releases RT/retired resources
+        const std::array<vk::SemaphoreSubmitInfo, 3> postSignalInfos = {
             vk::SemaphoreSubmitInfo{
                 .semaphore = renderSemaphore,
                 .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
@@ -1320,6 +1326,11 @@ void Renderer::drawFrame()
             vk::SemaphoreSubmitInfo{
                 .semaphore = *frameSync.rtTimelineSemaphore,
                 .value = gfxDoneValue,
+                .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            },
+            vk::SemaphoreSubmitInfo{
+                .semaphore = *frameSync.frameTimelineSemaphore,
+                .value = frameDoneValue,
                 .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
             },
         };
@@ -1412,18 +1423,26 @@ void Renderer::drawFrame()
             cmdInfos[cmdCount++] = {.commandBuffer = *nrdCmd};
             cmdInfos[cmdCount++] = {.commandBuffer = *compositeCmd};
         }
-        // eAllCommands covers TransitionToPresent's dstStage=eNone layout transition before present
-        const vk::SemaphoreSubmitInfo signalSemaphoreInfo = {
-            .semaphore = renderSemaphore,
-            .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        // eAllCommands covers TransitionToPresent's dstStage=eNone layout transition and releases retired resources
+        const uint64_t frameDoneValue = ++frameSync.frameTimelineValue;
+        const std::array<vk::SemaphoreSubmitInfo, 2> signalSemaphoreInfos = {
+            vk::SemaphoreSubmitInfo{
+                .semaphore = renderSemaphore,
+                .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            },
+            vk::SemaphoreSubmitInfo{
+                .semaphore = *frameSync.frameTimelineSemaphore,
+                .value = frameDoneValue,
+                .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            },
         };
         const vk::SubmitInfo2 submitInfo{
             .waitSemaphoreInfoCount = 1u,
             .pWaitSemaphoreInfos = &waitSemaphoreInfo,
             .commandBufferInfoCount = cmdCount,
             .pCommandBufferInfos = cmdInfos.data(),
-            .signalSemaphoreInfoCount = 1u,
-            .pSignalSemaphoreInfos = &signalSemaphoreInfo,
+            .signalSemaphoreInfoCount = static_cast<uint32_t>(signalSemaphoreInfos.size()),
+            .pSignalSemaphoreInfos = signalSemaphoreInfos.data(),
         };
         {
             ZoneScopedN("QueueSubmit");

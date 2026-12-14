@@ -228,8 +228,8 @@ ModelMegaGeometry buildModelMegaGeometry(const Device& device, const VkAllocator
         vk::BufferUsageFlagBits2::eAccelerationStructureBuildInputReadOnlyKHR | vk::BufferUsageFlagBits2::eTransferDst,
         16u, allocator.allocator, device, "MegaGeomCompactedPositions");
 
-    // graphicsQueue supports TRANSFER + COMPUTE + AS_BUILD (transfer queue cannot execute AS builds)
-    vk::raii::CommandBuffer& cmd = frameSync.commandBuffers[0];
+    // dedicated one-time graphics CB never aliases in-flight frame commandBuffers[] (M7.1 zero-waitIdle load)
+    vk::raii::CommandBuffer& cmd = frameSync.oneTimeGraphicsCommandBuffer;
     uploadBufferStaged(device.vkdevice, allocator.allocator, device.queueFamilyIndices, cmd, device.graphicsQueue,
                        *compactedPosBuf.buffer, std::as_bytes(std::span(compactedPositions)), 0,
                        "MegaGeomPositionsStaging");

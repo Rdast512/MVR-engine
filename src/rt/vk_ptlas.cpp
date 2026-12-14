@@ -11,6 +11,7 @@
 #include <format>
 #include <limits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace
@@ -95,8 +96,8 @@ namespace
     }
 } // namespace
 
-PtlasScene::PtlasScene(const Device& deviceIn, const VkAllocator& allocatorIn) :
-    device(deviceIn), allocator(allocatorIn)
+PtlasScene::PtlasScene(const Device& deviceIn, const VkAllocator& allocatorIn, RetireQueue& retireQueueIn) :
+    device(deviceIn), allocator(allocatorIn), retireQueue(retireQueueIn)
 {
 }
 
@@ -140,6 +141,29 @@ void PtlasScene::destroyReadbackBuffers() noexcept
         slot.hasSubmitted = false;
         slot.submittedFullBuild = false;
     }
+}
+
+void PtlasScene::retireSceneBuffers() noexcept
+{
+    retireQueue.retire(std::exchange(ptlasBuffer, nullptr), std::exchange(ptlasMemory, nullptr), kPtlasTracyName);
+    ptlasAddress = 0;
+    retireQueue.retire(std::exchange(scratchBuffer, nullptr), std::exchange(scratchMemory, nullptr),
+                       kPtlasScratchTracyName);
+    scratchAddress = 0;
+    retireQueue.retire(std::exchange(rayInstancesBuffer, nullptr), std::exchange(rayInstancesMemory, nullptr),
+                       kRayInstancesTracyName);
+    rayInstancesAddr = 0;
+    retireQueue.retire(std::exchange(cachedStateBuffer, nullptr), std::exchange(cachedStateMemory, nullptr));
+    cachedStateAddress = 0;
+    retireQueue.retire(std::exchange(writeInstancesBuffer, nullptr), std::exchange(writeInstancesMemory, nullptr));
+    writeInstancesAddress = 0;
+    retireQueue.retire(std::exchange(indirectOpBuffer, nullptr), std::exchange(indirectOpMemory, nullptr));
+    indirectOpAddress = 0;
+    retireQueue.retire(std::exchange(indirectOpCountBuffer, nullptr), std::exchange(indirectOpCountMemory, nullptr));
+    indirectOpCountAddress = 0;
+    retireQueue.retire(std::exchange(instanceDescs, HostBuffer{}));
+    rayInstanceCount = 0;
+    needsFullBuild = false;
 }
 
 void PtlasScene::destroySceneBuffers() noexcept
@@ -192,11 +216,8 @@ void PtlasScene::rebuildForScene(const FrameData& frameData, const Scene& scene,
 {
     ZoneScopedN("PtlasScene::rebuildForScene");
 
-    // Ensure no previous async/graphics PTLAS command references old buffers before reallocating.
-    if (ptlasAddress != 0) {
-        device.vkdevice.waitIdle();
-    }
-    destroySceneBuffers();
+    // Retire old scene PTLAS buffers until in-flight frames complete instead of stalling with waitIdle()
+    retireSceneBuffers();
     for (ReadbackSlot& slot : readbackSlots) {
         slot.hasSubmitted = false;
         slot.submittedFullBuild = false;

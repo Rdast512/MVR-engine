@@ -122,11 +122,12 @@ void Engine::initialize()
     swapChain->init();
 
     frameSync = std::make_unique<FrameSync>(*device);
+    retireQueue = std::make_unique<RetireQueue>(*allocator, *frameSync);
 
     camera = std::make_unique<Camera>(*swapChain);
     camera->createBuffers(*device, *allocator);
 
-    textureManager = std::make_unique<TextureManager>(*device, *allocator, *descriptorManager);
+    textureManager = std::make_unique<TextureManager>(*device, *allocator, *descriptorManager, *retireQueue);
     textureManager->init();
 
     scene = std::make_unique<Scene>();
@@ -142,12 +143,13 @@ void Engine::initialize()
     // scene is visible immediately
     camera->focusOn(initialAssetPos);
 
-    assetBuffers = std::make_unique<AssetBuffers>(*device, *allocator, *frameSync, scene->geometryStore,
-                                                  scene->materialStore, scene->lightStore, scene->objectStorage);
+    assetBuffers =
+        std::make_unique<AssetBuffers>(*device, *allocator, *frameSync, scene->geometryStore, scene->materialStore,
+                                       scene->lightStore, scene->objectStorage, *retireQueue);
     assetBuffers->init();
 
     frameData = std::make_unique<FrameData>(*device, *allocator, *assetBuffers, scene->objectStorage, scene->lightStore,
-                                            *camera);
+                                            *camera, *retireQueue);
     frameData->init();
 
     tracyContext = std::make_unique<VkTracyContext>();
@@ -178,9 +180,9 @@ void Engine::initialize()
     shaderObjects->init();
 
     constexpr bool kImGuiEnabled = (ENGINE_ENABLE_IMGUI != 0);
-    renderer = std::make_unique<Renderer>(*device, *swapChain, *allocator, *frameSync, *scene, *assetBuffers,
-                                          *frameData, *descriptorManager, *shaderObjects, *camera, tracyContext.get(),
-                                          tracyComputeContext.get(), kImGuiEnabled);
+    renderer = std::make_unique<Renderer>(*device, *swapChain, *allocator, *frameSync, *retireQueue, *scene,
+                                          *assetBuffers, *frameData, *descriptorManager, *shaderObjects, *camera,
+                                          tracyContext.get(), tracyComputeContext.get(), kImGuiEnabled);
     renderer->rebuildSwapchainResources();
 
     ui = std::make_unique<EngineUi>(window, *device, *swapChain, *scene, *assetBuffers, *textureManager);
@@ -425,17 +427,15 @@ bool Engine::loadModelAsset(const std::filesystem::path& assetPath, glm::vec3 po
 {
     ZoneScopedN("Engine::loadModelAsset");
     const std::string name = assetPath.filename().string();
-    // same file already on the GPU: a new entity shares its geometry, materials and textures
+    // same file already on the GPU: a new entity shares its geometry, materials and textures (zero waitIdle)
     if (const std::optional<std::filesystem::path> modelFile = AssetsLoader::resolveModelPath(assetPath)) {
         if (const std::optional<ModelId> model = assetBuffers->findModel(modelFile->string())) {
-            device->vkdevice.waitIdle();
             assetBuffers->instantiateModel(*model, Transform{.position = position});
             frameData->rebuildNodeInstanceLayout();
             frameData->ensureInstanceCapacity(scene->objectStorage.size());
             return true;
         }
     }
-    device->vkdevice.waitIdle();
     std::optional<EntityId> id;
     try {
         id = assetsLoader->loadModel(assetPath.string(), position);
@@ -459,7 +459,7 @@ void Engine::unloadAllModels()
     if (storage.empty()) {
         return;
     }
-    device->vkdevice.waitIdle();
+    // Retired buffers, textures, CLAS/BLAS/OMMs, and R5 slots stay alive in RetireQueue until in-flight frames finish
     while (!storage.empty()) {
         const EntityId lastId = static_cast<EntityId>(storage.size() - 1);
         textureManager->release(assetBuffers->eraseEntity(lastId));
@@ -499,9 +499,7 @@ void Engine::unloadModel(EntityId id)
         return;
     }
     const std::string name = std::filesystem::path(storage.names[id]).filename().string();
-    // frames in flight still read the buffers, textures and heap slots being freed
-    device->vkdevice.waitIdle();
-    // textures come back only when this was the model's last entity
+    // textures and GPU resources retire via RetireQueue when this was the model's last entity (zero waitIdle)
     textureManager->release(assetBuffers->eraseEntity(id));
     frameData->rebuildNodeInstanceLayout();
 #if ENGINE_USE_MIMALLOC
@@ -547,9 +545,15 @@ void Engine::cleanup()
         frameSync->postRtCommandBuffers.clear();
         frameSync->transferCommandBuffer.clear();
         frameSync->computeCommandBuffers.clear();
+        frameSync->oneTimeGraphicsCommandBuffer = nullptr;
+        frameSync->oneTimeComputeCommandBuffer = nullptr;
     }
 
     renderer.reset();
+    // flush deferred retirements while DescriptorManager, MaterialStore, and VmaAllocator are still alive
+    if (retireQueue) {
+        retireQueue->flushAll();
+    }
     shaderObjects.reset();
     descriptorManager.reset();
     textureManager.reset();
@@ -558,6 +562,7 @@ void Engine::cleanup()
     assetsLoader.reset();
     scene.reset();
     camera.reset();
+    retireQueue.reset();
     frameSync.reset();
     logInfo("Resources cleaned up", "Engine");
     swapChain.reset();
