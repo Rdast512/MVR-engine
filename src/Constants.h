@@ -17,6 +17,6 @@ constexpr uint32_t HEIGHT = 600;
 #endif
 
 // 0 = no context, backends, GPU objects, or draws. Flip this; do not use CMake.
-#define ENGINE_ENABLE_IMGUI 1
+#define ENGINE_ENABLE_IMGUI 0
 
 inline const std::filesystem::path MODEL_PATH = std::filesystem::path(ENGINE_MODELS_DIR) / "Sponza";

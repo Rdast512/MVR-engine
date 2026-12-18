@@ -86,18 +86,18 @@ target_link_libraries(VulkanMemoryAllocator INTERFACE Vulkan::Vulkan)
 # ------------------------------------------------------------------------------
 # 1. Slang (Manual Download & Extract)
 # ------------------------------------------------------------------------------
-set(SLANG_TAG "v2026.22.1")
+set(SLANG_TAG "v2026.24.1")
 string(REGEX REPLACE "^v" "" SLANG_VERSION "${SLANG_TAG}")
 set(SLANG_RELEASE_URL "https://github.com/shader-slang/slang/releases/download")
 
 if (WIN32)
     set(SLANG_OS_NAME "win")
     set(SLANG_ARTIFACT_NAME "slang-${SLANG_VERSION}-windows-x86_64.zip")
-    set(SLANG_ARTIFACT_SHA256 "e72344f7b0323cec8b039c534caaf4680e7ba629489fc796ea4c7f7adb7deb68")
+    set(SLANG_ARTIFACT_SHA256 "ce59e80bc83f2d7356e77ee5bb91ba28fa22efed293c1215e1cf3ed99c2a4cd2")
 elseif (UNIX AND NOT APPLE)
     set(SLANG_OS_NAME "linux")
     set(SLANG_ARTIFACT_NAME "slang-${SLANG_VERSION}-linux-x86_64.zip")
-    set(SLANG_ARTIFACT_SHA256 "460c7ca4eae2b7c08e56bed2c8e35ffc539c60d8501d241536412d726b2b7f98")
+    set(SLANG_ARTIFACT_SHA256 "b5a083222eb21cbe85e33cabeed104685a3ed749ce1115a6d3fb19fd2753a34b")
 else ()
     message(FATAL_ERROR "Unsupported OS for Slang.")
 endif ()
@@ -143,6 +143,7 @@ endif ()
 set(FMT_SHARED ON CACHE BOOL "" FORCE)
 set(FMT_DOC OFF CACHE BOOL "" FORCE)
 set(FMT_TEST OFF CACHE BOOL "" FORCE)
+set(FMT_MODULE OFF CACHE BOOL "" FORCE) # unused; fmt.cc misses <atomic> with libc++ release builds
 
 # --- spdlog ---
 set(SPDLOG_BUILD_SHARED ON CACHE BOOL "" FORCE)
@@ -215,7 +216,7 @@ engine_fetch_declare(SDL3
 # 4. fmt — populated before spdlog so TARGET fmt::fmt exists (SPDLOG_FMT_EXTERNAL)
 engine_fetch_declare(fmt
         GIT_REPOSITORY https://github.com/fmtlib/fmt.git
-        GIT_TAG 12.2.0
+        GIT_TAG 12.2.1
         GIT_SHALLOW TRUE
 )
 
